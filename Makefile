@@ -96,7 +96,12 @@ MODULE := github.com/jeremyhahn/go-blockstore
 # The remote is therefore named once, defaulted to what is actually configured,
 # and its existence is asserted before it is trusted. Override for a checkout
 # that does follow version-control.md's naming: RELEASE_REMOTE=dev.
-AGENT_GIT ?= /home/jhahn/sources/automatethethings/software/scripts/agent-git.sh
+#
+# AGENT_GIT is the path to agent-git.sh. It has no default: set it on the
+# command line (make release-alpha AGENT_GIT=...) or in config.local.mk, an
+# optional, untracked file read here.
+-include config.local.mk
+AGENT_GIT ?=
 REPO_NAME ?= go-blockstore
 RELEASE_REMOTE ?= origin
 
@@ -987,6 +992,7 @@ release-alpha:
 	@test -n "$$REL_VERSION" || { echo 'ERROR: state the version explicitly: make release-alpha VERSION=vX.Y.Z-alpha (release-versioning.md decides patch/minor/major — the recipe refuses to guess)'; exit 1; }
 	@printf '%s' "$$REL_VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$' || { echo 'ERROR: VERSION is not of the form vX.Y.Z-alpha, with no leading zeros in X, Y or Z (SemVer rule 9 — and release.yml refuses what this would otherwise let you tag)'; exit 1; }
 	@test -n "$$REL_REPO" || { echo 'ERROR: REPO_NAME is empty — set it to the literal repo name in the Makefile, never $$(notdir $$(CURDIR))'; exit 1; }
+	@test -n "$$REL_AGENT_GIT" || { echo 'ERROR: AGENT_GIT is empty — set AGENT_GIT=/path/to/agent-git.sh on the command line or in config.local.mk'; exit 1; }
 	@test -x "$$REL_AGENT_GIT" || { echo 'ERROR: AGENT_GIT does not point at an executable agent-git.sh — every git write in this recipe signs through it'; exit 1; }
 	@test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). Pushing HEAD would publish this branch."; exit 1; }
 	@git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the Gitea remote; the duplicate-tag check below FAILS OPEN without it"; exit 1; }

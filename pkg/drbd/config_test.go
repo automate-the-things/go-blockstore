@@ -218,7 +218,7 @@ func TestNodeIDsAgreeAcrossThePair(t *testing.T) {
 		{"node-a", "node-b"},
 		{"node-b", "node-a"},
 		{"ci-node-1", "ci-node-2"},
-		{"zeta.storage.internal", "alpha.storage.internal"},
+		{"storage-node", "node-01"},
 	}
 
 	for _, pair := range pairs {
