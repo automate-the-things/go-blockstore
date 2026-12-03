@@ -24,7 +24,8 @@ const failOpenMarker = "guard:fail-open"
 
 // fleetManagedFiles are template-deployed files this repository cannot annotate; matched by exact path.
 var fleetManagedFiles = map[string]struct{}{
-	".github/workflows/automerge.yml": {},
+	".github/workflows/automerge.yml":   {},
+	".github/workflows/code-review.yml": {},
 }
 
 // failOpenPatterns are the shell constructions that turn a failed command into
