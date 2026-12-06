@@ -3157,6 +3157,7 @@ jobs:
           # no approval is posted on a held PR.
           owner_hold "$(jq -c '[.labels[]?.name]' <<<"$pr")"
           # No code changed on a trusted live PR: the post step approves the head; Codex does not run.
+          # shellcheck disable=SC2153 # CODE is set in this step's env: block (the code step's or scope job's output)
           if [ "$CODE" = false ] && jq -e "($TRUSTED_PR) == true" <<<"$pr" >/dev/null; then
             { echo "requested=true"; echo "nocode=true"; } >> "$GITHUB_OUTPUT"
             exit 0
@@ -4071,6 +4072,7 @@ jobs:
           # commit, $BASE_SHA, the base the key and the review use.
           base_ref=$(api GET "/pulls/$PR_NUM" | jq -r '.base.ref // empty')
           [ -n "$base_ref" ] || die "could not read the base branch of PR $PR_NUM"
+          # shellcheck disable=SC2153 # BASE_REF is set in the workflow-level env: block (the event's base branch)
           [ "$base_ref" = "$BASE_REF" ] ||
             die "PR $PR_NUM was retargeted from $BASE_REF to $base_ref during the run; push a new head or re-add code-review"
           [[ $BASE_SHA =~ ^[0-9a-f]{40}$ ]] || die "the event carries no base commit ('$BASE_SHA')"
@@ -4341,6 +4343,7 @@ jobs:
           base_ref=$(jq -r '.base.ref // empty' <<<"$pr")
           [ -n "$base_ref" ] || die "could not read the base branch of PR $PR_NUM"
           # v5.10.7: the base the key was computed on, or no review.
+          # shellcheck disable=SC2153 # BASE_REF is set in the workflow-level env: block (the event's base branch)
           [ "$base_ref" = "$BASE_REF" ] ||
             die "PR $PR_NUM was retargeted from $BASE_REF to $base_ref during the run; push a new head or re-add code-review"
           # v5.10.9 (ruling 418): from the event's base commit, as the key's
