@@ -31,7 +31,7 @@ import (
 // derived in Go, and the plaintext mapping is created with device-mapper ioctls
 // rather than by forking cryptsetup.
 //
-// Every key parameter is a *enclave.MemoryEnclave the caller lends for the
+// Every key parameter is a enclave.ByteAccess the caller lends for the
 // duration of one call and nothing longer. An implementation must not destroy
 // it, retain it or let it outlive the call — see Manager.withKey, which owns the
 // enclave and destroys it, and KeyProvider, which explains what the enclave is
@@ -67,18 +67,18 @@ import (
 type Backend interface {
 	// Format writes a LUKS2 header onto device with this package's pinned
 	// parameters. It destroys whatever was there.
-	Format(ctx context.Context, device string, key *enclave.MemoryEnclave) error
+	Format(ctx context.Context, device string, key enclave.ByteAccess) error
 
 	// Open unlocks the container on device and exposes its plaintext mapping
 	// under the device-mapper name.
-	Open(ctx context.Context, device, name string, key *enclave.MemoryEnclave) error
+	Open(ctx context.Context, device, name string, key enclave.ByteAccess) error
 
 	// Close tears the plaintext mapping down.
 	Close(ctx context.Context, name string) error
 
 	// TestKey reports whether key opens the container on device WITHOUT
 	// unlocking it — no mapping is created and no plaintext device appears.
-	TestKey(ctx context.Context, device string, key *enclave.MemoryEnclave) error
+	TestKey(ctx context.Context, device string, key enclave.ByteAccess) error
 
 	// DataOffset reports where a container's data starts, which is what its
 	// header costs.

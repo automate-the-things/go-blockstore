@@ -115,9 +115,9 @@ func closeMappingsOf(t *testing.T, vg string) {
 // so it stops the test outright.
 func mustStaticKeyIT(t *testing.T, passphrase string) KeyProvider {
 	t.Helper()
-	stored, err := enclave.NewMemoryEnclave([]byte(passphrase))
+	stored, err := enclave.NewMemory([]byte(passphrase))
 	if err != nil {
-		t.Fatalf("NewMemoryEnclave: %v", err)
+		t.Fatalf("NewMemory: %v", err)
 	}
 	kp, err := StaticKeyProvider(stored)
 	if err != nil {
@@ -130,7 +130,7 @@ func mustStaticKeyIT(t *testing.T, passphrase string) KeyProvider {
 // without going through the provider, so a test can plant a mapping the
 // provider did not make.
 func unlockByHand(ctx context.Context, device, passphrase, name string) error {
-	pass, err := enclave.NewMemoryEnclave([]byte(passphrase))
+	pass, err := enclave.NewMemory([]byte(passphrase))
 	if err != nil {
 		return err
 	}
@@ -1556,8 +1556,8 @@ func TestIntegrationEncryptedRestoreRefusesAKeyThatWouldNotOpenIt(t *testing.T) 
 	vg := testVG(t)
 	ctx := context.Background()
 
-	perVolume := func(_ context.Context, volID string) (*enclave.MemoryEnclave, error) {
-		return enclave.NewMemoryEnclave([]byte("passphrase-for-" + volID))
+	perVolume := func(_ context.Context, volID string) (enclave.ByteAccess, error) {
+		return enclave.NewMemory([]byte("passphrase-for-" + volID))
 	}
 
 	p, err := New(Options{
@@ -1769,9 +1769,9 @@ func TestIntegrationDetachedForeignHeaderReportsCorrectly(t *testing.T) {
 	t.Cleanup(func() { _ = exec.Command("lvremove", "--force", vg+"/foreign").Run() })
 	run(t, "lvchange", "--activate", "y", "--yes", vg+"/foreign")
 
-	foreignKey, err := enclave.NewMemoryEnclave([]byte(passphrase))
+	foreignKey, err := enclave.NewMemory([]byte(passphrase))
 	if err != nil {
-		t.Fatalf("NewMemoryEnclave: %v", err)
+		t.Fatalf("NewMemory: %v", err)
 	}
 	formatErr := (luks.Native{}).Format(ctx, "/dev/"+vg+"/foreign", foreignKey)
 	if destroyErr := foreignKey.Destroy(); destroyErr != nil {
@@ -1930,12 +1930,12 @@ func TestIntegrationResizeDoesNotDestroyTheMappingItCannotGrow(t *testing.T) {
 		VolumeGroup: vg,
 		NodeID:      "test-node",
 		Encrypted:   true,
-		KeyProvider: func(_ context.Context, _ string) (*enclave.MemoryEnclave, error) {
+		KeyProvider: func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 			passphrase := "the-original-passphrase"
 			if rotated {
 				passphrase = "a-passphrase-that-opens-nothing"
 			}
-			return enclave.NewMemoryEnclave([]byte(passphrase))
+			return enclave.NewMemory([]byte(passphrase))
 		},
 	})
 	if err != nil {

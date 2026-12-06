@@ -149,7 +149,7 @@
 // # Keys
 //
 // A passphrase never exists as an ordinary []byte. It arrives through a
-// KeyProvider callback as a go-enclave MemoryEnclave — mlock'd pages, fenced by
+// KeyProvider callback as a go-enclave ByteAccess — mlock'd pages, fenced by
 // guard pages, kept out of core dumps and wiped on release — and this package
 // never turns it into a []byte at all: the Manager lends the enclave to go-luks2
 // for one call, go-luks2 borrows it for the derivation, and the Manager then

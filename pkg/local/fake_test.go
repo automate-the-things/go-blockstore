@@ -351,7 +351,7 @@ var _ luksBackend = (*fakeRunner)(nil)
 // keyBytes copies what a lent enclave holds, so the call log can show a test
 // which passphrase an operation was given. The fake is the only place a test
 // reads a key back; the production Backend never does.
-func keyBytes(key *enclave.MemoryEnclave) []byte {
+func keyBytes(key enclave.ByteAccess) []byte {
 	if key == nil {
 		return nil
 	}
@@ -365,12 +365,12 @@ func keyBytes(key *enclave.MemoryEnclave) []byte {
 	return out
 }
 
-func (f *fakeRunner) Format(ctx context.Context, device string, key *enclave.MemoryEnclave) error {
+func (f *fakeRunner) Format(ctx context.Context, device string, key enclave.ByteAccess) error {
 	_, err := f.Run(ctx, keyBytes(key), luksBinary, "format", device)
 	return err
 }
 
-func (f *fakeRunner) Open(ctx context.Context, device, name string, key *enclave.MemoryEnclave) error {
+func (f *fakeRunner) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	_, err := f.Run(ctx, keyBytes(key), luksBinary, "open", device, name)
 	return err
 }
@@ -380,7 +380,7 @@ func (f *fakeRunner) Close(ctx context.Context, name string) error {
 	return err
 }
 
-func (f *fakeRunner) TestKey(ctx context.Context, device string, key *enclave.MemoryEnclave) error {
+func (f *fakeRunner) TestKey(ctx context.Context, device string, key enclave.ByteAccess) error {
 	_, err := f.Run(ctx, keyBytes(key), luksBinary, "test-key", device)
 	return err
 }

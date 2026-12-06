@@ -31,12 +31,15 @@ import (
 )
 
 // enclavePackage is where the locked-memory primitive lives. Rule 1 is stated
-// against ITS MemoryEnclave and no other type, which is the whole reason this
+// against ITS ByteAccess and no other type, which is the whole reason this
 // scanner resolves types rather than matching names.
 const enclavePackage = "github.com/jeremyhahn/go-enclave"
 
-// enclaveType is the type whose methods rule 1 is about.
-const enclaveType = "MemoryEnclave"
+// enclaveType is the type whose methods rule 1 is about: go-enclave's
+// ByteAccess capability, the only one that reads material back (v0.9 removed
+// the concrete MemoryEnclave). A method declared on it resolves to it even when
+// called through an interface that embeds it.
+const enclaveType = "ByteAccess"
 
 // luksDir is the custody-owning package, as a path relative to the tree root.
 const luksDir = "internal/luks"
@@ -46,7 +49,7 @@ const luksDir = "internal/luks"
 // the enclave's lifetime.
 const backendType = "Backend"
 
-// borrowMethod is the one MemoryEnclave method that exposes the contents at
+// borrowMethod is the one ByteAccess method that exposes the contents at
 // all, as a []byte scoped to a callback.
 const borrowMethod = "WithBytes"
 
@@ -81,7 +84,7 @@ var materialCarriers = map[string]struct{}{
 }
 
 // borrowWindow names one function that is allowed to call
-// MemoryEnclave.WithBytes, and says why.
+// ByteAccess.WithBytes, and says why.
 type borrowWindow struct {
 	// Dir is the package directory relative to the tree root.
 	Dir string
@@ -124,7 +127,7 @@ var custodyBuildConfigs = []struct {
 // # The model
 //
 // A LUKS passphrase in this repository is never a plain []byte or string at
-// rest. A KeyProvider returns it as a go-enclave MemoryEnclave — mlock'd,
+// rest. A KeyProvider returns it as a go-enclave ByteAccess — mlock'd,
 // guarded, kept out of core dumps, wiped on release — and it never becomes
 // bytes in this repository's own code at all: internal/luks.(*Manager).withKey
 // lends the enclave to one Backend call and destroys it, and the Backend hands
@@ -144,9 +147,9 @@ var custodyBuildConfigs = []struct {
 // # The rules, and why each is shaped as it is
 //
 // There is no rule against the enclave's copying exits: go-enclave has no
-// MemoryEnclave.Open or OpenString, so the compiler states that rule.
+// ByteAccess.Open or OpenString, so the compiler states that rule.
 //
-//  1. Every borrow in a named place. MemoryEnclave.WithBytes may be called only
+//  1. Every borrow in a named place. ByteAccess.WithBytes may be called only
 //     from the functions in borrowWindows; anything else is a finding, and
 //     (*Manager).withKey in particular is not in the table, so the passphrase
 //     is not read out where it is lent. The tree has four sites today and the
@@ -639,7 +642,7 @@ func (p custodyPackage) clearTextSeam(rel string, sig *ast.FuncType, what string
 		findings = append(findings, Finding{
 			File: rel, Line: p.line(name.Pos()),
 			Message: fmt.Sprintf("%s is exported and its %s %q is a %s: key material would cross a package boundary in the clear, on the ordinary heap, where it cannot be wiped. "+
-				"Carry it as a *enclave.MemoryEnclave — the caller unseals into one and the callee borrows — or, if this names a path or an identifier rather than the material, "+
+				"Carry it as an enclave.ByteAccess — the caller unseals into one and the callee borrows — or, if this names a path or an identifier rather than the material, "+
 				"call it that (keyPath, tokenID).",
 				what, role, name.Name, types.ExprString(field.Type)),
 		})

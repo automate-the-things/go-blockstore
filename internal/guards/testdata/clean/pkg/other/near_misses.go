@@ -60,7 +60,7 @@ func fixtureNotTheEnclave(ctx context.Context) error {
 
 // The enclave's NON-copying accessors are fine: they answer questions about the
 // enclave without handing its contents back.
-func fixtureEnclaveQueries(enc *enclave.MemoryEnclave) bool {
+func fixtureEnclaveQueries(enc enclave.ByteAccess) bool {
 	return enc.IsAlive() && enc.Size() > 0
 }
 
@@ -132,4 +132,4 @@ func unlock(key string, passphrase []byte) error { return nil }
 
 // Enclaves cross the boundary, not bytes — that is the model, and it must
 // never be reported.
-func Provide(ctx context.Context, key *enclave.MemoryEnclave) error { return nil }
+func Provide(ctx context.Context, key enclave.ByteAccess) error { return nil }

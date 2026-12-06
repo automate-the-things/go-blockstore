@@ -45,9 +45,9 @@ func TestRewriteLeavesAHeaderGoLuks2StillAccepts(t *testing.T) {
 		t.Fatalf("Truncate: %v", err)
 	}
 
-	passphrase, err := enclave.NewMemoryEnclave([]byte("correct-horse-battery-staple"))
+	passphrase, err := enclave.NewMemory([]byte("correct-horse-battery-staple"))
 	if err != nil {
-		t.Fatalf("NewMemoryEnclave: %v", err)
+		t.Fatalf("NewMemory: %v", err)
 	}
 	t.Cleanup(func() {
 		if destroyErr := passphrase.Destroy(); destroyErr != nil {

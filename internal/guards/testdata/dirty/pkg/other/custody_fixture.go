@@ -23,13 +23,13 @@ import (
 
 // Rule 1: a borrow window outside the named ones.
 
-func fixtureBorrow(enc *enclave.MemoryEnclave) error {
+func fixtureBorrow(enc enclave.ByteAccess) error {
 	return enc.WithBytes(func(b []byte) error { return nil })
 }
 
 // Rule 2: the key-taking Backend methods, called from outside internal/luks.
 
-func fixtureBackend(ctx context.Context, b luks.Backend, enc *enclave.MemoryEnclave) error {
+func fixtureBackend(ctx context.Context, b luks.Backend, enc enclave.ByteAccess) error {
 	if err := b.Format(ctx, "/dev/x", enc); err != nil {
 		return err
 	}

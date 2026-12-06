@@ -97,12 +97,29 @@ func TestResourceFileRejectsAHostileSecret(t *testing.T) {
 	}
 }
 
+// TestResourceFileRefusesANilSecret: a SecretProvider that returns a nil
+// enclave and no error is refused, not borrowed. go-enclave leaves a nil
+// ByteAccess outside its contract, so a borrow on one would panic.
+func TestResourceFileRefusesANilSecret(t *testing.T) {
+	meta := resourceMeta{Name: testVolume, LV: testVolume, VG: testVG, Minor: 0, Port: 7789}
+	p, _ := newTestProvider(t)
+	p.secrets = func(context.Context, string) (enclave.ByteAccess, error) { return nil, nil }
+
+	err := p.writeResourceFile(context.Background(), &meta)
+	if err == nil || !strings.Contains(err.Error(), "returned no secret") {
+		t.Fatalf("writeResourceFile with a nil secret = %v, want the no-secret refusal", err)
+	}
+	if _, statErr := os.Stat(p.resPath(meta.Name)); !os.IsNotExist(statErr) {
+		t.Errorf("a nil secret left a resource file behind: %v", statErr)
+	}
+}
+
 // staticSecretProvider hands out a fixed secret, including ones validation will
 // refuse — the point being that the refusal happens inside the borrow rather
 // than before it.
 func staticSecretProvider(secret string) SecretProvider {
-	return func(_ context.Context, _ string) (*enclave.MemoryEnclave, error) {
-		enc, err := enclave.NewMemoryEnclaveSized(len(secret))
+	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
+		enc, err := enclave.NewMemorySized(len(secret))
 		if err != nil {
 			return nil, err
 		}

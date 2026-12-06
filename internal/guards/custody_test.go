@@ -45,7 +45,7 @@ const anchorOnly = `package luks
 
 import "github.com/jeremyhahn/go-enclave"
 
-func FileKeyProvider(enc *enclave.MemoryEnclave) error {
+func FileKeyProvider(enc enclave.ByteAccess) error {
 	return enc.WithBytes(func([]byte) error { return nil })
 }
 `
@@ -83,7 +83,7 @@ func FileKeyProvider() error {
 	return nil
 }
 
-func StaticKeyProvider(enc *enclave.MemoryEnclave) error {
+func StaticKeyProvider(enc enclave.ByteAccess) error {
 	return enc.WithBytes(func([]byte) error { return nil })
 }
 `,
@@ -112,7 +112,7 @@ func StaticKeyProvider(enc *enclave.MemoryEnclave) error {
 
 import "github.com/jeremyhahn/go-enclave"
 
-func FileKeyProvider(enc *enclave.MemoryEnclave) error {
+func FileKeyProvider(enc enclave.ByteAccess) error {
 	if err := enc.WithBytes(func([]byte) error { return nil }); err != nil {
 		return err
 	}
@@ -137,7 +137,7 @@ func FileKeyProvider(enc *enclave.MemoryEnclave) error {
 
 import "github.com/jeremyhahn/go-enclave"
 
-func Borrow(enc *enclave.MemoryEnclave) error {
+func Borrow(enc enclave.ByteAccess) error {
 	return enc.WithBytes(func([]byte) error { return nil })
 }
 `,
@@ -177,7 +177,7 @@ func TestCustodyWithKeyIsNotABorrowWindow(t *testing.T) {
 	root := t.TempDir()
 	writeTree(t, root, map[string]string{
 		"internal/luks/manager.go": anchorOnly + `
-type Manager struct{ enc *enclave.MemoryEnclave }
+type Manager struct{ enc enclave.ByteAccess }
 
 func (m *Manager) withKey(op func(key []byte) error) error {
 	return m.enc.WithBytes(op)
@@ -345,11 +345,11 @@ import "github.com/jeremyhahn/go-enclave"
 type T struct{}
 type G[X any] struct{}
 
-func F(enc *enclave.MemoryEnclave) error         { return enc.WithBytes(nil) }
-func (T) M(enc *enclave.MemoryEnclave) error     { return enc.WithBytes(nil) }
-func (*T) P(enc *enclave.MemoryEnclave) error    { return enc.WithBytes(nil) }
-func (G[X]) Q(enc *enclave.MemoryEnclave) error  { return enc.WithBytes(nil) }
-func (*G[X]) R(enc *enclave.MemoryEnclave) error { return enc.WithBytes(nil) }
+func F(enc enclave.ByteAccess) error         { return enc.WithBytes(nil) }
+func (T) M(enc enclave.ByteAccess) error     { return enc.WithBytes(nil) }
+func (*T) P(enc enclave.ByteAccess) error    { return enc.WithBytes(nil) }
+func (G[X]) Q(enc enclave.ByteAccess) error  { return enc.WithBytes(nil) }
+func (*G[X]) R(enc enclave.ByteAccess) error { return enc.WithBytes(nil) }
 `,
 		"internal/luks/manager.go": anchorOnly,
 	})

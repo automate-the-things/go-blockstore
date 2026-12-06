@@ -20,19 +20,19 @@ import (
 
 // Backend stands in for the real seam: the key travels as an enclave.
 type Backend interface {
-	Format(ctx context.Context, device string, key *enclave.MemoryEnclave) error
-	Open(ctx context.Context, device, name string, key *enclave.MemoryEnclave) error
-	TestKey(ctx context.Context, device string, key *enclave.MemoryEnclave) error
+	Format(ctx context.Context, device string, key enclave.ByteAccess) error
+	Open(ctx context.Context, device, name string, key enclave.ByteAccess) error
+	TestKey(ctx context.Context, device string, key enclave.ByteAccess) error
 }
 
 // Manager stands in for the real one.
 type Manager struct {
-	keys func(ctx context.Context, volID string) (*enclave.MemoryEnclave, error)
+	keys func(ctx context.Context, volID string) (enclave.ByteAccess, error)
 }
 
 // withKey lends the enclave for one call and destroys it. It never borrows:
 // the passphrase does not become a []byte here or anywhere else in the package.
-func (m *Manager) withKey(ctx context.Context, volID string, op func(key *enclave.MemoryEnclave) error) error {
+func (m *Manager) withKey(ctx context.Context, volID string, op func(key enclave.ByteAccess) error) error {
 	enc, err := m.keys(ctx, volID)
 	if err != nil {
 		return err
@@ -43,7 +43,7 @@ func (m *Manager) withKey(ctx context.Context, volID string, op func(key *enclav
 
 // peek is a borrow in the package that owns the model. That it is inside
 // internal/luks does not make it a window; only the named functions are.
-func (m *Manager) peek(enc *enclave.MemoryEnclave) error {
+func (m *Manager) peek(enc enclave.ByteAccess) error {
 	return enc.WithBytes(func(b []byte) error { return nil })
 }
 
@@ -51,13 +51,13 @@ func (m *Manager) peek(enc *enclave.MemoryEnclave) error {
 // so a call to it from another package is not a rule-2 finding — it is here
 // so the fixture's own package has something to call.
 func (m *Manager) Format(ctx context.Context, volID, device string) error {
-	return m.withKey(ctx, volID, func(key *enclave.MemoryEnclave) error { return nil })
+	return m.withKey(ctx, volID, func(key enclave.ByteAccess) error { return nil })
 }
 
 // FileKeyProvider is the anchor: a fill borrow, with exactly one WithBytes.
-func FileKeyProvider(scope, keyPath string) func(context.Context, string) (*enclave.MemoryEnclave, error) {
-	return func(context.Context, string) (*enclave.MemoryEnclave, error) {
-		enc, err := enclave.NewMemoryEnclaveSized(8)
+func FileKeyProvider(scope, keyPath string) func(context.Context, string) (enclave.ByteAccess, error) {
+	return func(context.Context, string) (enclave.ByteAccess, error) {
+		enc, err := enclave.NewMemorySized(8)
 		if err != nil {
 			return nil, err
 		}

@@ -52,7 +52,7 @@ import (
 // configuration drbdadm parses, so the secret reaches disk by design and no
 // amount of care in this process changes that. See the package doc on what the
 // .res file is worth.
-type SecretProvider func(ctx context.Context, resource string) (*enclave.MemoryEnclave, error)
+type SecretProvider func(ctx context.Context, resource string) (enclave.ByteAccess, error)
 
 // FileSecretProvider returns a SecretProvider that reads the secret from a
 // file, re-reading it on each call so a rotated file takes effect without
@@ -65,7 +65,7 @@ type SecretProvider func(ctx context.Context, resource string) (*enclave.MemoryE
 // The bytes go from the descriptor into locked pages directly, so there is no
 // intermediate slice for the collector to have copied first.
 func FileSecretProvider(path string) SecretProvider {
-	return func(_ context.Context, _ string) (*enclave.MemoryEnclave, error) {
+	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		f, err := os.Open(path) // #nosec G304 -- path is operator configuration, not caller input
 		if err != nil {
 			return nil, fmt.Errorf("reading the replication secret file: %w", err)
@@ -84,7 +84,7 @@ func FileSecretProvider(path string) SecretProvider {
 			return nil, fmt.Errorf("the replication secret file is %d bytes, over the %d-byte limit", size, maxSecretFileBytes)
 		}
 
-		enc, err := enclave.NewMemoryEnclaveSized(int(size))
+		enc, err := enclave.NewMemorySized(int(size))
 		if err != nil {
 			return nil, fmt.Errorf("locking memory for the replication secret: %w", err)
 		}
