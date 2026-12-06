@@ -50,9 +50,9 @@ func withKey(opts *Options) {
 // will not lock memory — which is a broken test host, not a test failure worth
 // threading an error through every helper for.
 func mustStaticKey() KeyProvider {
-	stored, err := enclave.NewMemoryEnclave([]byte(testKey))
+	stored, err := enclave.NewMemory([]byte(testKey))
 	if err != nil {
-		panic("NewMemoryEnclave: " + err.Error())
+		panic("NewMemory: " + err.Error())
 	}
 	kp, err := StaticKeyProvider(stored)
 	if err != nil {

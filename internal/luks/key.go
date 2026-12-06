@@ -34,7 +34,7 @@ import (
 // soon as the LUKS operation has consumed the passphrase, so every call returns
 // a fresh enclave rather than one the implementation intends to reuse. Between
 // those two points the passphrase is borrowed for exactly one operation: it
-// exists as a []byte only inside a MemoryEnclave.WithBytes callback, which hands
+// exists as a []byte only inside a ByteAccess.WithBytes callback, which hands
 // it to go-luks2 for the length of one call and nothing longer. The bytes never
 // leave the process.
 //
@@ -59,7 +59,7 @@ import (
 // provider that knew how to talk to a TPM would drag hardware-specific
 // dependencies into a library whose other backends have no use for them. The
 // caller unseals into an enclave; the provider borrows it and destroys it.
-type KeyProvider func(ctx context.Context, volID string) (*enclave.MemoryEnclave, error)
+type KeyProvider func(ctx context.Context, volID string) (enclave.ByteAccess, error)
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
 // re-reading it on each call so a rotated key file takes effect without
@@ -75,7 +75,7 @@ type KeyProvider func(ctx context.Context, volID string) (*enclave.MemoryEnclave
 // scope names the package the errors are attributed to, so a refusal reaching an
 // operator says which provider was reading the file.
 func FileKeyProvider(scope, path string) KeyProvider {
-	return func(_ context.Context, _ string) (*enclave.MemoryEnclave, error) {
+	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		f, err := os.Open(path) // #nosec G304 -- path is operator configuration, not caller input
 		if err != nil {
 			return nil, fmt.Errorf("%s: reading LUKS key file: %w", scope, err)
@@ -94,7 +94,7 @@ func FileKeyProvider(scope, path string) KeyProvider {
 			return nil, fmt.Errorf("%s: LUKS key file is %d bytes, over the %d-byte limit", scope, size, MaxKeyFileBytes)
 		}
 
-		enc, err := enclave.NewMemoryEnclaveSized(int(size))
+		enc, err := enclave.NewMemorySized(int(size))
 		if err != nil {
 			return nil, LockedMemoryError(scope, err)
 		}
@@ -131,21 +131,21 @@ const MaxKeyFileBytes = 1 << 20
 // about it, and no amount of wiping afterwards reaches the copies the garbage
 // collector or the caller may already have made — the entry point itself was the
 // leak, not what happened after it. A caller with raw bytes moves them across
-// with enclave.NewMemoryEnclave, which wipes the slice as it takes it, and does
+// with enclave.NewMemory, which wipes the slice as it takes it, and does
 // so at the point where it still knows the bytes are sensitive.
 //
 // It suits tests and single-key deployments. The passphrase stays in memory for
 // as long as the provider lives, which a TPM-backed or prompt-backed
 // implementation does not — locked memory is still memory. enclave.WipeAll
 // reclaims it at an orderly exit.
-func StaticKeyProvider(scope string, stored *enclave.MemoryEnclave) (KeyProvider, error) {
+func StaticKeyProvider(scope string, stored enclave.ByteAccess) (KeyProvider, error) {
 	if stored == nil || !stored.IsAlive() {
 		return nil, fmt.Errorf("%s: StaticKeyProvider needs a live enclave", scope)
 	}
-	return func(_ context.Context, _ string) (*enclave.MemoryEnclave, error) {
-		var fresh *enclave.MemoryEnclave
+	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
+		var fresh enclave.ByteAccess
 		err := stored.WithBytes(func(src []byte) error {
-			created, createErr := enclave.NewMemoryEnclaveSized(len(src))
+			created, createErr := enclave.NewMemorySized(len(src))
 			if createErr != nil {
 				return LockedMemoryError(scope, createErr)
 			}

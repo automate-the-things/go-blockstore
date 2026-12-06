@@ -33,7 +33,7 @@ import (
 // openKey reads an enclave's contents for assertion purposes. Test-only: it
 // copies locked material onto the heap, which is exactly what production code
 // must never do.
-func openKey(t *testing.T, enc *enclave.MemoryEnclave) string {
+func openKey(t *testing.T, enc enclave.ByteAccess) string {
 	t.Helper()
 	var out string
 	if err := enc.WithBytes(func(b []byte) error {
@@ -47,9 +47,9 @@ func openKey(t *testing.T, enc *enclave.MemoryEnclave) string {
 
 func TestStaticKeyProviderHandsOutFreshEnclaves(t *testing.T) {
 	original := []byte("secret")
-	stored, err := enclave.NewMemoryEnclave(original)
+	stored, err := enclave.NewMemory(original)
 	if err != nil {
-		t.Fatalf("NewMemoryEnclave: %v", err)
+		t.Fatalf("NewMemory: %v", err)
 	}
 
 	// go-enclave takes ownership of the slice at the boundary where the caller
@@ -94,13 +94,26 @@ func TestStaticKeyProviderHandsOutFreshEnclaves(t *testing.T) {
 	second.Destroy()
 }
 
+// TestStaticKeyProviderRefusesANilEnclave: a nil ByteAccess is refused at
+// construction, so the provider never borrows from one (go-enclave leaves a
+// nil receiver outside its contract, and a borrow on it would panic).
+func TestStaticKeyProviderRefusesANilEnclave(t *testing.T) {
+	provider, err := StaticKeyProvider(nil)
+	if err == nil {
+		t.Fatal("StaticKeyProvider(nil) succeeded")
+	}
+	if provider != nil {
+		t.Fatal("StaticKeyProvider(nil) returned a provider alongside its error")
+	}
+}
+
 // TestDestroyedEnclaveCannotBeBorrowed is the property the whole design rests
 // on: once the provider is done with a passphrase, the material is gone and a
 // later borrow fails rather than returning stale bytes.
 func TestDestroyedEnclaveCannotBeBorrowed(t *testing.T) {
-	stored, err := enclave.NewMemoryEnclave([]byte("secret"))
+	stored, err := enclave.NewMemory([]byte("secret"))
 	if err != nil {
-		t.Fatalf("NewMemoryEnclave: %v", err)
+		t.Fatalf("NewMemory: %v", err)
 	}
 	provider, err := StaticKeyProvider(stored)
 	if err != nil {
@@ -136,13 +149,13 @@ func TestDestroyedEnclaveCannotBeBorrowed(t *testing.T) {
 // LUKS operation has consumed it, so locked pages are not left holding a
 // passphrase after the operation that needed it.
 func TestProviderDestroysTheKeyAfterUse(t *testing.T) {
-	var handedOut []*enclave.MemoryEnclave
+	var handedOut []enclave.ByteAccess
 
 	runner := newFakeRunner()
 	p := newTestProvider(t, runner, func(o *Options) {
 		o.Encrypted = true
-		o.KeyProvider = func(context.Context, string) (*enclave.MemoryEnclave, error) {
-			enc, err := enclave.NewMemoryEnclave([]byte(testKey))
+		o.KeyProvider = func(context.Context, string) (enclave.ByteAccess, error) {
+			enc, err := enclave.NewMemory([]byte(testKey))
 			if err != nil {
 				return nil, err
 			}
@@ -170,7 +183,7 @@ func TestProviderDestroysTheKeyAfterUse(t *testing.T) {
 // other time.
 func TestKeyIsBorrowedOnlyForTheOperation(t *testing.T) {
 	var aliveDuringRun bool
-	var enc *enclave.MemoryEnclave
+	var enc enclave.ByteAccess
 
 	runner := newFakeRunner()
 	runner.on(luksBinary, func(_ []string, key []byte) ([]byte, error) {
@@ -183,8 +196,8 @@ func TestKeyIsBorrowedOnlyForTheOperation(t *testing.T) {
 	})
 	p := newTestProvider(t, runner, func(o *Options) {
 		o.Encrypted = true
-		o.KeyProvider = func(context.Context, string) (*enclave.MemoryEnclave, error) {
-			created, err := enclave.NewMemoryEnclave([]byte(testKey))
+		o.KeyProvider = func(context.Context, string) (enclave.ByteAccess, error) {
+			created, err := enclave.NewMemory([]byte(testKey))
 			enc = created
 			return created, err
 		}
@@ -416,7 +429,7 @@ func TestKeyProviderFailurePropagates(t *testing.T) {
 		withLVs(lvFixture{Name: "data", SizeBytes: gib}).
 		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
 	p := newTestProvider(t, runner, func(o *Options) {
-		o.KeyProvider = func(context.Context, string) (*enclave.MemoryEnclave, error) { return nil, sentinel }
+		o.KeyProvider = func(context.Context, string) (enclave.ByteAccess, error) { return nil, sentinel }
 	})
 
 	_, err := p.Attach(context.Background(), "data", "node-a")
@@ -431,7 +444,7 @@ func TestEmptyKeyIsRejected(t *testing.T) {
 		withLVs(lvFixture{Name: "data", SizeBytes: gib}).
 		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
 	p := newTestProvider(t, runner, func(o *Options) {
-		o.KeyProvider = func(context.Context, string) (*enclave.MemoryEnclave, error) { return nil, nil }
+		o.KeyProvider = func(context.Context, string) (enclave.ByteAccess, error) { return nil, nil }
 	})
 
 	if _, err := p.Attach(context.Background(), "data", "node-a"); err == nil {
@@ -447,9 +460,9 @@ func TestKeyProviderReceivesTheVolumeID(t *testing.T) {
 		withLVs(lvFixture{Name: "data", SizeBytes: gib}).
 		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
 	p := newTestProvider(t, runner, func(o *Options) {
-		o.KeyProvider = func(_ context.Context, volID string) (*enclave.MemoryEnclave, error) {
+		o.KeyProvider = func(_ context.Context, volID string) (enclave.ByteAccess, error) {
 			seen = append(seen, volID)
-			return enclave.NewMemoryEnclave([]byte(testKey))
+			return enclave.NewMemory([]byte(testKey))
 		}
 	})
 

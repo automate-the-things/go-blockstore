@@ -7,3 +7,5 @@ self-hosted-runner:
     - codex
     - codex-task
     - claude
+    # the opencode review host's runner label in the code-review.yml template
+    - qwen

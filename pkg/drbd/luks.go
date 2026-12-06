@@ -81,7 +81,7 @@ func FileKeyProvider(path string) KeyProvider { return luks.FileKeyProvider(errS
 // StaticKeyProvider returns a KeyProvider backed by a fixed passphrase, held in
 // the enclave it is given for the returned provider's lifetime. It TAKES
 // OWNERSHIP of stored.
-func StaticKeyProvider(stored *enclave.MemoryEnclave) (KeyProvider, error) {
+func StaticKeyProvider(stored enclave.ByteAccess) (KeyProvider, error) {
 	return luks.StaticKeyProvider(errScope, stored)
 }
 

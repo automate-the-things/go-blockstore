@@ -38,19 +38,19 @@ import (
 // luksTestPassphrase seals a passphrase for these tests. It clears go-luks2's
 // 8-byte floor, which the fake-backed tests never exercise because the fake does
 // not enforce one. Every call seals a fresh enclave, destroyed with the test.
-func luksTestPassphrase(t *testing.T) *enclave.MemoryEnclave {
+func luksTestPassphrase(t *testing.T) enclave.ByteAccess {
 	t.Helper()
 	return sealTestPassphrase(t, "correct-horse-battery-staple")
 }
 
 // sealTestPassphrase seals the given passphrase into an enclave destroyed with
-// the test. NewMemoryEnclave takes ownership of its argument and wipes it, so
+// the test. NewMemory takes ownership of its argument and wipes it, so
 // the conversion from a string hands it a copy nobody else holds.
-func sealTestPassphrase(t *testing.T, passphrase string) *enclave.MemoryEnclave {
+func sealTestPassphrase(t *testing.T, passphrase string) enclave.ByteAccess {
 	t.Helper()
-	sealed, err := enclave.NewMemoryEnclave([]byte(passphrase))
+	sealed, err := enclave.NewMemory([]byte(passphrase))
 	if err != nil {
-		t.Fatalf("NewMemoryEnclave: %v", err)
+		t.Fatalf("NewMemory: %v", err)
 	}
 	t.Cleanup(func() {
 		if destroyErr := sealed.Destroy(); destroyErr != nil {
@@ -347,6 +347,30 @@ func TestNativeOperationsHonorACancelledContext(t *testing.T) {
 				t.Errorf("%s = %v, want context.Canceled", name, err)
 			}
 		})
+	}
+}
+
+// TestNativeKeyOperationsRefuseANilKey: each key-taking operation refuses a nil
+// enclave before it opens the device, so go-luks2 never borrows from one.
+func TestNativeKeyOperationsRefuseANilKey(t *testing.T) {
+	ctx := context.Background()
+	backend := Native{}
+	device := filepath.Join(t.TempDir(), "container.img")
+
+	ops := map[string]func() error{
+		"Format":  func() error { return backend.Format(ctx, device, nil) },
+		"Open":    func() error { return backend.Open(ctx, device, "bs-vg0_data", nil) },
+		"TestKey": func() error { return backend.TestKey(ctx, device, nil) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			if err := op(); !errors.Is(err, errNilKey) {
+				t.Errorf("%s(nil key) = %v, want errNilKey", name, err)
+			}
+		})
+	}
+	if _, err := os.Stat(device); !os.IsNotExist(err) {
+		t.Errorf("a refused nil key still touched the device: %v", err)
 	}
 }
 

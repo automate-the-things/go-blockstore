@@ -90,14 +90,14 @@ func (f *fakeLUKS) record(op string, args ...string) error {
 	return f.fail[op]
 }
 
-func (f *fakeLUKS) Format(_ context.Context, device string, key *enclave.MemoryEnclave) error {
+func (f *fakeLUKS) Format(_ context.Context, device string, key enclave.ByteAccess) error {
 	if !f.holdsKey(key) {
 		f.r.t.Errorf("Format was handed an empty passphrase for %s", device)
 	}
 	return f.record("format", device)
 }
 
-func (f *fakeLUKS) Open(_ context.Context, device, name string, key *enclave.MemoryEnclave) error {
+func (f *fakeLUKS) Open(_ context.Context, device, name string, key enclave.ByteAccess) error {
 	if !f.holdsKey(key) {
 		f.r.t.Errorf("Open was handed an empty passphrase for %s", device)
 	}
@@ -119,7 +119,7 @@ func (f *fakeLUKS) Close(_ context.Context, name string) error {
 }
 
 // holdsKey reports whether key is a live enclave with something in it.
-func (f *fakeLUKS) holdsKey(key *enclave.MemoryEnclave) bool {
+func (f *fakeLUKS) holdsKey(key enclave.ByteAccess) bool {
 	if key == nil {
 		return false
 	}
@@ -133,7 +133,7 @@ func (f *fakeLUKS) holdsKey(key *enclave.MemoryEnclave) bool {
 	return !empty
 }
 
-func (f *fakeLUKS) TestKey(_ context.Context, device string, _ *enclave.MemoryEnclave) error {
+func (f *fakeLUKS) TestKey(_ context.Context, device string, _ enclave.ByteAccess) error {
 	return f.record("test-key", device)
 }
 

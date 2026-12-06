@@ -641,8 +641,8 @@ func newTestProviderWith(t *testing.T, tweak func(map[string]string)) (*Provider
 // testSecretProvider hands out testSecret, in the enclave the contract calls
 // for. Every fixture provider gets one, because New refuses to build a provider
 // with no way to authenticate its peer.
-func testSecretProvider(_ context.Context, _ string) (*enclave.MemoryEnclave, error) {
-	enc, err := enclave.NewMemoryEnclaveSized(len(testSecret))
+func testSecretProvider(_ context.Context, _ string) (enclave.ByteAccess, error) {
+	enc, err := enclave.NewMemorySized(len(testSecret))
 	if err != nil {
 		return nil, err
 	}

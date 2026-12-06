@@ -157,7 +157,7 @@ func (m *Manager) CryptPath(volID string) string {
 // key fetches the passphrase for a volume as an enclave the caller must
 // destroy, failing clearly when the provider was configured for encryption
 // without a way to obtain keys.
-func (m *Manager) key(ctx context.Context, volID string) (*enclave.MemoryEnclave, error) {
+func (m *Manager) key(ctx context.Context, volID string) (enclave.ByteAccess, error) {
 	if m.keys == nil {
 		return nil, fmt.Errorf("%s: volume %q is encrypted but no KeyProvider is configured", m.errScope, volID)
 	}
@@ -165,7 +165,12 @@ func (m *Manager) key(ctx context.Context, volID string) (*enclave.MemoryEnclave
 	if err != nil {
 		return nil, fmt.Errorf("%s: obtaining key for %q: %w", m.errScope, volID, LockedMemoryError(m.errScope, err))
 	}
-	if enc == nil || !enc.IsAlive() || enc.Size() == 0 {
+	if enc == nil {
+		// A nil ByteAccess has no methods to call: go-enclave leaves a nil
+		// receiver outside its contract.
+		return nil, fmt.Errorf("%s: KeyProvider returned no usable key for %q", m.errScope, volID)
+	}
+	if !enc.IsAlive() || enc.Size() == 0 {
 		refusal := fmt.Errorf("%s: KeyProvider returned no usable key for %q", m.errScope, volID)
 		if destroyErr := enc.Destroy(); destroyErr != nil {
 			return nil, errors.Join(refusal, fmt.Errorf("%s: releasing it: %w", m.errScope, destroyErr))
@@ -176,7 +181,7 @@ func (m *Manager) key(ctx context.Context, volID string) (*enclave.MemoryEnclave
 }
 
 // withKey lends the volume's passphrase enclave to one operation and destroys it after; op must not destroy or retain it.
-func (m *Manager) withKey(ctx context.Context, volID string, op func(key *enclave.MemoryEnclave) error) error {
+func (m *Manager) withKey(ctx context.Context, volID string, op func(key enclave.ByteAccess) error) error {
 	enc, err := m.key(ctx, volID)
 	if err != nil {
 		return err
@@ -219,7 +224,7 @@ func (m *Manager) withKey(ctx context.Context, volID string, op func(key *enclav
 // The passphrase never leaves the process: it stays in its enclave and is lent
 // to go-luks2, which borrows it for the derivation, with no file descriptor.
 func (m *Manager) Format(ctx context.Context, volID, device string) error {
-	err := m.withKey(ctx, volID, func(key *enclave.MemoryEnclave) error {
+	err := m.withKey(ctx, volID, func(key enclave.ByteAccess) error {
 		return m.backend.Format(ctx, device, key)
 	})
 	if err != nil {
@@ -230,7 +235,7 @@ func (m *Manager) Format(ctx context.Context, volID, device string) error {
 
 // Open unlocks the container and exposes its plaintext mapping.
 func (m *Manager) Open(ctx context.Context, volID, device string) error {
-	err := m.withKey(ctx, volID, func(key *enclave.MemoryEnclave) error {
+	err := m.withKey(ctx, volID, func(key enclave.ByteAccess) error {
 		return m.backend.Open(ctx, device, m.MappingName(volID), key)
 	})
 	if err != nil {
@@ -255,7 +260,7 @@ func (m *Manager) Close(ctx context.Context, volID string) error {
 // establish that the volume it is about to produce will be openable before it
 // creates anything, rather than after it has copied the image.
 func (m *Manager) TestPassphrase(ctx context.Context, volID, device string) error {
-	return m.withKey(ctx, volID, func(key *enclave.MemoryEnclave) error {
+	return m.withKey(ctx, volID, func(key enclave.ByteAccess) error {
 		return m.backend.TestKey(ctx, device, key)
 	})
 }

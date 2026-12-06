@@ -49,6 +49,10 @@ import (
 // keeping with the rest of the provider.
 type Native struct{}
 
+// errNilKey refuses a nil key enclave before go-luks2 sees it: go-enclave
+// leaves a nil ByteAccess outside its contract.
+var errNilKey = errors.New("luks: no key enclave was given")
+
 // Ensure the backend satisfies the seam at compile time.
 var _ Backend = Native{}
 
@@ -63,7 +67,10 @@ const hashFunc = crypto.SHA512
 
 // Format writes a LUKS2 header onto the device with every cryptographic
 // parameter pinned. See Manager.Format for what each one is and why.
-func (Native) Format(ctx context.Context, device string, key *enclave.MemoryEnclave) error {
+func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess) error {
+	if key == nil {
+		return errNilKey
+	}
 	return withVolume(ctx, device, func(v *luks2.Volume) error {
 		return v.Format(ctx, key, luks2.FormatParams{
 			Cipher:     cipher + "-" + cipherMode,
@@ -101,7 +108,10 @@ func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) err
 // mapping from the backing device at the moment it opens it. That is what makes
 // growing a container a matter of growing the logical volume and re-opening —
 // see each provider's resize path.
-func (Native) Open(ctx context.Context, device, name string, key *enclave.MemoryEnclave) error {
+func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
+	if key == nil {
+		return errNilKey
+	}
 	return withVolume(ctx, device, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
@@ -124,7 +134,10 @@ func (Native) Close(ctx context.Context, name string) error {
 // digest, and no device-mapper mapping is created. So a restore can establish
 // that the volume it is about to produce will be openable before it creates
 // anything, rather than after it has copied the image.
-func (Native) TestKey(ctx context.Context, device string, key *enclave.MemoryEnclave) error {
+func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess) error {
+	if key == nil {
+		return errNilKey
+	}
 	return withVolume(ctx, device, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {

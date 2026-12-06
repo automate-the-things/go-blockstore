@@ -49,17 +49,17 @@ func unsupported(op string) error {
 		common.ErrUnsupported, op)
 }
 
-func (Native) Format(context.Context, string, *enclave.MemoryEnclave) error {
+func (Native) Format(context.Context, string, enclave.ByteAccess) error {
 	return unsupported("format")
 }
 
-func (Native) Open(context.Context, string, string, *enclave.MemoryEnclave) error {
+func (Native) Open(context.Context, string, string, enclave.ByteAccess) error {
 	return unsupported("open")
 }
 
 func (Native) Close(context.Context, string) error { return unsupported("close") }
 
-func (Native) TestKey(context.Context, string, *enclave.MemoryEnclave) error {
+func (Native) TestKey(context.Context, string, enclave.ByteAccess) error {
 	return unsupported("passphrase check")
 }
 
