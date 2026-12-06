@@ -3025,7 +3025,7 @@ jobs:
             local tok=""
             [ -r "$TOKEN_FILE" ] ||
               die "the reviewer token $TOKEN_FILE is not mounted on this runner"
-            IFS= read -r tok < "$TOKEN_FILE" || true
+            IFS= read -r tok < "$TOKEN_FILE" || true  # guard:fail-open read exits 1 at EOF on a token file with no trailing newline while tok is still set; the check below refuses an empty or malformed token
             tok=${tok%$'\r'}
             [ -n "$tok" ] || die "the reviewer token $TOKEN_FILE is empty"
             if [ "$FORGE" = github ]; then
@@ -3417,7 +3417,7 @@ jobs:
             local rc=0 out
             out=$(route-labels --pr --stdin 2> "$WORK/route.err") || rc=$?
             [ "$rc" = 0 ] ||
-              die "$(cat "$WORK/route.err" 2>/dev/null || true) (route-labels exit $rc; fix the PR's labels)"
+              die "$(cat "$WORK/route.err" 2>/dev/null || true) (route-labels exit $rc; fix the PR's labels)"  # guard:fail-open route.err only adds detail to a die that is already failing the step; a missing file must not replace that message
             printf '%s\n' "$out"
           }
           # Assigned, then read: a failed route in a here-string would not stop the step.
@@ -4211,7 +4211,7 @@ jobs:
             rm -f "$WORK/dep.zip" "$WORK/dep.err"
           done < "$WORK/deps.want"
           sort -u "$WORK/deps.pubbase" -o "$WORK/deps.pubbase"
-          grep -vxF -f "$WORK/deps.pubbase" "$WORK/deps.pubhead" | sort -u > "$WORK/deps.pub" || true
+          grep -vxF -f "$WORK/deps.pubbase" "$WORK/deps.pubhead" | sort -u > "$WORK/deps.pub" || true  # guard:fail-open grep exits 1 when head adds no public module over base, which is a correct empty list; this step just wrote both inputs
           # The changed go.sum lines' public modules, after the bumps (v5.10.3).
           [ ! -s "$WORK/deps.pubsum" ] || sort -u "$WORK/deps.pubsum" >> "$WORK/deps.pub"
           install -d -m 0755 "$DEPS/proxy"
@@ -4440,11 +4440,11 @@ jobs:
 
           # Nothing uid 1000 started outlives the review: kill(-1) as uid 1000
           # reaches every uid 1000 process but the caller.
-          for _ in 1 2; do as_codex bash -c 'kill -KILL -1' 2>/dev/null || true; sleep 1; done
+          for _ in 1 2; do as_codex bash -c 'kill -KILL -1' 2>/dev/null || true; sleep 1; done  # guard:fail-open kill -1 fails with ESRCH once no uid 1000 process is left, the state this loop wants
           # The codex process tree is gone: print the tail of its log for the
           # run record while workflow commands are still stopped, then resume.
           # A tail carrying the login is withheld: the job log is public too.
-          tail -n 40 "$WORK/codex.log" > "$WORK/codex.tail" || true
+          tail -n 40 "$WORK/codex.log" > "$WORK/codex.tail" || true  # guard:fail-open the log tail is only for the run record and is absent if codex never started; the verdict comes from findings.json
           if leaks "$WORK/codex.tail"; then
             echo "(the tail of the codex log carries the Codex login; withheld)"
           else
@@ -4476,7 +4476,7 @@ jobs:
           # unread get one more pass, on those files only, in the time the job
           # has left (at most the first pass's limit, none under 600 s).
           # Only paths of the change count, so the list is the diff's own.
-          unread=$(jq -r '(.unread // [])[]' "$WORK/findings.json" | grep -Fxf <(printf '%s\n' "$files") || true)
+          unread=$(jq -r '(.unread // [])[]' "$WORK/findings.json" | grep -Fxf <(printf '%s\n' "$files") || true)  # guard:fail-open grep exits 1 when no changed file is unread; codex_pass shape-checked findings.json (findings_ok) so jq does not fail here, and findings_ok checks it again before any verdict
           if [ -n "$unread" ]; then
             more=$(( $(cat "$WORK/job-start") + JOB_BUDGET - $(date +%s) - 30 - 440 ))
             [ "$more" -le "$limit" ] || more=$limit
@@ -4499,7 +4499,7 @@ jobs:
                         unread: [(.[1].unread // [])[] | select(IN($u[]))]}' \
                 "$WORK/findings.json" "$WORK/findings2.json" > "$WORK/merged.json"
               mv "$WORK/merged.json" "$WORK/findings.json"
-              unread=$(jq -r '.unread[]' "$WORK/findings.json" | grep -Fxf <(printf '%s\n' "$files") || true)
+              unread=$(jq -r '.unread[]' "$WORK/findings.json" | grep -Fxf <(printf '%s\n' "$files") || true)  # guard:fail-open grep exits 1 when no changed file is unread; codex_pass shape-checked findings.json (findings_ok) so jq does not fail here, and findings_ok checks it again before any verdict
             fi
           fi
           # The changed files still unread, for the verdict.
@@ -4514,7 +4514,7 @@ jobs:
           [ -e "$WORK/lib.sh" ] || exit 0
           # shellcheck source=/dev/null
           . "$WORK/lib.sh"
-          for _ in 1 2; do as_codex bash -c 'kill -KILL -1' 2>/dev/null || true; sleep 1; done
+          for _ in 1 2; do as_codex bash -c 'kill -KILL -1' 2>/dev/null || true; sleep 1; done  # guard:fail-open kill -1 fails with ESRCH once no uid 1000 process is left, the state this loop wants
           f=$CODEX_JOB_HOME/auth.json
           if [ -f "$f" ] && [ ! -L "$f" ]; then shred -u "$f"; fi
           rm -rf "$CODEX_JOB_HOME"
@@ -5660,7 +5660,7 @@ jobs:
           }
           # Nothing uid 1000 started outlives a run: kill(-1) as uid 1000
           # reaches every uid 1000 process but the caller.
-          reap() { for _ in 1 2; do as_reviewer bash -c 'kill -KILL -1' 2>/dev/null || true; sleep 1; done; }
+          reap() { for _ in 1 2; do as_reviewer bash -c 'kill -KILL -1' 2>/dev/null || true; sleep 1; done; }  # guard:fail-open kill -1 fails with ESRCH once no uid 1000 process is left, the state this loop wants
           LIB
           # shellcheck source=/dev/null
           . "$WORK/lib.sh"
@@ -5668,7 +5668,7 @@ jobs:
           # FAIL CLOSED on the credential: no token, no review.
           [ -r "$TOKEN_FILE" ] || die "the reviewer token $TOKEN_FILE is not mounted on this runner"
           tok=""
-          IFS= read -r tok < "$TOKEN_FILE" || true
+          IFS= read -r tok < "$TOKEN_FILE" || true  # guard:fail-open read exits 1 at EOF on a token file with no trailing newline while tok is still set; the check below refuses an empty or malformed token
           tok=${tok%$'\r'}
           [[ $tok =~ ^[A-Za-z0-9._-]+$ ]] ||
             { unset tok; die "the reviewer token $TOKEN_FILE is empty or not a Gitea token"; }
@@ -5895,7 +5895,7 @@ jobs:
                 < /dev/null > "$WORK/out.$n" 2> "$WORK/log.$n" ) || rc=$?
             reap
             echo "opencode run $n ended with exit $rc."
-            tail -n 20 "$WORK/log.$n" || true
+            tail -n 20 "$WORK/log.$n" || true  # guard:fail-open the log tail is only for the run record; the run's exit status rc is reported above and judged separately
             echo "::$stop::"
           }
           # The last complete marked block of run $n, at most 64 KiB, or fail.
@@ -5969,7 +5969,7 @@ jobs:
         run: |
           if [ -f "$WORK/lib.sh" ]; then
             # shellcheck source=/dev/null
-            ( . "$WORK/lib.sh"; reap ) || true
+            ( . "$WORK/lib.sh"; reap ) || true  # guard:fail-open best-effort reap in the cleanup step; a reap that finds nothing to kill is not a failure
           fi
           if [ -s "$WORK/error" ]; then echo "::error::the advisory opencode review of $EVENT_SHA did not complete: $(head -c 2000 "$WORK/error")"; fi
           rm -rf "$WORK" "$OC_HOME" "$OC_CONF" "$OC_XDG" "$OC_DATA"
