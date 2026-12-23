@@ -206,10 +206,11 @@ belongs to another volume group is refused.
 
 | Target | Covers | Needs |
 |---|---|---|
-| `make test GO_BUILD_TAGS=drbd` | Unit tests against a fake runner, mounter and mount table | Nothing |
+| `make test` | Unit tests against a fake runner, mounter and mount table | Nothing |
 | `make integration-test-drbd` | Real DRBD on two nodes | Root, DRBD 9, a disposable volume group, a peer, a secret file |
 
-Plain `make test` does not compile this package, because its files need the `drbd` tag.
+`make test` compiles this package, because `TAGS` in the `Makefile` defaults to `drbd`.
+`make test TAGS=` and a plain `go test ./...` leave it out.
 
 No run of the integration suite on a real pair is recorded. It reads variables that
 start with `GO_BLOCKSTORE_DRBD_` and destroys data (`pkg/drbd/integration_test.go`). It
