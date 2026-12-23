@@ -122,7 +122,9 @@ func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) err
 // The mapping decides the result. An error means this call left none, except that
 // one matching dmcrypt.ErrStillLive means go-luks2 could not confirm it removed
 // what a failed activation created. Nil means the mapping exists, even when
-// giving up the header's lock or closing the container failed afterwards.
+// giving up the header's lock or closing the container failed afterwards. That
+// holds for this method alone: Manager.Open also releases the key it was given,
+// and fails when that does, with the mapping live (#133).
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
@@ -195,9 +197,27 @@ func withLockedVolume(ctx context.Context, device string, release func(*containe
 	}, opts...)
 	if err != nil {
 		renameDevice(err, lock.path(), device)
-		err = fmt.Errorf("%s: %w", device, err)
+		err = &deviceError{err: err, message: device + ": " + renameIn(err.Error(), lock.path(), device)}
 	}
 	return err
+}
+
+// deviceError is err under the caller's device path. It has a message of its own
+// because an error such as fmt.Errorf's keeps the text it was made with, whatever
+// renameDevice does to the fields of the errors beneath it.
+type deviceError struct {
+	err     error
+	message string
+}
+
+func (e *deviceError) Error() string { return e.message }
+
+func (e *deviceError) Unwrap() error { return e.err }
+
+// renameIn returns text with device wherever it names descriptor. The boundary
+// keeps descriptor 7 from matching in descriptor 71.
+func renameIn(text, descriptor, device string) string {
+	return regexp.MustCompile(regexp.QuoteMeta(descriptor)+`\b`).ReplaceAllLiteralString(text, device)
 }
 
 // renameDevice puts the caller's device path wherever err, or an error it wraps,
@@ -214,8 +234,7 @@ func renameDevice(err error, descriptor, device string) {
 		rename(&e.Path)
 		// Written only on a match: the error could be a variable others read.
 		if strings.Contains(e.Detail, descriptor) {
-			// The boundary keeps descriptor 7 from matching in descriptor 71.
-			e.Detail = regexp.MustCompile(regexp.QuoteMeta(descriptor)+`\b`).ReplaceAllLiteralString(e.Detail, device)
+			e.Detail = renameIn(e.Detail, descriptor, device)
 		}
 	case *luks2.FIPSImportRequiredError:
 		rename(&e.Device)

@@ -611,6 +611,7 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 		const other = "/dev/other"
 		var descriptor string
 		var fields map[string]*string
+		var tree func() error
 		err := withCheckedVolume(context.Background(), device, func(v *luks2.Volume) error {
 			descriptor = v.Path()
 			read := &os.PathError{Op: "read", Path: descriptor, Err: unix.EIO}
@@ -632,7 +633,10 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 				"the second Error.Detail":        &second.Detail,
 				"another descriptor's Detail":    &foreign.Detail,
 			}
-			return errors.Join(first, fmt.Errorf("wrapped: %w", errors.Join(second, foreign)))
+			tree = func() error {
+				return errors.Join(first, fmt.Errorf("wrapped: %w", errors.Join(second, foreign)))
+			}
+			return tree()
 		}, luks2.WithReadOnly())
 
 		want := map[string]string{
@@ -653,6 +657,16 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 		var fips *luks2.FIPSImportRequiredError
 		if !errors.As(err, &fips) || fips.Device != device {
 			t.Errorf("withCheckedVolume = %v, want a FIPSImportRequiredError for %s", err, device)
+		}
+		for _, wanted := range []error{luks2.ErrIO, unix.EIO, unix.EWOULDBLOCK} {
+			if !errors.Is(err, wanted) {
+				t.Errorf("withCheckedVolume = %v, want it to match %v", err, wanted)
+			}
+		}
+		// fmt.Errorf's wrapper keeps the text it was made with. Made again from
+		// the corrected fields, the tree has the text a caller is to see.
+		if got, wanted := err.Error(), device+": "+tree().Error(); got != wanted {
+			t.Errorf("the message is\n%s\nwant\n%s", got, wanted)
 		}
 	})
 }
