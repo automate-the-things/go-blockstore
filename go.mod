@@ -1,6 +1,6 @@
 module github.com/jeremyhahn/go-blockstore
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/jeremyhahn/go-enclave v0.12.0-alpha
