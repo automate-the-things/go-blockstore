@@ -85,6 +85,32 @@ func newContainerFile(t *testing.T, size int64) string {
 	return path
 }
 
+// newFastContainerFile is newContainerFile with a passphrase that is cheap to
+// try, for a test that tries it many times: its iteration count is go-luks2's
+// floor instead of a calibrated one.
+func newFastContainerFile(t *testing.T) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "container.img")
+	if err := errors.Join(os.WriteFile(path, nil, 0o600), os.Truncate(path, 32<<20)); err != nil {
+		t.Fatalf("creating the backing file: %v", err)
+	}
+	ctx := context.Background()
+	err := withVolume(ctx, path, func(v *luks2.Volume) error {
+		return v.Format(ctx, luksTestPassphrase(t), luks2.FormatParams{
+			Cipher:     cipher + "-" + cipherMode,
+			KeySize:    keySizeBits,
+			Hash:       hashFunc,
+			SectorSize: sectorSize,
+			KDF:        luks2.KDFParams{Type: luks2.KDFType(pbkdf), Hash: hashFunc, Iterations: 210_000},
+		})
+	})
+	if err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	return path
+}
+
 // TestNativeFormatPinsFIPSParameters asserts the written header's parameters; go-luks2's defaults are not FIPS-approved.
 func TestNativeFormatPinsFIPSParameters(t *testing.T) {
 	device := newContainerFile(t, 32<<20)
@@ -271,8 +297,11 @@ func TestNativeRefusesADMIntegrityContainer(t *testing.T) {
 	for name, op := range keyOperations(device) {
 		t.Run(name, func(t *testing.T) {
 			key := &countingKey{ByteAccess: luksTestPassphrase(t)}
-			if err := op(context.Background(), key); !errors.Is(err, errIntegrity) {
-				t.Errorf("%s = %v, want %v", name, err, errIntegrity)
+			err := op(context.Background(), key)
+			for _, want := range []error{errIntegrity, luks2.ErrUnsupported} {
+				if !errors.Is(err, want) {
+					t.Errorf("%s = %v, want it to match %v", name, err, want)
+				}
 			}
 			if got := key.borrows.Load(); got != 0 {
 				t.Errorf("%s borrowed the passphrase %d times before refusing, want 0", name, got)
@@ -295,17 +324,24 @@ func TestNativeRefusesADMIntegrityContainer(t *testing.T) {
 }
 
 // TestNativeRefusesOnlyTheExactIntegrityMember: LUKS2 names are case-sensitive,
-// so a foreign member Integrity does not make a dm-integrity segment.
+// so a foreign member Integrity does not make a dm-integrity segment. TestKey
+// has to succeed on it. Open cannot map an image file, so what it has to do is
+// get past the check and try the passphrase.
 func TestNativeRefusesOnlyTheExactIntegrityMember(t *testing.T) {
 	device := newContainerFile(t, 32<<20)
 	luktest.Rewrite(t, device, addIntegrity("Integrity"))
+	ops := keyOperations(device)
 
-	for name, op := range keyOperations(device) {
-		t.Run(name, func(t *testing.T) {
-			if err := op(context.Background(), luksTestPassphrase(t)); errors.Is(err, errIntegrity) {
-				t.Errorf("%s = %v for a segment with no member integrity", name, err)
-			}
-		})
+	if err := ops["TestKey"](context.Background(), luksTestPassphrase(t)); err != nil {
+		t.Errorf("TestKey = %v for a segment with no member integrity, want success", err)
+	}
+
+	key := &countingKey{ByteAccess: luksTestPassphrase(t)}
+	if err := ops["Open"](context.Background(), key); errors.Is(err, errIntegrity) {
+		t.Errorf("Open = %v for a segment with no member integrity", err)
+	}
+	if key.borrows.Load() == 0 {
+		t.Error("Open never tried the passphrase, so it did not get past the check")
 	}
 }
 
@@ -349,11 +385,13 @@ func (c hookedContext) Err() error {
 }
 
 // TestNativeRefusesAHeaderRewrittenDuringTheOperation plays a writer that obeys
-// the lock and turns the container into a dm-integrity one at the first, then
-// the second, then the third opportunity, until there is none left. However
-// late it gets in, the header the key is tried on is the one that was checked.
+// the lock and tries to turn the container into a dm-integrity one at the
+// first, then the second, then the third opportunity, until the operation
+// offers no more. Where it gets in, the operation refuses the container; where
+// the lock keeps it out, the header the key is tried on is the one that was
+// checked.
 func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
-	device := newContainerFile(t, 32<<20)
+	device := newFastContainerFile(t)
 	pristine, err := os.ReadFile(device)
 	if err != nil {
 		t.Fatalf("reading the container: %v", err)
@@ -361,6 +399,7 @@ func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
 
 	for name, op := range keyOperations(device) {
 		t.Run(name, func(t *testing.T) {
+			rewrites, denials := 0, 0
 			for opportunity := int64(1); ; opportunity++ {
 				if err := os.WriteFile(device, pristine, 0o600); err != nil {
 					t.Fatalf("restoring the container: %v", err)
@@ -374,17 +413,104 @@ func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
 					}
 				}}
 				err := op(ctx, luksTestPassphrase(t))
-				if !rewritten {
-					if opportunity == 1 {
-						t.Fatal("the writer never got in, so this test shows nothing")
-					}
-					return
+				if calls.Load() < opportunity {
+					break
 				}
-				if !errors.Is(err, errIntegrity) {
-					t.Fatalf("%s = %v for a container rewritten at opportunity %d, want %v",
-						name, err, opportunity, errIntegrity)
+				if rewritten {
+					rewrites++
+				} else {
+					denials++
+				}
+				if errors.Is(err, errIntegrity) != rewritten {
+					t.Fatalf("%s = %v at opportunity %d (rewritten: %v); want %v exactly when rewritten",
+						name, err, opportunity, rewritten, errIntegrity)
+				}
+				if name == "TestKey" && !rewritten && err != nil {
+					t.Fatalf("TestKey = %v at opportunity %d, where the writer was kept out", err, opportunity)
 				}
 			}
+			if rewrites == 0 {
+				t.Error("the writer never got in, so this test shows nothing")
+			}
+			if denials == 0 {
+				t.Error("the writer was never kept out, so no opportunity came after the check")
+			}
+		})
+	}
+}
+
+// TestOpenRemovesOnlyTheMappingItCreated: an Open that fails after its
+// activation leaves no plaintext mapping behind, whether or not its caller is
+// still waiting, and one that activated nothing removes nothing.
+func TestOpenRemovesOnlyTheMappingItCreated(t *testing.T) {
+	const mapping = "bs-vg0_rollback"
+	errActivate := errors.New("the activation failed")
+	errRelease := errors.New("the release failed")
+	errDeactivate := errors.New("the deactivation failed")
+	device := newFastContainerFile(t)
+
+	cases := map[string]struct {
+		passphrase                     string // the container's own when empty
+		cancel                         bool   // the caller gives up once the mapping exists
+		activate, release, deactivate  error
+		want                           []error
+		wantActivations, wantRollbacks int
+	}{
+		"success":                      {wantActivations: 1},
+		"release fails":                {release: errRelease, want: []error{errRelease}, wantActivations: 1, wantRollbacks: 1},
+		"release fails, canceled":      {cancel: true, release: errRelease, want: []error{errRelease}, wantActivations: 1, wantRollbacks: 1},
+		"release and rollback fail":    {release: errRelease, deactivate: errDeactivate, want: []error{errRelease, errDeactivate}, wantActivations: 1, wantRollbacks: 1},
+		"activation fails":             {activate: errActivate, want: []error{errActivate}, wantActivations: 1},
+		"activation and release fail":  {activate: errActivate, release: errRelease, want: []error{errActivate, errRelease}, wantActivations: 1},
+		"wrong key, and release fails": {passphrase: "not-the-passphrase", release: errRelease, want: []error{errRelease}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			key := luksTestPassphrase(t)
+			if tc.passphrase != "" {
+				key = sealTestPassphrase(t, tc.passphrase)
+			}
+
+			activations, rollbacks := 0, 0
+			err := openMapping(ctx, device, mapping, key, openSteps{
+				activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) error {
+					activations++
+					if name != mapping {
+						t.Errorf("activated %q, want %q", name, mapping)
+					}
+					if tc.cancel {
+						cancel()
+					}
+					return tc.activate
+				},
+				deactivate: func(ctx context.Context, name string) error {
+					rollbacks++
+					if name != mapping {
+						t.Errorf("deactivated %q, want %q", name, mapping)
+					}
+					if ctx.Err() != nil {
+						t.Errorf("the rollback was given a context that has ended: %v", ctx.Err())
+					}
+					return tc.deactivate
+				},
+				release: func(l *containerLock) error { return errors.Join(l.release(), tc.release) },
+			})
+
+			if (err == nil) != (len(tc.want) == 0) {
+				t.Errorf("openMapping = %v, want errors %v", err, tc.want)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("openMapping = %v, want it to match %v", err, want)
+				}
+			}
+			if activations != tc.wantActivations || rollbacks != tc.wantRollbacks {
+				t.Errorf("%d activations and %d rollbacks, want %d and %d",
+					activations, rollbacks, tc.wantActivations, tc.wantRollbacks)
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
 		})
 	}
 }
