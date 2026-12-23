@@ -1,7 +1,7 @@
 # go-blockstore
 
 > **Status: REFERENCE** · Scope: the go-blockstore Go module · Last verified: 2026-12-23
-> What the module must do is specified in [docs/SPEC.md](docs/SPEC.md).
+> The detail of each feature is in [docs/](docs/README.md).
 
 go-blockstore is a Go library that manages block volumes on Linux.
 Your program uses it to create, attach, mount, grow, snapshot and delete volumes.
@@ -26,18 +26,83 @@ DRBD or a real pair of nodes is recorded. Try them with data you can lose.
 Local volumes are tested with fakes in CI. A separate suite runs them against real LVM
 on a loop device. An operator starts it by hand.
 
-## Layout
+## Install
 
+```sh
+go get github.com/jeremyhahn/go-blockstore@v0.6.0-alpha
 ```
-pkg/
-  common/    interfaces, value types, sentinel errors, injected Coordinator
-  factory/   name-keyed provider registry (thread-safe), build-tag convention
-  local/     always-compiled LVM + LUKS2 provider (no build tag)
-  drbd/      DRBD 9 replicated provider (build tag: drbd)
-  ha/        lease-based HA controller — promote/demote/fence, no build tag
-  preflight/ startup privilege checks — probes device-mapper, mount(2) and the
-             kernel keyring, and refuses a deployment that cannot serve them
+
+You need the Go version named in [go.mod](go.mod) or later. The host needs more:
+
+- [Tools and kernel for local volumes](docs/local-volumes/user.md#prerequisites)
+- [Tools and kernel for replicated volumes](docs/replicated-volumes/user.md#prerequisites)
+- [Privileges, on a host and in a container](docs/privilege-preflight/user.md#prerequisites)
+
+To include the DRBD provider, build your program with its tag:
+
+```sh
+go build -tags drbd ./...
 ```
+
+## Example
+
+This program creates a 10 GiB volume in the LVM volume group `vg0` and mounts it at
+`/srv/data`. The directory must already exist. Run it as root.
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/factory"
+)
+
+func main() {
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context) error {
+	p, err := factory.NewProvider("local", map[string]string{"volume_group": "vg0"})
+	if err != nil {
+		return err
+	}
+	vol, err := p.Provision(ctx, common.VolumeSpec{
+		Name:      "data",
+		SizeBytes: 10 << 30,
+		FSType:    "ext4",
+	})
+	if err != nil {
+		return err
+	}
+	// An empty node ID means this node.
+	if _, err := p.Attach(ctx, vol.ID, ""); err != nil {
+		return err
+	}
+	return p.Mount(ctx, vol.ID, "/srv/data", common.MountOptions{})
+}
+```
+
+If a privilege is missing, `NewProvider` returns an error that names the cause and the
+fix. See [troubleshooting](docs/privilege-preflight/user.md#troubleshooting).
+
+## Features
+
+| Feature | What it does |
+|---|---|
+| [volume-provider](docs/volume-provider/) | The interfaces, the shared errors and the registry that builds a provider by name |
+| [local-volumes](docs/local-volumes/) | LVM volumes on one node, with snapshots |
+| [volume-encryption](docs/volume-encryption/) | LUKS2 encryption for both providers, without the `cryptsetup` program |
+| [replicated-volumes](docs/replicated-volumes/) | Volumes kept identical on two nodes with DRBD. Tested with fakes only |
+| [volume-failover](docs/volume-failover/) | One lease per volume decides which node may be primary. Tested with fakes only |
+| [privilege-preflight](docs/privilege-preflight/) | Checks the needed kernel privileges when a provider is built |
+| [mount-guards](docs/mount-guards/) | Finds mounts other containers cannot see, misplaced key files and leftover encrypted mappings |
+
+[docs/](docs/README.md) lists all documents. Planned work is in [ROADMAP.md](ROADMAP.md).
 
 ## Limits
 
@@ -77,3 +142,10 @@ skip.
 | `make integration-test-drbd` | Root, a real DRBD pair and `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/replicated-volumes/engineering.md#test-strategy) |
 | `make preflight-matrix` | [Docker and `/dev/mapper/control`](docs/privilege-preflight/engineering.md#the-preflight-matrix) |
 | `make test-kernel-mountinfo`, `make test-kernel-keypath`, `make test-kernel-dm` | [A suitable live kernel](docs/mount-guards/engineering.md#test-strategy) |
+
+## Licence
+
+go-blockstore is available under either of two licences:
+
+- [GNU Affero General Public License v3.0](LICENSE)
+- [Commercial licence](LICENSE-COMMERCIAL.md)
