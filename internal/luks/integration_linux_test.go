@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -119,14 +120,14 @@ func newLoopContainer(t *testing.T) loopContainer {
 
 	const volume = "lock"
 	vg := fmt.Sprintf("bsit%dx0", os.Getpid()) // pkg/local counts from 1
-	runLVM(t, "pvcreate", "--force", "--yes", loopDev.Name())
-	runLVM(t, "vgcreate", vg, loopDev.Name())
+	runCommand(t, "pvcreate", "--force", "--yes", loopDev.Name())
+	runCommand(t, "vgcreate", vg, loopDev.Name())
 	t.Cleanup(func() {
 		if out, err := exec.Command("vgremove", "--force", vg).CombinedOutput(); err != nil {
 			t.Errorf("removing the volume group %s: %v\n%s", vg, err, out)
 		}
 	})
-	runLVM(t, "lvcreate", "--yes", "--name", volume, "--extents", "100%FREE", "--setautoactivation", "n", vg)
+	runCommand(t, "lvcreate", "--yes", "--name", volume, "--extents", "100%FREE", "--setautoactivation", "n", vg)
 
 	c := loopContainer{
 		device:  fmt.Sprintf("/dev/%s/%s", vg, volume),
@@ -138,8 +139,8 @@ func newLoopContainer(t *testing.T) loopContainer {
 	return c
 }
 
-// runLVM runs one LVM command and fails the test with its output.
-func runLVM(t *testing.T, name string, args ...string) {
+// runCommand runs one command and fails the test with its output.
+func runCommand(t *testing.T, name string, args ...string) {
 	t.Helper()
 	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
 		t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, out)
@@ -177,6 +178,54 @@ func writeLockIsFree(path string) (free bool, err error) {
 	}
 	// Nothing else uses this device, so the file is still the one just opened.
 	return true, unix.Unlink(lock)
+}
+
+// writeLockIsFreeInContainer is writeLockIsFree as a program in a container finds
+// it: in another mount namespace, with a /run of its own. The host's
+// /run/cryptsetup, which must exist, is mounted into it only when shared.
+func writeLockIsFreeInContainer(path string, shared bool) (free bool, err error) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Never unlocked, so the thread ends with this goroutine and takes the
+		// namespace with it.
+		runtime.LockOSThread()
+		if err = enterContainer(shared); err == nil {
+			free, err = writeLockIsFree(path)
+		}
+	}()
+	<-done
+	return free, err
+}
+
+// enterContainer moves the calling thread into the mount namespace that
+// writeLockIsFreeInContainer describes.
+func enterContainer(shared bool) error {
+	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+		return fmt.Errorf("creating a mount namespace: %w", err)
+	}
+	// Or the mounts below would appear on the host too.
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("making the namespace's mounts private: %w", err)
+	}
+	host, err := os.OpenFile("/run/cryptsetup", unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("opening the host's lock directory: %w", err)
+	}
+	defer func() { _ = host.Close() }()
+	if err := unix.Mount("tmpfs", "/run", "tmpfs", 0, ""); err != nil {
+		return fmt.Errorf("mounting the container's /run: %w", err)
+	}
+	if !shared {
+		return nil
+	}
+	if err := unix.Mkdir("/run/cryptsetup", 0o700); err != nil {
+		return fmt.Errorf("creating the mount point: %w", err)
+	}
+	if err := unix.Mount(descriptorPath(host), "/run/cryptsetup", "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("mounting the host's lock directory: %w", err)
+	}
+	return nil
 }
 
 // headerWriter wants to write a container's header. Once it has been refused
@@ -240,10 +289,26 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 	}
 }
 
-// closeLeftover closes the mapping a failed activation may have left under name,
-// if there is one, and only if it is over device: anything else is not this
-// test's. It asks for the device beneath and not Native.Mapping, which refuses a
-// mapping that was never resumed, for having no size.
+// ownMappingUUID returns the device-mapper UUID go-luks2, like cryptsetup, gives a
+// mapping called name over the container on device, cut to what the kernel stores.
+func ownMappingUUID(device, name string) (string, error) {
+	const longest = 128
+	var uuid string
+	err := withVolume(context.Background(), device, func(v *luks2.Volume) error {
+		header, err := v.Header(context.Background())
+		if err != nil {
+			return err
+		}
+		uuid = "CRYPT-LUKS2-" + strings.ReplaceAll(header.UUID(), "-", "") + "-" + name
+		return nil
+	}, luks2.WithReadOnly())
+	return uuid[:min(len(uuid), longest)], err
+}
+
+// closeLeftover closes the target a failed activation may have left under name,
+// if there is one, and only if its UUID says it is for the container on device:
+// anything else is not this test's. The activation can fail before it loads a
+// table, and a target without one has a UUID but no device beneath it.
 func closeLeftover(device, name string) error {
 	ctx := context.Background()
 	found, err := dmcrypt.Lookup(ctx, name)
@@ -253,22 +318,88 @@ func closeLeftover(device, name string) error {
 	if err != nil {
 		return err
 	}
-	backing, err := backingDevice(sysfsRoot, unix.Mkdev(found.Major, found.Minor))
+	own, err := ownMappingUUID(device, name)
 	if err != nil {
 		return err
 	}
-	beneath, err := blockDeviceNumber(backing)
-	if err != nil {
-		return err
-	}
-	own, err := blockDeviceNumber(device)
-	if err != nil {
-		return err
-	}
-	if beneath != own {
-		return fmt.Errorf("the mapping %s is over %s, not %s; it is left alone", name, backing, device)
+	if found.UUID != own {
+		return fmt.Errorf("the target %s has the UUID %q, not %q; it is left alone", name, found.UUID, own)
 	}
 	return (Native{}).Close(ctx, name)
+}
+
+// requireTarget checks whether device-mapper has a target called name.
+func requireTarget(t *testing.T, name string, want bool) {
+	t.Helper()
+	_, err := dmcrypt.Lookup(context.Background(), name)
+	if err != nil && !errors.Is(err, dmcrypt.ErrNotActive) {
+		t.Fatalf("looking up the target %s: %v", name, err)
+	}
+	if got := err == nil; got != want {
+		t.Fatalf("the target %s exists: %v, want %v", name, got, want)
+	}
+}
+
+// createEmptyTarget creates a target without a table, which is what an activation
+// that fails before it loads one leaves, and removes it with the test.
+func createEmptyTarget(t *testing.T, name, uuid string) {
+	t.Helper()
+	runCommand(t, "dmsetup", "create", name, "--uuid", uuid, "--notable")
+	t.Cleanup(func() {
+		err := (Native{}).Close(context.Background(), name)
+		if err != nil && !errors.Is(err, dmcrypt.ErrNotActive) {
+			t.Errorf("removing the target %s: %v", name, err)
+		}
+	})
+	requireTarget(t, name, true)
+}
+
+// TestIntegrationCloseLeftoverKnowsItsOwnTarget: closeLeftover removes the target
+// of this container, with a table or without, and no other.
+func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
+	container := newLoopContainer(t)
+	device, name := container.device, container.mapping
+
+	t.Run("no target", func(t *testing.T) {
+		if err := closeLeftover(device, name); err != nil {
+			t.Errorf("closeLeftover = %v, want nil", err)
+		}
+	})
+	t.Run("empty target", func(t *testing.T) {
+		uuid, err := ownMappingUUID(device, name)
+		if err != nil {
+			t.Fatalf("ownMappingUUID: %v", err)
+		}
+		createEmptyTarget(t, name, uuid)
+		if err := closeLeftover(device, name); err != nil {
+			t.Errorf("closeLeftover = %v, want nil", err)
+		}
+		requireTarget(t, name, false)
+	})
+	// go-luks2 chooses this one's UUID, and the name is long enough for it to be cut.
+	t.Run("loaded target", func(t *testing.T) {
+		long := name + strings.Repeat("x", dmcrypt.MaxNameLength-len(name))
+		if err := (Native{}).Open(context.Background(), device, long, luksTestPassphrase(t)); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			err := (Native{}).Close(context.Background(), long)
+			if err != nil && !errors.Is(err, dmcrypt.ErrNotActive) {
+				t.Errorf("closing the mapping %s: %v", long, err)
+			}
+		})
+		if err := closeLeftover(device, long); err != nil {
+			t.Errorf("closeLeftover = %v, want nil", err)
+		}
+		requireTarget(t, long, false)
+	})
+	t.Run("another container's target", func(t *testing.T) {
+		createEmptyTarget(t, name, "CRYPT-LUKS2-"+strings.Repeat("0", 32)+"-"+name)
+		if err := closeLeftover(device, name); err == nil {
+			t.Error("closeLeftover = nil, want the target reported")
+		}
+		requireTarget(t, name, true)
+	})
 }
 
 // TestIntegrationBlockDeviceHeaderStaysLocked competes for cryptsetup's own
@@ -298,6 +429,24 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 				return nil
 			}, luks2.WithReadOnly())
 		})
+	})
+	// What the README asks of a deployment, and what happens without it.
+	t.Run("from another container", func(t *testing.T) {
+		err := withCheckedVolume(context.Background(), device, func(*luks2.Volume) error {
+			if isFree, err := writeLockIsFreeInContainer(device, true); err != nil || isFree {
+				t.Errorf("where /run/cryptsetup is shared, the exclusive lock is free: %v, %v; want it held", isFree, err)
+			}
+			if isFree, err := writeLockIsFreeInContainer(device, false); err != nil || !isFree {
+				t.Errorf("where /run/cryptsetup is private, the exclusive lock is free: %v, %v; want it free", isFree, err)
+			}
+			return nil
+		}, luks2.WithReadOnly())
+		if err != nil {
+			t.Errorf("withCheckedVolume: %v", err)
+		}
+		if isFree, err := writeLockIsFreeInContainer(device, true); err != nil || !isFree {
+			t.Errorf("after the operation returned, the shared lock is free: %v, %v; want it free", isFree, err)
+		}
 	})
 	t.Run("TestKey", func(t *testing.T) {
 		requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
