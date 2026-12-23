@@ -5,7 +5,9 @@
 # fetched from github.com. Divergence outside the CUSTOMIZE blocks below is a
 # defect.
 #
-# ONE DELIBERATE DIVERGENCE, AHEAD OF THE TEMPLATE (#30): the four tool-install
+# TWO DELIBERATE DIVERGENCES FROM THE TEMPLATE.
+#
+# 1. AHEAD OF THE TEMPLATE (#30): the four tool-install
 # steps (golangci-lint, actionlint, gosec, govulncheck) no longer install over
 # the binaries the ci-runner image bakes. Template v1.12 still installs all four
 # unconditionally, so a straight re-copy of the template WOULD REVERT THIS and
@@ -13,12 +15,20 @@
 # forward on the next template sync, or take it from the template once the
 # template adopts it.
 #
-# v1.14/v1.15 (automatethethings#207, #209, #211): every job starts at once, so
-# a run takes as long as its slowest job. lint, build, security and test have
-# no `needs`; CI Gate, the one required check, needs every job and fails closed
-# on any result but success. This supersedes v1.9's staged ordering. push runs
-# on main only: automerge.yml v7's merge trains are PRs from merge-train/* and
-# get their CI from pull_request like any PR.
+# 2. BEHIND THE TEMPLATE (#107): `merge_group` and the docs-only path are the
+# template's idea in this file's own small form, the `changes` job. The template
+# does it in `preflight`. Drop this one at the template port, but keep its one
+# rule the template lacks: a file under a testdata/ directory, or a *.go file,
+# is never documentation. internal/guards/testdata/*/DEPLOY.md are fixtures.
+#
+# v1.14/v1.15 (automatethethings#207, #209, #211): lint and changes start at
+# once. build, security and test need only `changes`, which takes seconds, and
+# skip when a pull request changes nothing but documentation. CI Gate, the one
+# required check, needs every job and fails closed on any result but success,
+# except that skip. This supersedes v1.9's staged ordering. push runs on main
+# only: automerge.yml v7's merge trains are PRs from merge-train/* and get their
+# CI from pull_request like any PR, and a merge queue entry gets its CI from
+# merge_group.
 #
 # `fips` and `trivy` live in nightly.yml, not here (owner ruling 2026-08-20):
 # both verify slow-moving properties, and neither gates a merge. They are
@@ -37,6 +47,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue waits for CI Gate on the queue entry's own commit (#107).
+  # Every job runs there: the docs-only path is for pull_request alone.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:                    # re-fire a whole workflow; also the
                                         # only retry when a run was never
                                         # created
@@ -78,7 +92,67 @@ env:
   BUILD_TAGS: 'drbd'
 
 jobs:
-  # No job has `needs` (v1.14): all of them start at once.
+  # Is every changed file documentation? If so, build, security and test skip
+  # and CI Gate accepts the skip (#107). Not `paths-ignore`: the workflow would
+  # not run at all, and the required CI Gate would never report.
+  #
+  # Any doubt is `false`, which runs everything: another event, the label
+  # `ci:full`, a diff that fails or is empty, a path git has to quote. The label
+  # is read from the event, so put it on before the push that should run in full;
+  # a re-run reads the old event.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0              # the merge base of BASE and HEAD
+          persist-credentials: false
+
+      - name: Is every changed file documentation?
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT" != pull_request ]; then
+            echo "event $EVENT: full CI"
+          elif [ "$CI_FULL_LABEL" != false ]; then
+            echo "label ci:full: full CI"
+          # --no-renames: a Go file renamed to .md also lists the Go file.
+          elif ! files=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
+            echo "::warning::could not diff $BASE...$HEAD: full CI"
+          elif [ -z "$files" ]; then
+            echo "empty diff: full CI"
+          else
+            docs_only=true
+            while IFS= read -r f; do
+              # The first pattern that matches wins, so the exceptions lead.
+              case "$f" in
+                *.go|testdata/*|*/testdata/*) doc=false ;;
+                *.md|docs/*)                  doc=true ;;
+                *)                            doc=false ;;
+              esac
+              if [ "$doc" != true ]; then
+                echo "not documentation: $f"
+                docs_only=false
+                break
+              fi
+            done <<< "$files"
+          fi
+          echo "docs_only=$docs_only"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+  # No `needs` and no condition: a docs-only pull request runs this job too,
+  # because the guards below scan Markdown.
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -271,6 +345,8 @@ jobs:
 
   build:
     name: Build
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -297,8 +373,10 @@ jobs:
 
   security:
     name: Security
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    # No `needs` (v1.14): starts with lint and build, not after them.
+    # Needs only `changes`: starts with build and test, not after lint or them.
     # THE GO TOOLCHAIN IS CGROUP-UNAWARE. Inside a job container capped at
     # 16 GB, `nproc` still reports the HOST's cores and /proc/meminfo the
     # HOST's memory, so gosec defaults to a worker per host core and the GC has
@@ -476,9 +554,11 @@ jobs:
 
   test:
     name: Test
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    # No `needs` (v1.14): every job starts at once; CI Gate fails closed on
-    # any of them.
+    # Needs only `changes`: it does not wait for lint, build or security, and
+    # CI Gate fails closed on any of them.
     timeout-minutes: 15       # CUSTOMIZE: two packages of unit tests; the
                               # 900s go-test bound below fires first on a hang
     steps:
@@ -511,10 +591,12 @@ jobs:
     name: CI Gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [lint, security, build, test]
+    needs: [changes, lint, security, build, test]
     steps:
       - name: Fail closed on any non-success
         env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          RESULT_CHANGES: ${{ needs.changes.result }}
           RESULT_LINT: ${{ needs.lint.result }}
           RESULT_SECURITY: ${{ needs.security.result }}
           RESULT_BUILD: ${{ needs.build.result }}
@@ -525,17 +607,29 @@ jobs:
           # red gate read as a test failure while the tests never ran
           # (go-qrdb#42). An unreadable (empty)
           # result fails closed rather than passing.
+          #
+          # The one exception (#107): build, security and test may be skipped
+          # when `changes` said docs_only, exactly `true`. `changes` and lint
+          # must succeed always, so a `changes` that failed, and skipped the
+          # three by failing, is red.
           BAD=0
           check() {
             case "$2" in
               success) echo "OK   $1" ;;
-              skipped) echo "SKIP $1 (did not run — see its job)";              BAD=1 ;;
+              skipped)
+                if [ "$3" = may-skip ] && [ "$DOCS_ONLY" = true ]; then
+                  echo "OK   $1 (skipped: every changed file is documentation)"
+                else
+                  echo "SKIP $1 (did not run — see its job)"
+                  BAD=1
+                fi ;;
               "")      echo "FAIL $1 result is unreadable — failing closed";    BAD=1 ;;
               *)       echo "FAIL $1 ($2)";                                     BAD=1 ;;
             esac
           }
-          check lint     "$RESULT_LINT"
-          check security "$RESULT_SECURITY"
-          check build    "$RESULT_BUILD"
-          check test     "$RESULT_TEST"
+          check changes  "$RESULT_CHANGES"  must-run
+          check lint     "$RESULT_LINT"     must-run
+          check security "$RESULT_SECURITY" may-skip
+          check build    "$RESULT_BUILD"    may-skip
+          check test     "$RESULT_TEST"     may-skip
           exit $BAD
