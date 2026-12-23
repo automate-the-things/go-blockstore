@@ -1,53 +1,54 @@
 # go-blockstore roadmap
 
-> **Status: REFERENCE** · Owner: Software Department · Last verified: 2026-10-26
-> Changes are proposed by docs-only PR.
+> **Status: REFERENCE** · Scope: the go-blockstore Go module · Last verified: 2026-12-23
+> Features and their requirements are in [docs/SPEC.md](docs/SPEC.md).
 
 ## Mission
 
-Embedded block and volume storage for in-house services.
+Embedded block and volume storage for Go services.
 Lease-coordinated high availability, so one controller acts on a volume at a time.
 Consumed through go-quicbaas, not called directly by applications.
 
-## Current milestone
+## Milestones
 
-[Release candidate (M10)](../../milestone/10), target kind RC.
+- [Dev complete](../../milestone/1) — RC — projected date not set
+
+## Complete
+
+- **volume-provider** — volume contracts and a registry that builds providers by name — [v0.2.0-alpha](../../releases/tag/v0.2.0-alpha) — done
+- **local-volumes** — LVM volumes on one node — [v0.2.0-alpha](../../releases/tag/v0.2.0-alpha) — done
+- **replicated-volumes** — DRBD volumes across two nodes, tested with fakes and not on a recorded real pair — [v0.2.0-alpha](../../releases/tag/v0.2.0-alpha) — done
+- **privilege-preflight** — missing privileges are named when a provider is built — [v0.4.0-alpha](../../releases/tag/v0.4.0-alpha) — done
+- **mount-guards** — mount visibility, key-file placement and leftover mappings are checked and reported — [v0.4.0-alpha](../../releases/tag/v0.4.0-alpha) — done
 
 ## Now
 
-- [#75](../../issues/75) public release readiness signed off — in review
-- readiness: readiness PR #76 merged — in review
-- [#86](../../issues/86) release artifacts signed (IS-14) — open
-- [#87](../../issues/87) docs index and Serena config conform — open
+- **release-readiness** — the tracked tree is fit to publish, checked in CI — [#75](../../issues/75) — in review
 
 ## Next
 
-- readiness: release candidate tagged once #75 and #86 close — open
+- **volume-failover** — a node crash leads to takeover, or the limit is accepted and documented; the controller itself is in releases — [#126](../../issues/126) — open
+- **release-readiness** — no tracked file names a path of one developer's machine — [#116](../../issues/116) — open
+- **volume-encryption** — enclaves holding provider keys are frozen once filled; encryption itself is in releases — [#114](../../issues/114) — open
+- **release-readiness** — Go 1.27.5 and current go-enclave and go-luks2 — [#121](../../issues/121) — in review
+- **release-readiness** — comments and messages agree with the code — [#124](../../issues/124) — open
+- **volume-encryption** — the operator suite checks the sector size the library writes — [#122](../../issues/122) — open
+- **volume-encryption** — encrypted XFS uses its full size after a resize — [#123](../../issues/123) — open
+- **release-readiness** — release candidate tagged — release-readiness checklist — blocked: #75
 
 ## Later
 
-- [#97](../../issues/97) **VolumeProvider seam for go-trusted-platform's NBD export server** — accepted.
-  The consumer is go-trusted-platform `pkg/bootstrap/nbd`, through the go-quicbaas SDK, which re-exports it (go-quicbaas SPEC row `orchestration-volumes`); never a direct import.
-  The interface is go-blockstore's. It offers:
-  - **create**: a volume per device identity at a configured size, on first attach;
-  - **grow-only resize**: grow to a larger configured size, refuse to shrink;
-  - **attach to a device path**: a block device path the server reads and writes;
-  - **promote and demote**: make this node's replica the writable one, or give that up.
+- **docs-match-main** — the documentation says what main does today — [#129](../../issues/129) — open
+- **sbom** — signed SBOM on every release and a licence check on every pull request — [#120](../../issues/120) — open
 
-  The DRBD provider replicates each device's volume between the gateway pair.
-  A single boot node uses go-trusted-platform's local-file provider, which implements the same interface.
-  It lands with go-trusted-platform's gateway HA (#710) and second gateway (#596), not with its #689.
+## Future
 
-  Open questions, recorded and not decided here:
-  1. Promote and demote are performed by the provider only; go-trusted-platform's gateway HA (#710) decides which gateway is primary, and the provider elects none.
-  2. go-blockstore defines VolumeProvider in this form, so the server codes against one interface.
-  3. Size is in bytes, from the consumer's config. Resize happens when the configured size grows and the volume is next attached; there is no live resize under an attached client.
+None.
 
 ## Dependencies
 
-- Up: `github.com/jeremyhahn/go-enclave` v0.8.0-alpha, `github.com/jeremyhahn/go-luks2` v1.0.0-rc.2
-- Down: go-quicbaas
-
-## Non-goals
-
-Ownership boundaries are set in [00-ownership-and-sdk-boundary](../handbook/software/docs/00-ownership-and-sdk-boundary.md).
+- Up: go-enclave, pinned v0.12.0-alpha, needed v0.12.0-alpha
+- Up: go-luks2, pinned v1.0.3-rc.1, needed v1.0.3-rc.1
+- Down: go-quicbaas, the intended consumer
+- Down: go-trusted-platform's NBD export server ([#710](../../../go-trusted-platform/issues/710), [#596](../../../go-trusted-platform/issues/596)), through the go-quicbaas SDK; the provider seam it needs is recorded in [#97](../../issues/97) and not started
+- Standards watch: no draft standard is pinned
