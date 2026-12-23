@@ -210,8 +210,8 @@ func withLockedVolume(ctx context.Context, device string, release func(*containe
 	}()
 
 	err = withVolume(ctx, lock.path(), func(v *luks2.Volume) error {
-		if err := refuseIntegrity(ctx, v); err != nil {
-			return err
+		if refusal := refuseIntegrity(ctx, v); refusal != nil {
+			return refusal
 		}
 		return op(v)
 	}, opts...)
