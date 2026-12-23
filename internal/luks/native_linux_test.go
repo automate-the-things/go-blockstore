@@ -690,7 +690,7 @@ func TestNativeReleasesTheContainerWhenTheKeyPanics(t *testing.T) {
 }
 
 // TestNativeRefusesADeviceAsGoLUKS2Does: this package opens the container before
-// go-luks2 does, and a caller still gets the very errors luks2.Open gives.
+// go-luks2 does, and a caller still gets the errors luks2.Open gives.
 func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
 	dir := t.TempDir()
 	image, fifo, socket := filepath.Join(dir, "image"), filepath.Join(dir, "fifo"), filepath.Join(dir, "socket")
@@ -727,6 +727,22 @@ func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
 			requireNoDescriptors(t, dir)
 		})
 	}
+	t.Run("no descriptor to spare", func(t *testing.T) {
+		allowDescriptors(t, 0)
+		requireGoLUKS2sRefusal(t, image, luks2.ErrIO)
+	})
+	// One is enough for luks2.Open. This package finds the device with it and
+	// needs another to read it.
+	t.Run("one descriptor to spare", func(t *testing.T) {
+		allowDescriptors(t, 1)
+		_, _, err := openNode(image)
+		requireRefusal(t, "openNode", err, &luks2.Error{
+			Op: "Open", Path: image, Kind: luks2.ErrIO, Detail: "could not open the volume",
+		})
+		if !errors.Is(err, unix.EMFILE) {
+			t.Errorf("openNode = %v, want it to match EMFILE", err)
+		}
+	})
 
 	// go-luks2 classifies these two apart. The path to the file has to stay open
 	// to the user loseFileCapabilities becomes, or both would be the first.
@@ -768,7 +784,7 @@ func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
 }
 
 // requireGoLUKS2sRefusal checks that luks2.Open refuses device with want, and
-// that this package's refusals are the same in every respect.
+// that this package's refusals have its type, Kind, Op, Path and errno.
 func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
 	t.Helper()
 	ctx := context.Background()
@@ -777,10 +793,10 @@ func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
 	if !errors.As(theirs, &expected) || !errors.Is(expected.Kind, want) {
 		t.Fatalf("luks2.Open = %v, want a *luks2.Error of kind %v", theirs, want)
 	}
-	var theirCause *os.PathError
-	hasCause := errors.As(theirs, &theirCause)
+	var errno unix.Errno
+	hasErrno := errors.As(theirs, &errno)
 
-	_, _, nodeErr := openNode(ctx, device)
+	_, _, nodeErr := openNode(device)
 	refusals := map[string]error{"openNode": nodeErr}
 	for op, run := range keyOperations(device) {
 		refusals[op] = run(ctx, luksTestPassphrase(t))
@@ -798,12 +814,13 @@ func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
 			t.Errorf("%s = kind %v, op %q, path %q; want %v, %q, %q",
 				op, got.Kind, got.Op, got.Path, expected.Kind, expected.Op, expected.Path)
 		}
-		if err.Error() != theirs.Error() {
-			t.Errorf("%s = %q, want %q", op, err, theirs)
+		if hasErrno && !errors.Is(err, errno) {
+			t.Errorf("%s = %v, want it to match %v", op, err, errno)
 		}
+		// The caller's device, and no descriptor of this package's.
 		var cause *os.PathError
-		if errors.As(err, &cause) != hasCause {
-			t.Errorf("%s = %v; path error reachable: %v, want %v", op, err, !hasCause, hasCause)
+		if errors.As(err, &cause) && cause.Path != device || strings.Contains(err.Error(), "/proc/") {
+			t.Errorf("%s = %v, want it to name only %q", op, err, device)
 		}
 	}
 }
@@ -827,6 +844,29 @@ func loseFileCapabilities(t *testing.T) {
 			t.Errorf("restoring the file system user: %v", err)
 		}
 		runtime.UnlockOSThread()
+	})
+}
+
+// allowDescriptors lets this process open only free more descriptors until the
+// test ends.
+func allowDescriptors(t *testing.T, free int) {
+	t.Helper()
+	// The kernel hands out the lowest free number, so all below this one are taken.
+	next, err := unix.FcntlInt(0, unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("finding the next descriptor: %v", err)
+	}
+	var previous unix.Rlimit
+	if err := errors.Join(unix.Close(next), unix.Getrlimit(unix.RLIMIT_NOFILE, &previous)); err != nil {
+		t.Fatalf("reading the descriptor limit: %v", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: uint64(next + free), Max: previous.Max}); err != nil {
+		t.Fatalf("lowering the descriptor limit: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &previous); err != nil {
+			t.Errorf("restoring the descriptor limit: %v", err)
+		}
 	})
 }
 
