@@ -1,72 +1,30 @@
 # go-blockstore
 
-Embedded block/volume storage library — pluggable providers (DRBD, Ceph-RBD, local) with lease-coordinated HA. Foundational sibling to go-objstore.
+> **Status: REFERENCE** · Scope: the go-blockstore Go module · Last verified: 2026-12-23
+> What the module must do is specified in [docs/SPEC.md](docs/SPEC.md).
 
-## Role
+go-blockstore is a Go library that manages block volumes on Linux.
+Your program uses it to create, attach, mount, grow, snapshot and delete volumes.
+It is a library only: it has no daemon and no command-line tool.
 
-Where go-objstore is the object-storage library of the trusted computing stack,
-go-blockstore is its block/volume sibling. It manages the lifecycle of block
-volumes — provisioning, attaching them to nodes as block devices, mounting,
-resizing, snapshotting, deletion — behind a single provider interface, and adds
-the promote/demote and replication-state operations needed to run replicated
-(primary/secondary) volumes for high availability.
+It contains two storage providers and a failover controller:
 
-The library is built from three pieces:
+| Part | Package | Build tag |
+|---|---|---|
+| Local volumes on LVM | `pkg/local` | none |
+| Volumes replicated between two nodes with DRBD 9 | `pkg/drbd` | `drbd` |
+| Failover controller for replicated volumes | `pkg/ha` | none |
 
-- **Interfaces** (`pkg/common`) — `VolumeProvider` is the contract every backend
-  implements; `ReplicatedProvider` extends it with the replication operations
-  (`Promote`, `Demote`, `ReplicationState`) that HA volumes require. The value
-  types (`VolumeSpec`, `VolumeStatus`, `AttachInfo`, `MountOptions`, `ReplState`,
-  and friends) and the sentinel errors live here too.
-- **Providers + registry** (`pkg/factory`) — backends self-register by name via
-  `RegisterProvider`, typically from an `init` in a build-tag-gated file so
-  unused backends and their system/kernel dependencies are not linked in. A
-  provider is created on demand with `NewProvider(name, settings)`. By
-  convention the `local` provider carries no build tag and is always compiled,
-  while networked/kernel-backed providers (`drbd`, `cephrbd`) are gated behind
-  matching build tags. `cephrbd` is still to come.
-- **Local provider** (`pkg/local`) — the always-compiled backend, over LVM and
-  optional LUKS2 on a single host. A volume is a logical volume in one volume
-  group; `Attach` activates it and unlocks its LUKS container when it has one,
-  so callers get a mountable device path either way. It keeps no state of its
-  own — every answer is read back from `lvs`, `blkid` and the kernel's mount
-  table — and every system command goes through an injectable `CommandRunner`,
-  which is what makes the backend unit-testable without root or a block device.
-  Where the kernel offers the operation directly it is used directly: mounting
-  and unmounting are `mount(2)`/`umount2(2)`, the mount table is
-  `/proc/self/mountinfo` rather than `findmnt`, whole-device copies are ordinary
-  file I/O rather than `dd`, and zeroing a volume is the `BLKZEROOUT` ioctl
-  rather than `blkdiscard`. None of those four binaries is forked or needs to be
-  installed. LUKS is done in
-  pure Go by [go-luks2](https://github.com/jeremyhahn/go-luks2) — headers are
-  written and parsed in-process and the plaintext mapping is created with
-  device-mapper ioctls — so **no `cryptsetup` binary is forked or needs to be
-  installed**. LUKS passphrases arrive through a `KeyProvider` callback as a
-  [go-enclave](https://github.com/jeremyhahn/go-enclave) `MemoryEnclave` — mlock'd,
-  guard-paged, wiped on release — and are lent to go-luks2 as that enclave for
-  one call, never converted to a `[]byte` by this repository; they never leave
-  the process, and never appear on a command line. If the kernel will not lock memory the
-  operation fails naming `RLIMIT_MEMLOCK` rather than falling back to
-  unprotected memory. Where the key came from (a file, an operator, a
-  TPM-sealed blob) is the caller's business. Needs LVM 2.03.12+.
-- **Serialization** — every state-changing operation holds a per-volume `flock`
-  under `lock_dir` for its whole read-decide-act sequence, so two operations
-  cannot interleave and act on a world that moved. Because it is a file lock
-  rather than a mutex, it holds across separate `Provider` values and across
-  separate processes on the host, and the kernel releases it if one dies.
-- **Injected Coordinator** (`pkg/common`) — the `Coordinator` and `Lease`
-  interfaces are declared here, not imported from a concrete consensus store, so
-  the library never depends on go-qrdb or go-quicraft directly. Callers inject a
-  coordinator implementation; dependency inversion keeps the coordination
-  substrate a deployment choice while still enabling leader election, metadata
-  storage and change notification for HA volumes.
-- **HA controller** (`pkg/ha`) — the only consumer of the injected
-  `Coordinator`. It campaigns for a per-volume primary lease, promotes the local
-  copy while it holds one, and stops acting the moment it loses one. It is
-  constructed with the provider and the Coordinator passed explicitly, because
-  providers are mechanical and need no Coordinator; putting the lease behind the
-  factory's name lookup would give every backend a dependency exactly one caller
-  uses.
+## Status
+
+The module is alpha. The API can change between releases. The version is in
+[VERSION](VERSION), and the changes are in [CHANGELOG.md](CHANGELOG.md).
+
+**Replicated volumes and failover are tested with fakes only.** No run against real
+DRBD or a real pair of nodes is recorded. Try them with data you can lose.
+
+Local volumes are tested with fakes in CI. A separate suite runs them against real LVM
+on a loop device. An operator starts it by hand.
 
 ## Layout
 
