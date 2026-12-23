@@ -18,11 +18,13 @@ package luks
 import (
 	"context"
 	"crypto"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,6 +54,13 @@ type Native struct{}
 // errNilKey refuses a nil key enclave before go-luks2 sees it: go-enclave
 // leaves a nil ByteAccess outside its contract.
 var errNilKey = errors.New("luks: no key enclave was given")
+
+// errIntegrity refuses a container whose data segment is authenticated by
+// dm-integrity. Format never creates one, and its mapping is a stack of two
+// devices whose capacity is not the device's size less the data offset. It is
+// also a luks2.ErrUnsupported, as go-luks2's own refusals of a header are.
+var errIntegrity = fmt.Errorf("the LUKS container uses dm-integrity, which this library does not support: %w",
+	luks2.ErrUnsupported)
 
 // Ensure the backend satisfies the seam at compile time.
 var _ Backend = Native{}
@@ -87,18 +96,19 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 }
 
 // withVolume pins the device for one operation and releases the pin when it
-// returns. A failure to release is reported alongside the operation's own error
-// rather than instead of it.
-func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) error {
+// returns or panics. A failure to release is reported alongside the operation's
+// own error rather than instead of it.
+func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) (err error) {
 	v, err := luks2.Open(ctx, device, opts...)
 	if err != nil {
 		return err
 	}
-	opErr := op(v)
-	if closeErr := v.Close(); closeErr != nil {
-		return errors.Join(opErr, closeErr)
-	}
-	return opErr
+	defer func() {
+		if closeErr := v.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	return op(v)
 }
 
 // Open unlocks the container and creates its plaintext mapping.
@@ -108,20 +118,171 @@ func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) err
 // mapping from the backing device at the moment it opens it. That is what makes
 // growing a container a matter of growing the logical volume and re-opening —
 // see each provider's resize path.
+//
+// The mapping decides the result. An error means this call left none, except that
+// one matching dmcrypt.ErrStillLive means go-luks2 could not confirm it removed
+// what a failed activation created. Nil means the mapping exists, even when
+// giving up the header's lock or closing the container failed afterwards. That
+// holds for this method alone: Manager.Open also releases the key it was given,
+// and fails when that does, with the mapping live (#133).
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
+	return openMapping(ctx, device, name, key, openSteps{
+		activate: dmcrypt.Activate,
+		release:  (*containerLock).release,
+	})
+}
+
+// openSteps are the steps of Open that need device-mapper, or that cannot be
+// made to fail from outside. They are a parameter so tests can supply their own.
+type openSteps struct {
+	activate func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
+	release  func(l *containerLock) error
+}
+
+// openMapping is Open with its steps given.
+func openMapping(ctx context.Context, device, name string, key enclave.ByteAccess, steps openSteps) error {
 	if key == nil {
 		return errNilKey
 	}
-	return withVolume(ctx, device, func(v *luks2.Volume) error {
+	mapped := false
+	err := withLockedVolume(ctx, device, steps.release, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
 		}
 		defer volumeKey.Destroy()
 
-		_, err = dmcrypt.Activate(ctx, v, volumeKey, name)
-		return err
+		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
+			return err
+		}
+		mapped = true
+		return nil
 	})
+	if mapped {
+		// err can only be from the release or the volume's close. Closing a
+		// descriptor frees it, and its flock, even when close reports an error,
+		// so nothing is left but perhaps an empty lock file, which excludes
+		// nobody. A caller told of a failure would leave the mapping live.
+		return nil
+	}
+	return err
+}
+
+// withCheckedVolume runs op on a container whose header has passed
+// refuseIntegrity, and keeps that header from being rewritten until op has
+// returned: go-luks2 reads it again for every call op makes.
+func withCheckedVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) error {
+	return withLockedVolume(ctx, device, (*containerLock).release, op, opts...)
+}
+
+// withLockedVolume is withCheckedVolume with the lock's release given. The lock
+// is released and the volume closed even when op panics, as it does when the
+// caller's key does; the panic goes on to the caller.
+func withLockedVolume(ctx context.Context, device string, release func(*containerLock) error, op func(v *luks2.Volume) error, opts ...luks2.Option) (err error) {
+	lock, err := lockContainer(ctx, device, cryptsetupLockDir, lockWait)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseErr := release(lock); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlocking the header of %s: %w", device, releaseErr))
+		}
+	}()
+
+	err = withVolume(ctx, lock.path(), func(v *luks2.Volume) error {
+		if refusal := refuseIntegrity(ctx, v); refusal != nil {
+			return refusal
+		}
+		return op(v)
+	}, opts...)
+	if err != nil {
+		renameDevice(err, lock.path(), device)
+		err = &deviceError{err: err, message: device + ": " + renameIn(err.Error(), lock.path(), device)}
+	}
+	return err
+}
+
+// deviceError is err under the caller's device path. It has a message of its own
+// because an error such as fmt.Errorf's keeps the text it was made with, whatever
+// renameDevice does to the fields of the errors beneath it.
+type deviceError struct {
+	err     error
+	message string
+}
+
+func (e *deviceError) Error() string { return e.message }
+
+func (e *deviceError) Unwrap() error { return e.err }
+
+// renameIn returns text with device wherever it names descriptor. The boundary
+// keeps descriptor 7 from matching in descriptor 71.
+func renameIn(text, descriptor, device string) string {
+	return regexp.MustCompile(regexp.QuoteMeta(descriptor)+`\b`).ReplaceAllLiteralString(text, device)
+}
+
+// renameDevice puts the caller's device path wherever err, or an error it wraps,
+// names the descriptor go-luks2 was given instead. That descriptor is closed by
+// the time a caller reads the error. No other path is touched.
+func renameDevice(err error, descriptor, device string) {
+	rename := func(path *string) {
+		if *path == descriptor {
+			*path = device
+		}
+	}
+	switch e := err.(type) { //nolint:errorlint // every error in the tree is visited below
+	case *luks2.Error:
+		rename(&e.Path)
+		// Written only on a match: the error could be a variable others read.
+		if strings.Contains(e.Detail, descriptor) {
+			e.Detail = renameIn(e.Detail, descriptor, device)
+		}
+	case *luks2.FIPSImportRequiredError:
+		rename(&e.Device)
+	case *luks2.FIPSMigrationError:
+		rename(&e.Device)
+	case *luks2.LockTimeoutError:
+		rename(&e.Path)
+	case *os.PathError:
+		rename(&e.Path)
+	}
+	switch e := err.(type) { //nolint:errorlint // this is the walk itself
+	case interface{ Unwrap() error }:
+		renameDevice(e.Unwrap(), descriptor, device)
+	case interface{ Unwrap() []error }:
+		for _, wrapped := range e.Unwrap() {
+			renameDevice(wrapped, descriptor, device)
+		}
+	}
+}
+
+// refuseIntegrity returns errIntegrity when any segment of the volume's header
+// declares dm-integrity. It reads the header's JSON because luks2.Segment does
+// not carry the integrity member, and luks2.Target, which does, needs an
+// unlocked key. It decodes into maps because LUKS2 names are case-sensitive and
+// Go's matching of struct fields is not.
+func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
+	header, err := v.Header(ctx)
+	if err != nil {
+		return err
+	}
+	raw, err := header.MarshalJSON()
+	if err != nil {
+		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	}
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	}
+	var segments map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(metadata["segments"], &segments); err != nil {
+		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	}
+	for id, segment := range segments {
+		if _, ok := segment["integrity"]; ok {
+			return fmt.Errorf("segment %s: %w", id, errIntegrity)
+		}
+	}
+	return nil
 }
 
 // Close removes the plaintext mapping.
@@ -138,7 +299,7 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 	if key == nil {
 		return errNilKey
 	}
-	return withVolume(ctx, device, func(v *luks2.Volume) error {
+	return withCheckedVolume(ctx, device, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err

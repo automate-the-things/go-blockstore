@@ -21,14 +21,21 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-enclave"
+	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
+	"github.com/jeremyhahn/go-luks2/pkg/luks2"
+	"golang.org/x/sys/unix"
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks/luktest"
 )
@@ -78,6 +85,32 @@ func newContainerFile(t *testing.T, size int64) string {
 	}
 
 	if err := (Native{}).Format(context.Background(), path, luksTestPassphrase(t)); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	return path
+}
+
+// newFastContainerFile is newContainerFile with a passphrase that is cheap to
+// try, for a test that tries it many times: its iteration count is go-luks2's
+// floor instead of a calibrated one.
+func newFastContainerFile(t *testing.T) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "container.img")
+	if err := errors.Join(os.WriteFile(path, nil, 0o600), os.Truncate(path, 32<<20)); err != nil {
+		t.Fatalf("creating the backing file: %v", err)
+	}
+	ctx := context.Background()
+	err := withVolume(ctx, path, func(v *luks2.Volume) error {
+		return v.Format(ctx, luksTestPassphrase(t), luks2.FormatParams{
+			Cipher:     cipher + "-" + cipherMode,
+			KeySize:    keySizeBits,
+			Hash:       hashFunc,
+			SectorSize: sectorSize,
+			KDF:        luks2.KDFParams{Type: luks2.KDFType(pbkdf), Hash: hashFunc, Iterations: 210_000},
+		})
+	})
+	if err != nil {
 		t.Fatalf("Format: %v", err)
 	}
 	return path
@@ -214,6 +247,641 @@ func TestNativeTestKeyVerifiesWithoutUnlocking(t *testing.T) {
 	if err := backend.TestKey(context.Background(), device, sealTestPassphrase(t, "not-the-passphrase")); err == nil {
 		t.Fatal("TestKey accepted a passphrase that opens no keyslot")
 	}
+}
+
+// addIntegrity gives segment 0 the member key, with the value cryptsetup writes
+// for a dm-integrity segment.
+func addIntegrity(key string) func(map[string]any) error {
+	return func(m map[string]any) error {
+		segment := m["segments"].(map[string]any)["0"].(map[string]any)
+		segment[key] = map[string]any{
+			"type":               "hmac(sha256)",
+			"journal_encryption": "none",
+			"journal_integrity":  "none",
+		}
+		return nil
+	}
+}
+
+// countingKey counts how often its contents are borrowed.
+type countingKey struct {
+	enclave.ByteAccess
+	borrows atomic.Int64
+}
+
+func (k *countingKey) WithBytes(fn func([]byte) error) error {
+	k.borrows.Add(1)
+	return k.ByteAccess.WithBytes(fn)
+}
+
+// keyOperations are the operations that try a key on an existing container.
+func keyOperations(device string) map[string]func(context.Context, enclave.ByteAccess) error {
+	mapping := "bs-vg0_integrity-" + strconv.Itoa(os.Getpid())
+	return map[string]func(context.Context, enclave.ByteAccess) error{
+		"Open": func(ctx context.Context, key enclave.ByteAccess) error {
+			return (Native{}).Open(ctx, device, mapping, key)
+		},
+		"TestKey": func(ctx context.Context, key enclave.ByteAccess) error {
+			return (Native{}).TestKey(ctx, device, key)
+		},
+	}
+}
+
+// TestNativeRefusesADMIntegrityContainer holds the refusal to its own error:
+// without the check, Open and TestKey fail for other reasons or not at all. The
+// passphrase is not touched, no lock is left behind, and DataOffset still reads
+// the container, which is what keeps a volume group that holds one listable.
+func TestNativeRefusesADMIntegrityContainer(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	original, err := strconv.ParseInt(luktest.Read(t, device).Segments["0"].Offset, 10, 64)
+	if err != nil {
+		t.Fatalf("the segment offset: %v", err)
+	}
+	luktest.Rewrite(t, device, addIntegrity("integrity"))
+
+	for name, op := range keyOperations(device) {
+		t.Run(name, func(t *testing.T) {
+			key := &countingKey{ByteAccess: luksTestPassphrase(t)}
+			err := op(context.Background(), key)
+			for _, want := range []error{errIntegrity, luks2.ErrUnsupported} {
+				if !errors.Is(err, want) {
+					t.Errorf("%s = %v, want it to match %v", name, err, want)
+				}
+			}
+			if got := key.borrows.Load(); got != 0 {
+				t.Errorf("%s borrowed the passphrase %d times before refusing, want 0", name, got)
+			}
+			if !tryExclusive(t, device) {
+				t.Errorf("%s left the container locked", name)
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+	t.Run("DataOffset", func(t *testing.T) {
+		offset, err := (Native{}).DataOffset(context.Background(), device)
+		if err != nil {
+			t.Fatalf("DataOffset: %v", err)
+		}
+		if offset != original {
+			t.Errorf("DataOffset = %d, want the segment's %d", offset, original)
+		}
+	})
+}
+
+// TestNativeRefusesOnlyTheExactIntegrityMember: LUKS2 names are case-sensitive,
+// so a foreign member Integrity does not make a dm-integrity segment. TestKey
+// has to succeed on it. Open cannot map an image file, so what it has to do is
+// get past the check and try the passphrase.
+func TestNativeRefusesOnlyTheExactIntegrityMember(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	luktest.Rewrite(t, device, addIntegrity("Integrity"))
+	ops := keyOperations(device)
+
+	if err := ops["TestKey"](context.Background(), luksTestPassphrase(t)); err != nil {
+		t.Errorf("TestKey = %v for a segment with no member integrity, want success", err)
+	}
+
+	key := &countingKey{ByteAccess: luksTestPassphrase(t)}
+	if err := ops["Open"](context.Background(), key); errors.Is(err, errIntegrity) {
+		t.Errorf("Open = %v for a segment with no member integrity", err)
+	}
+	if key.borrows.Load() == 0 {
+		t.Error("Open never tried the passphrase, so it did not get past the check")
+	}
+}
+
+// TestCheckedVolumeStaysLockedUntilTheOperationReturns stands where Open and
+// TestKey unlock: after the header check, with no go-luks2 call in progress.
+func TestCheckedVolumeStaysLockedUntilTheOperationReturns(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	errOp := errors.New("the operation failed")
+
+	for name, want := range map[string]error{"success": nil, "failure": errOp} {
+		t.Run(name, func(t *testing.T) {
+			ran := false
+			err := withCheckedVolume(context.Background(), device, func(*luks2.Volume) error {
+				ran = true
+				if tryExclusive(t, device) {
+					t.Error("a writer could lock the container between the header check and the unlock")
+				}
+				return want
+			}, luks2.WithReadOnly())
+			if !ran || !errors.Is(err, want) {
+				t.Errorf("withCheckedVolume = %v (operation ran: %v), want %v", err, ran, want)
+			}
+			if !tryExclusive(t, device) {
+				t.Error("the container is still locked after the operation returned")
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+}
+
+// hookedContext runs hook each time its error is asked for, which go-luks2 does
+// before it takes a lock: exactly where a writer could get in.
+type hookedContext struct {
+	context.Context
+	hook func()
+}
+
+func (c hookedContext) Err() error {
+	c.hook()
+	return c.Context.Err()
+}
+
+// TestNativeRefusesAHeaderRewrittenDuringTheOperation plays a writer that obeys
+// the lock and tries to turn the container into a dm-integrity one at the
+// first, then the second, then the third opportunity, until the operation
+// offers no more. Where it gets in, the operation refuses the container; where
+// the lock keeps it out, the header the key is tried on is the one that was
+// checked.
+func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
+	device := newFastContainerFile(t)
+	pristine, err := os.ReadFile(device)
+	if err != nil {
+		t.Fatalf("reading the container: %v", err)
+	}
+
+	for name, op := range keyOperations(device) {
+		t.Run(name, func(t *testing.T) {
+			rewrites, denials := 0, 0
+			for opportunity := int64(1); ; opportunity++ {
+				if err := os.WriteFile(device, pristine, 0o600); err != nil {
+					t.Fatalf("restoring the container: %v", err)
+				}
+				var calls atomic.Int64
+				rewritten := false
+				ctx := hookedContext{Context: context.Background(), hook: func() {
+					if calls.Add(1) == opportunity && tryExclusive(t, device) {
+						luktest.Rewrite(t, device, addIntegrity("integrity"))
+						rewritten = true
+					}
+				}}
+				err := op(ctx, luksTestPassphrase(t))
+				if calls.Load() < opportunity {
+					break
+				}
+				if rewritten {
+					rewrites++
+				} else {
+					denials++
+				}
+				if errors.Is(err, errIntegrity) != rewritten {
+					t.Fatalf("%s = %v at opportunity %d (rewritten: %v); want %v exactly when rewritten",
+						name, err, opportunity, rewritten, errIntegrity)
+				}
+				if name == "TestKey" && !rewritten && err != nil {
+					t.Fatalf("TestKey = %v at opportunity %d, where the writer was kept out", err, opportunity)
+				}
+			}
+			if rewrites == 0 {
+				t.Error("the writer never got in, so this test shows nothing")
+			}
+			if denials == 0 {
+				t.Error("the writer was never kept out, so no opportunity came after the check")
+			}
+		})
+	}
+}
+
+// closeBehindItsOwner closes the one descriptor open on device besides kept, a
+// path in /proc/self/fd, so that its owner's own close fails.
+func closeBehindItsOwner(t *testing.T, device, kept string) {
+	t.Helper()
+	const fds = "/proc/self/fd"
+	entries, err := os.ReadDir(fds)
+	if err != nil {
+		t.Fatalf("listing the open descriptors: %v", err)
+	}
+	closed := 0
+	for _, entry := range entries {
+		path := filepath.Join(fds, entry.Name())
+		if target, err := os.Readlink(path); err != nil || target != device || path == kept {
+			continue
+		}
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			t.Fatalf("descriptor %s: %v", entry.Name(), err)
+		}
+		if err := unix.Close(fd); err != nil {
+			t.Fatalf("closing descriptor %d: %v", fd, err)
+		}
+		closed++
+	}
+	if closed != 1 {
+		t.Fatalf("closed %d descriptors of %s, want 1", closed, device)
+	}
+}
+
+// TestOpenReportsWhetherTheMappingExists: once the activation has returned a
+// mapping, Open succeeds whatever fails afterwards, and never leaves the header
+// locked. Before that, every failure is reported, the cleanup's too.
+func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
+	const mapping = "bs-vg0_mapped"
+	errActivate := errors.New("the activation failed")
+	errRelease := errors.New("the release failed")
+	device := newFastContainerFile(t)
+
+	for name, tc := range map[string]struct {
+		passphrase string // the container's own when empty
+		activate   error
+		release    error
+		closeFails bool
+		want       []error // none means success
+		wantMapped bool
+	}{
+		"success":                       {wantMapped: true},
+		"release fails":                 {release: errRelease, wantMapped: true},
+		"close fails":                   {closeFails: true, wantMapped: true},
+		"release and close fail":        {release: errRelease, closeFails: true, wantMapped: true},
+		"activation fails":              {activate: errActivate, want: []error{errActivate}},
+		"activation and release fail":   {activate: errActivate, release: errRelease, want: []error{errActivate, errRelease}},
+		"activation and close fail":     {activate: errActivate, closeFails: true, want: []error{errActivate, unix.EBADF}},
+		"activation left it still live": {activate: dmcrypt.ErrStillLive, release: errRelease, want: []error{dmcrypt.ErrStillLive, errRelease}},
+		"wrong key, and release fails":  {passphrase: "not-the-passphrase", release: errRelease, want: []error{luks2.ErrWrongKey, errRelease}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key := luksTestPassphrase(t)
+			if tc.passphrase != "" {
+				key = sealTestPassphrase(t, tc.passphrase)
+			}
+			mapped := false
+			err := openMapping(context.Background(), device, mapping, key, openSteps{
+				activate: func(_ context.Context, v *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
+					if name != mapping {
+						t.Errorf("activated %q, want %q", name, mapping)
+					}
+					if tc.closeFails {
+						closeBehindItsOwner(t, device, v.Path())
+					}
+					if tc.activate != nil {
+						return nil, tc.activate
+					}
+					mapped = true
+					return &dmcrypt.Mapping{Name: name}, nil
+				},
+				release: func(l *containerLock) error {
+					if tc.release == nil {
+						return l.release()
+					}
+					// Closed first, so that the real release fails as well.
+					closeErr := l.node.Close()
+					releaseErr := l.release()
+					if closeErr != nil || releaseErr == nil {
+						t.Errorf("closing the node = %v and releasing it = %v, want only the release to fail", closeErr, releaseErr)
+					}
+					return errors.Join(tc.release, releaseErr)
+				},
+			})
+
+			if (err == nil) != (len(tc.want) == 0) {
+				t.Errorf("openMapping = %v, want errors %v", err, tc.want)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("openMapping = %v, want it to match %v", err, want)
+				}
+			}
+			if mapped != tc.wantMapped {
+				t.Errorf("mapping created: %v, want %v", mapped, tc.wantMapped)
+			}
+			if !tryExclusive(t, device) {
+				t.Error("the header is still locked after Open returned")
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+}
+
+// TestOtherOperationsReportAFailedCleanup: only Open has a mapping to answer for.
+// Everything else that locks or opens a container reports a failed release and a
+// failed close, though the operation itself succeeded.
+func TestOtherOperationsReportAFailedCleanup(t *testing.T) {
+	device := newFastContainerFile(t)
+	errRelease := errors.New("the release failed")
+	err := withLockedVolume(context.Background(), device, func(l *containerLock) error {
+		return errors.Join(errRelease, l.release())
+	}, func(v *luks2.Volume) error {
+		closeBehindItsOwner(t, device, v.Path())
+		return nil
+	}, luks2.WithReadOnly())
+	for _, want := range []error{errRelease, unix.EBADF} {
+		if !errors.Is(err, want) {
+			t.Errorf("withLockedVolume = %v, want it to match %v", err, want)
+		}
+	}
+	requireNoDescriptors(t, filepath.Dir(device))
+}
+
+// TestNativeErrorsNameTheCallersDevice: go-luks2 is given a descriptor's path,
+// and neither the fields nor the message of its errors may keep it.
+func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
+	device := newFastContainerFile(t)
+	blank := filepath.Join(t.TempDir(), "blank.img")
+	if err := os.WriteFile(blank, make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		device string
+		want   error
+	}{
+		"wrong key": {device: device, want: luks2.ErrWrongKey},
+		"no header": {device: blank, want: luks2.ErrInvalidHeader},
+	} {
+		for op, run := range keyOperations(tc.device) {
+			t.Run(name+"/"+op, func(t *testing.T) {
+				err := run(context.Background(), sealTestPassphrase(t, "not-the-passphrase"))
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("%s = %v, want it to match %v", op, err, tc.want)
+				}
+				var refusal *luks2.Error
+				if !errors.As(err, &refusal) || refusal.Path != tc.device {
+					t.Errorf("%s = %+v, want a *luks2.Error whose Path is %s", op, refusal, tc.device)
+				}
+				if strings.Contains(err.Error(), "/proc/self/fd") {
+					t.Errorf("%s = %v, which names a closed descriptor", op, err)
+				}
+			})
+		}
+	}
+
+	// The failures no test host can produce, joined and nested, and more than
+	// one of a type.
+	t.Run("every type in the tree", func(t *testing.T) {
+		const other = "/dev/other"
+		var descriptor string
+		var fields map[string]*string
+		var tree func() error
+		err := withCheckedVolume(context.Background(), device, func(v *luks2.Volume) error {
+			descriptor = v.Path()
+			read := &os.PathError{Op: "read", Path: descriptor, Err: unix.EIO}
+			fips := &luks2.FIPSImportRequiredError{Device: descriptor}
+			migration := &luks2.FIPSMigrationError{Device: descriptor, Err: read}
+			timeout := &luks2.LockTimeoutError{Path: descriptor, Err: unix.EWOULDBLOCK}
+			first := &luks2.Error{Path: descriptor, Kind: luks2.ErrIO, Detail: "could not lock " + descriptor, Err: migration}
+			second := &luks2.Error{Path: descriptor, Kind: luks2.ErrIO, Detail: other, Err: timeout}
+			foreign := &luks2.Error{Path: other, Kind: luks2.ErrIO, Detail: "beside " + descriptor + "1", Err: fips}
+			fields = map[string]*string{
+				"PathError.Path":                 &read.Path,
+				"FIPSImportRequiredError.Device": &fips.Device,
+				"FIPSMigrationError.Device":      &migration.Device,
+				"LockTimeoutError.Path":          &timeout.Path,
+				"the first Error.Path":           &first.Path,
+				"the second Error.Path":          &second.Path,
+				"another device's Error.Path":    &foreign.Path,
+				"the first Error.Detail":         &first.Detail,
+				"the second Error.Detail":        &second.Detail,
+				"another descriptor's Detail":    &foreign.Detail,
+			}
+			tree = func() error {
+				return errors.Join(first, fmt.Errorf("wrapped: %w", errors.Join(second, foreign)))
+			}
+			return tree()
+		}, luks2.WithReadOnly())
+
+		want := map[string]string{
+			"another device's Error.Path": other,
+			"the first Error.Detail":      "could not lock " + device,
+			"the second Error.Detail":     other,
+			"another descriptor's Detail": "beside " + descriptor + "1",
+		}
+		for name, field := range fields {
+			wanted, ok := want[name]
+			if !ok {
+				wanted = device
+			}
+			if *field != wanted {
+				t.Errorf("%s = %q, want %q", name, *field, wanted)
+			}
+		}
+		var fips *luks2.FIPSImportRequiredError
+		if !errors.As(err, &fips) || fips.Device != device {
+			t.Errorf("withCheckedVolume = %v, want a FIPSImportRequiredError for %s", err, device)
+		}
+		for _, wanted := range []error{luks2.ErrIO, unix.EIO, unix.EWOULDBLOCK} {
+			if !errors.Is(err, wanted) {
+				t.Errorf("withCheckedVolume = %v, want it to match %v", err, wanted)
+			}
+		}
+		// fmt.Errorf's wrapper keeps the text it was made with. Made again from
+		// the corrected fields, the tree has the text a caller is to see.
+		if got, wanted := err.Error(), device+": "+tree().Error(); got != wanted {
+			t.Errorf("the message is\n%s\nwant\n%s", got, wanted)
+		}
+	})
+}
+
+// panickingKey panics when its contents are about to be used.
+type panickingKey struct{ enclave.ByteAccess }
+
+func (panickingKey) WithBytes(func([]byte) error) error { panic(panickingKey{}) }
+
+// TestNativeReleasesTheContainerWhenTheKeyPanics: a caller that recovers its
+// own key's panic is left with neither a locked container nor an open one.
+func TestNativeReleasesTheContainerWhenTheKeyPanics(t *testing.T) {
+	device := newFastContainerFile(t)
+	ops := keyOperations(device)
+	ops["Format"] = func(ctx context.Context, key enclave.ByteAccess) error {
+		return (Native{}).Format(ctx, device, key)
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			func() {
+				defer func() {
+					if _, ok := recover().(panickingKey); !ok {
+						t.Error("the key's panic did not reach the caller")
+					}
+				}()
+				err := op(context.Background(), panickingKey{luksTestPassphrase(t)})
+				t.Errorf("%s returned %v, want the key's panic", name, err)
+			}()
+			if !tryExclusive(t, device) {
+				t.Error("the container is still locked after the panic")
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+}
+
+// TestNativeRefusesADeviceAsGoLUKS2Does: this package opens the container before
+// go-luks2 does, and a caller still gets the errors luks2.Open gives.
+func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
+	dir := t.TempDir()
+	image, fifo, socket := filepath.Join(dir, "image"), filepath.Join(dir, "fifo"), filepath.Join(dir, "socket")
+	if err := errors.Join(
+		os.WriteFile(image, nil, 0o600),
+		unix.Mkfifo(fifo, 0o600),
+		unix.Mknod(socket, unix.S_IFSOCK|0o600, 0),
+	); err != nil {
+		t.Fatalf("creating the files to refuse: %v", err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	relative, err := filepath.Rel(cwd, image)
+	if err != nil {
+		t.Fatalf("Rel: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		device string
+		want   error
+	}{
+		"missing":        {device: filepath.Join(dir, "absent"), want: luks2.ErrDeviceNotFound},
+		"beneath a file": {device: filepath.Join(image, "absent"), want: luks2.ErrInvalidArgument},
+		"socket":         {device: socket, want: luks2.ErrInvalidArgument},
+		"FIFO":           {device: fifo, want: luks2.ErrInvalidArgument},
+		"directory":      {device: dir, want: luks2.ErrInvalidArgument},
+		"relative path":  {device: relative, want: luks2.ErrInvalidArgument},
+		"empty path":     {device: "", want: luks2.ErrInvalidArgument},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireGoLUKS2sRefusal(t, tc.device, tc.want)
+			requireNoDescriptors(t, dir)
+		})
+	}
+	t.Run("no descriptor to spare", func(t *testing.T) {
+		allowDescriptors(t, 0)
+		requireGoLUKS2sRefusal(t, image, luks2.ErrIO)
+	})
+	// One is enough for luks2.Open. This package finds the device with it and
+	// needs another to read it.
+	t.Run("one descriptor to spare", func(t *testing.T) {
+		allowDescriptors(t, 1)
+		_, _, err := openNode(image)
+		requireRefusal(t, "openNode", err, &luks2.Error{
+			Op: "Open", Path: image, Kind: luks2.ErrIO, Detail: "could not open the volume",
+		})
+		if !errors.Is(err, unix.EMFILE) {
+			t.Errorf("openNode = %v, want it to match EMFILE", err)
+		}
+	})
+
+	// go-luks2 classifies these two apart. The path to the file has to stay open
+	// to the user loseFileCapabilities becomes, or both would be the first.
+	closed := filepath.Join(dir, "closed")
+	hidden := filepath.Join(closed, "image")
+	if err := errors.Join(
+		os.Mkdir(closed, 0o700),
+		os.WriteFile(hidden, nil, 0o600),
+		os.Chmod(filepath.Dir(dir), 0o711), // #nosec G302 -- see above
+		os.Chmod(dir, 0o711),               // #nosec G302 -- see above
+		os.Chmod(image, 0),
+		os.Chmod(closed, 0),
+	); err != nil {
+		t.Fatalf("setting the modes: %v", err)
+	}
+	t.Cleanup(func() {
+		// Or the directory's own removal fails.
+		if err := os.Chmod(closed, 0o700); err != nil { // #nosec G302 -- a directory
+			t.Errorf("Chmod: %v", err)
+		}
+	})
+	t.Run("parent denies traversal", func(t *testing.T) {
+		loseFileCapabilities(t)
+		if _, err := os.Stat(hidden); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("stat %s = %v, want it refused, or this test shows nothing", hidden, err)
+		}
+		requireGoLUKS2sRefusal(t, hidden, luks2.ErrInvalidArgument)
+	})
+	t.Run("file denies reading", func(t *testing.T) {
+		loseFileCapabilities(t)
+		if _, err := os.Stat(image); err != nil {
+			t.Fatalf("stat %s: %v, want only its contents refused", image, err)
+		}
+		if _, err := os.ReadFile(image); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("reading %s = %v, want it refused, or this test shows nothing", image, err)
+		}
+		requireGoLUKS2sRefusal(t, image, luks2.ErrPermissionDenied)
+	})
+}
+
+// requireGoLUKS2sRefusal checks that luks2.Open refuses device with want, and
+// that this package's refusals have its type, Kind, Op, Path and errno.
+func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
+	t.Helper()
+	ctx := context.Background()
+	_, theirs := luks2.Open(ctx, device, luks2.WithReadOnly())
+	var expected *luks2.Error
+	if !errors.As(theirs, &expected) || !errors.Is(expected.Kind, want) {
+		t.Fatalf("luks2.Open = %v, want a *luks2.Error of kind %v", theirs, want)
+	}
+	var errno unix.Errno
+	hasErrno := errors.As(theirs, &errno)
+
+	_, _, nodeErr := openNode(device)
+	refusals := map[string]error{"openNode": nodeErr}
+	for op, run := range keyOperations(device) {
+		refusals[op] = run(ctx, luksTestPassphrase(t))
+	}
+	for op, err := range refusals {
+		if got, wanted := reflect.TypeOf(err), reflect.TypeOf(theirs); got != wanted {
+			t.Errorf("%s returned a %v, want a %v", op, got, wanted)
+		}
+		var got *luks2.Error
+		if !errors.As(err, &got) {
+			t.Errorf("%s = %v, want a *luks2.Error", op, err)
+			continue
+		}
+		if !errors.Is(got.Kind, expected.Kind) || got.Op != expected.Op || got.Path != expected.Path {
+			t.Errorf("%s = kind %v, op %q, path %q; want %v, %q, %q",
+				op, got.Kind, got.Op, got.Path, expected.Kind, expected.Op, expected.Path)
+		}
+		if hasErrno && !errors.Is(err, errno) {
+			t.Errorf("%s = %v, want it to match %v", op, err, errno)
+		}
+		// The caller's device, and no descriptor of this package's.
+		var cause *os.PathError
+		if errors.As(err, &cause) && cause.Path != device || strings.Contains(err.Error(), "/proc/") {
+			t.Errorf("%s = %v, want it to name only %q", op, err, device)
+		}
+	}
+}
+
+// loseFileCapabilities makes the kernel apply file modes to this test even when
+// it runs as root, which otherwise ignores them. Only the test's own thread is
+// affected, and only until the test ends.
+func loseFileCapabilities(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		return
+	}
+	const nobody = 65534
+	runtime.LockOSThread()
+	previous, err := unix.SetfsuidRetUid(nobody)
+	if err != nil {
+		t.Fatalf("setfsuid: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := unix.SetfsuidRetUid(previous); err != nil {
+			t.Errorf("restoring the file system user: %v", err)
+		}
+		runtime.UnlockOSThread()
+	})
+}
+
+// allowDescriptors lets this process open only free more descriptors until the
+// test ends.
+func allowDescriptors(t *testing.T, free int) {
+	t.Helper()
+	// The kernel hands out the lowest free number, so all below this one are taken.
+	next, err := unix.FcntlInt(0, unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("finding the next descriptor: %v", err)
+	}
+	var previous unix.Rlimit
+	if err := errors.Join(unix.Close(next), unix.Getrlimit(unix.RLIMIT_NOFILE, &previous)); err != nil {
+		t.Fatalf("reading the descriptor limit: %v", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: uint64(next + free), Max: previous.Max}); err != nil {
+		t.Fatalf("lowering the descriptor limit: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &previous); err != nil {
+			t.Errorf("restoring the descriptor limit: %v", err)
+		}
+	})
 }
 
 // TestNativeDataOffsetRefusesWhatIsNotAContainer covers the read that Status and
