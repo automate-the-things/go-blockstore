@@ -24,6 +24,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -117,33 +118,31 @@ func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) err
 // mapping from the backing device at the moment it opens it. That is what makes
 // growing a container a matter of growing the logical volume and re-opening —
 // see each provider's resize path.
+//
+// The mapping decides the result. An error means this call left none, except that
+// one matching dmcrypt.ErrStillLive means go-luks2 could not confirm it removed
+// what a failed activation created. Nil means the mapping exists, even when
+// giving up the header's lock or closing the container failed afterwards.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
-		activate:   dmcrypt.Activate,
-		lookup:     dmcrypt.Lookup,
-		deactivate: dmcrypt.Deactivate,
-		release:    (*containerLock).release,
+		activate: dmcrypt.Activate,
+		release:  (*containerLock).release,
 	})
 }
 
 // openSteps are the steps of Open that need device-mapper, or that cannot be
 // made to fail from outside. They are a parameter so tests can supply their own.
 type openSteps struct {
-	activate   func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
-	lookup     func(ctx context.Context, name string) (*dmcrypt.Mapping, error)
-	deactivate func(ctx context.Context, name string) error
-	release    func(l *containerLock) error
+	activate func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
+	release  func(l *containerLock) error
 }
 
-// openMapping is Open with its steps given. An error means there is no mapping
-// from this call: whatever fails after the activation, the mapping it created
-// is removed again. A mapping that was already there makes the activation fail,
-// and is left alone; so is one that has since taken the name.
+// openMapping is Open with its steps given.
 func openMapping(ctx context.Context, device, name string, key enclave.ByteAccess, steps openSteps) error {
 	if key == nil {
 		return errNilKey
 	}
-	var created *dmcrypt.Mapping
+	mapped := false
 	err := withLockedVolume(ctx, device, steps.release, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
@@ -151,38 +150,17 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		}
 		defer volumeKey.Destroy()
 
-		mapping, err := steps.activate(ctx, v, volumeKey, name)
-		if err != nil {
+		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
 			return err
 		}
-		created = mapping
+		mapped = true
 		return nil
 	})
-	if err == nil || created == nil {
-		return err
-	}
-	// Not under ctx: a caller that has given up must not be left with a
-	// plaintext device either. Deactivate bounds its own retries.
-	if rollbackErr := removeCreated(context.WithoutCancel(ctx), created, steps); rollbackErr != nil {
-		return errors.Join(err, fmt.Errorf("removing the mapping %s again: %w", name, rollbackErr))
-	}
-	return err
-}
-
-// removeCreated removes the mapping an activation returned, and nothing else:
-// when its name is gone, or leads to another mapping, there is nothing to do.
-func removeCreated(ctx context.Context, created *dmcrypt.Mapping, steps openSteps) error {
-	current, err := steps.lookup(ctx, created.Name)
-	if err == nil {
-		if current.UUID != created.UUID || current.Major != created.Major || current.Minor != created.Minor {
-			return nil
-		}
-		// Deactivate takes only a name, so a mapping replaced between the
-		// lookup and this call is still removed; go-luks2 has no call that
-		// closes that gap.
-		err = steps.deactivate(ctx, created.Name)
-	}
-	if errors.Is(err, dmcrypt.ErrNotActive) {
+	if mapped {
+		// err can only be from the release or the volume's close. Closing a
+		// descriptor frees it, and its flock, even when close reports an error,
+		// so nothing is left but perhaps an empty lock file, which excludes
+		// nobody. A caller told of a failure would leave the mapping live.
 		return nil
 	}
 	return err
@@ -216,10 +194,46 @@ func withLockedVolume(ctx context.Context, device string, release func(*containe
 		return op(v)
 	}, opts...)
 	if err != nil {
-		// go-luks2 names the descriptor the volume was opened through.
+		renameDevice(err, lock.path(), device)
 		err = fmt.Errorf("%s: %w", device, err)
 	}
 	return err
+}
+
+// renameDevice puts the caller's device path wherever err, or an error it wraps,
+// names the descriptor go-luks2 was given instead. That descriptor is closed by
+// the time a caller reads the error. No other path is touched.
+func renameDevice(err error, descriptor, device string) {
+	rename := func(path *string) {
+		if *path == descriptor {
+			*path = device
+		}
+	}
+	switch e := err.(type) { //nolint:errorlint // every error in the tree is visited below
+	case *luks2.Error:
+		rename(&e.Path)
+		// Written only on a match: the error could be a variable others read.
+		if strings.Contains(e.Detail, descriptor) {
+			// The boundary keeps descriptor 7 from matching in descriptor 71.
+			e.Detail = regexp.MustCompile(regexp.QuoteMeta(descriptor)+`\b`).ReplaceAllLiteralString(e.Detail, device)
+		}
+	case *luks2.FIPSImportRequiredError:
+		rename(&e.Device)
+	case *luks2.FIPSMigrationError:
+		rename(&e.Device)
+	case *luks2.LockTimeoutError:
+		rename(&e.Path)
+	case *os.PathError:
+		rename(&e.Path)
+	}
+	switch e := err.(type) { //nolint:errorlint // this is the walk itself
+	case interface{ Unwrap() error }:
+		renameDevice(e.Unwrap(), descriptor, device)
+	case interface{ Unwrap() []error }:
+		for _, wrapped := range e.Unwrap() {
+			renameDevice(wrapped, descriptor, device)
+		}
+	}
 }
 
 // refuseIntegrity returns errIntegrity when any segment of the volume's header

@@ -63,7 +63,7 @@ func lockContainer(ctx context.Context, device, lockDir string, wait time.Durati
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	node, rdev, err := openNode(device)
+	node, rdev, err := openNode(ctx, device)
 	if err != nil {
 		return nil, err
 	}
@@ -83,51 +83,56 @@ const noDevice = 0
 // path, which could name something else by the time it is opened; so the open
 // itself must neither block, as a FIFO's would, nor adopt a terminal.
 //
-// It runs before luks2.Open and only ever hands that a descriptor's path, so
-// its refusals carry the errors luks2.Open would have classified them with.
-func openNode(device string) (*os.File, uint64, error) {
+// It runs before luks2.Open, and a caller is to see the errors luks2.Open gives,
+// so for a device it cannot use it returns openRefusal's.
+func openNode(ctx context.Context, device string) (*os.File, uint64, error) {
+	refusal := &luks2.Error{Op: "Open", Path: device, Kind: luks2.ErrInvalidArgument}
 	if !filepath.IsAbs(device) {
-		return nil, 0, fmt.Errorf("opening the LUKS container: %w: %q is not an absolute path", luks2.ErrInvalidArgument, device)
+		refusal.Detail = "the path is not absolute"
+		return nil, noDevice, openRefusal(ctx, device, refusal)
 	}
 	// #nosec G304 -- the device path is the caller's subject.
 	node, err := os.OpenFile(device, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("opening the LUKS container: %w: %w", openErrorKind(device, err), err)
+		refusal.Kind, refusal.Err = luks2.ErrIO, err
+		return nil, noDevice, openRefusal(ctx, device, refusal)
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(node.Fd()), &stat); err != nil {
-		return nil, 0, errors.Join(fmt.Errorf("identifying %s: %w: %w", device, luks2.ErrIO, err), node.Close())
+		refusal.Kind, refusal.Detail, refusal.Err = luks2.ErrIO, "identify the device", err
+		return nil, noDevice, errors.Join(refusal, node.Close())
 	}
-	switch stat.Mode & unix.S_IFMT {
+	kind := stat.Mode & unix.S_IFMT
+	switch kind {
 	case unix.S_IFREG:
 		return node, noDevice, nil
 	case unix.S_IFBLK:
 		return node, uint64(stat.Rdev), nil //nolint:unconvert // Rdev is not uint64 on every GOARCH
-	default:
-		return nil, 0, errors.Join(
-			fmt.Errorf("%w: %s is neither a block device nor an image file", luks2.ErrInvalidArgument, device),
-			node.Close())
 	}
+	refusal.Detail = "neither a block device nor an image file"
+	if err := node.Close(); err != nil {
+		return nil, noDevice, errors.Join(refusal, err)
+	}
+	if kind == unix.S_IFCHR {
+		// luks2.Open takes a character device for a block device and opens it,
+		// which can wait for a terminal's carrier.
+		return nil, noDevice, refusal
+	}
+	return nil, noDevice, openRefusal(ctx, device, refusal)
 }
 
-// openErrorKind returns the error luks2.Open classifies a failure to open
-// device with.
-func openErrorKind(device string, err error) error {
-	switch {
-	case errors.Is(err, os.ErrPermission):
-		return luks2.ErrPermissionDenied
-	case errors.Is(err, os.ErrNotExist):
-		return luks2.ErrDeviceNotFound
-	case errors.Is(err, unix.EBUSY):
-		return luks2.ErrDeviceInUse
+// openRefusal returns the error luks2.Open gives for a device openNode could not
+// use. It returns refusal, openNode's own, if luks2.Open succeeds after all. The
+// call does not wait on a FIFO: luks2.Open refuses one before opening it.
+func openRefusal(ctx context.Context, device string, refusal *luks2.Error) error {
+	v, err := luks2.Open(ctx, device, luks2.WithReadOnly())
+	if err != nil {
+		return err
 	}
-	// A path that leads nowhere usable, or to a socket, is the caller's mistake;
-	// a device that will not open is not.
-	info, statErr := os.Stat(device)
-	if statErr != nil || (!info.Mode().IsRegular() && info.Mode()&os.ModeDevice == 0) {
-		return luks2.ErrInvalidArgument
+	if err := v.Close(); err != nil {
+		return errors.Join(refusal, err)
 	}
-	return luks2.ErrIO
+	return refusal
 }
 
 // acquire takes the locks in go-luks2's order, the node's first. rdev is what
@@ -153,8 +158,8 @@ func (l *containerLock) path() string {
 	return fmt.Sprintf("/proc/self/fd/%d", l.node.Fd())
 }
 
-// release gives up both locks, the one taken last first, and closes every
-// descriptor.
+// release gives up both locks, the one taken last first. It closes every
+// descriptor whatever fails on the way, which gives up the locks in any case.
 func (l *containerLock) release() error {
 	var fileErr error
 	if l.file != nil {
