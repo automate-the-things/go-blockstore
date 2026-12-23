@@ -1,0 +1,265 @@
+// Copyright (c) 2025 Jeremy Hahn
+// Copyright (c) 2025 Automate The Things, LLC
+//
+// This file is part of go-blockstore.
+//
+// go-blockstore is dual-licensed:
+//
+// 1. GNU Affero General Public License v3.0 (AGPL-3.0)
+//    See LICENSE file or visit https://www.gnu.org/licenses/agpl-3.0.html
+//
+// 2. Commercial License
+//    Contact licensing@automatethethings.com for commercial licensing options.
+
+//go:build linux
+
+package luks
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-luks2/pkg/luks2"
+	"golang.org/x/sys/unix"
+)
+
+// The lock files here live in a temporary directory and stand for a block
+// device by its number alone, so none of these tests needs root or a device.
+
+// testRdev is the device number the lock-file tests use, and testLockName is
+// the name cryptsetup gives its lock file.
+var testRdev = unix.Mkdev(253, 7)
+
+const testLockName = "L_253:7"
+
+// tryExclusive makes one non-blocking attempt at an exclusive flock on path, as
+// a header's writer would, and reports whether it was granted.
+func tryExclusive(t *testing.T, path string) bool {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("opening %s to lock it: %v", path, err)
+	}
+	granted, err := tryFlock(f, unix.LOCK_EX)
+	if err != nil {
+		t.Errorf("flock %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Errorf("closing %s: %v", path, err)
+	}
+	return granted
+}
+
+// requireNoDescriptors fails when this process still has something under dir open.
+func requireNoDescriptors(t *testing.T, dir string) {
+	t.Helper()
+	const fds = "/proc/self/fd"
+	entries, err := os.ReadDir(fds)
+	if err != nil {
+		t.Fatalf("listing the open descriptors: %v", err)
+	}
+	for _, entry := range entries {
+		// ReadDir's own descriptor is listed and is gone by now.
+		target, err := os.Readlink(filepath.Join(fds, entry.Name()))
+		if err == nil && strings.HasPrefix(target, dir) {
+			t.Errorf("descriptor %s is still open on %s", entry.Name(), target)
+		}
+	}
+}
+
+// acquireTestLock takes the test device's lock file in dir.
+func acquireTestLock(t *testing.T, dir string) *lockFile {
+	t.Helper()
+	l, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(lockWait), openLockFile)
+	if err != nil {
+		t.Fatalf("acquireLockFile: %v", err)
+	}
+	return l
+}
+
+// TestLockFileIsShared: two holders coexist, a writer is kept out until the
+// last of them is gone, and that one removes the file.
+func TestLockFileIsShared(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cryptsetup")
+	path := filepath.Join(dir, testLockName)
+
+	first := acquireTestLock(t, dir)
+	second := acquireTestLock(t, dir)
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("the lock directory was not created: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Errorf("the lock directory's mode = %o, want 700", got)
+	}
+
+	if tryExclusive(t, path) {
+		t.Error("an exclusive lock was granted beside two shared holders")
+	}
+	if err := first.release(); err != nil {
+		t.Errorf("releasing the first holder: %v", err)
+	}
+	if tryExclusive(t, path) {
+		t.Error("an exclusive lock was granted beside the remaining shared holder")
+	}
+	if err := second.release(); err != nil {
+		t.Errorf("releasing the second holder: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the last holder left the lock file behind: %v", err)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestLockFileRetriesAReplacedFile unlinks the file between its open and its
+// lock, as a releasing holder does. The lock has to end up on the file the
+// directory names, because that is the one the next writer opens.
+func TestLockFileRetriesAReplacedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, testLockName)
+
+	opens := 0
+	replaceFirst := func(d *os.File, name string) (*os.File, error) {
+		opens++
+		f, err := openLockFile(d, name)
+		if err == nil && opens == 1 {
+			err = errors.Join(os.Remove(path), os.WriteFile(path, nil, 0o600))
+		}
+		return f, err
+	}
+	l, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(lockWait), replaceFirst)
+	if err != nil {
+		t.Fatalf("acquireLockFile: %v", err)
+	}
+	if opens != 2 {
+		t.Errorf("the lock file was opened %d times, want 2: once replaced, once locked", opens)
+	}
+	if tryExclusive(t, path) {
+		t.Error("the file the directory names is not locked")
+	}
+	if err := l.release(); err != nil {
+		t.Errorf("release: %v", err)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestLockFileWaitIsBounded holds the file as a writer would: the wait ends
+// with ctx, and with the deadline when ctx has none.
+func TestLockFileWaitIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := os.Create(filepath.Join(dir, testLockName))
+	if err != nil {
+		t.Fatalf("creating the lock file: %v", err)
+	}
+	if held, lockErr := tryFlock(writer, unix.LOCK_EX); lockErr != nil || !held {
+		t.Fatalf("taking the writer's lock = %v, %v", held, lockErr)
+	}
+
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		// Canceled from inside the first attempt, so the wait has begun.
+		open := func(d *os.File, name string) (*os.File, error) {
+			cancel()
+			return openLockFile(d, name)
+		}
+		_, err := acquireLockFile(ctx, dir, testRdev, time.Now().Add(lockWait), open)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("acquireLockFile = %v, want context.Canceled", err)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		_, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(20*time.Millisecond), openLockFile)
+		if !errors.Is(err, luks2.ErrLockContended) {
+			t.Errorf("acquireLockFile = %v, want ErrLockContended", err)
+		}
+	})
+
+	if err := writer.Close(); err != nil {
+		t.Errorf("closing the writer: %v", err)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestLockFileFollowsNoLink: neither the directory nor the file may be a
+// symbolic link, or whoever planted it chooses what root creates and locks.
+func TestLockFileFollowsNoLink(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	linkedDir := filepath.Join(tmp, "linked")
+	if err := os.Symlink(target, linkedDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	linkedFileDir := filepath.Join(tmp, "dir")
+	if err := os.Mkdir(linkedFileDir, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(target, "file"), filepath.Join(linkedFileDir, testLockName)); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	for name, dir := range map[string]string{"directory": linkedDir, "file": linkedFileDir} {
+		t.Run(name, func(t *testing.T) {
+			_, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(lockWait), openLockFile)
+			if !errors.Is(err, luks2.ErrMetadataLockUnavailable) {
+				t.Errorf("acquireLockFile = %v, want ErrMetadataLockUnavailable", err)
+			}
+		})
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Errorf("the links' target holds %v (%v), want nothing", entries, err)
+	}
+	requireNoDescriptors(t, tmp)
+}
+
+// TestLockContainerWaitsForAWriter: a writer holding the image file is waited
+// for up to the bound, and the descriptor is closed when the wait fails.
+func TestLockContainerWaitsForAWriter(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "container.img")
+	writer, err := os.Create(image)
+	if err != nil {
+		t.Fatalf("creating the image file: %v", err)
+	}
+	if held, lockErr := tryFlock(writer, unix.LOCK_EX); lockErr != nil || !held {
+		t.Fatalf("taking the writer's lock = %v, %v", held, lockErr)
+	}
+	if _, err := lockContainer(context.Background(), image, dir, 20*time.Millisecond); !errors.Is(err, luks2.ErrLockContended) {
+		t.Errorf("lockContainer = %v, want ErrLockContended", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Errorf("closing the writer: %v", err)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestLockContainerPinsWhatItLocked: the path handed to go-luks2 stays on the
+// locked file after the caller's path has been given to another.
+func TestLockContainerPinsWhatItLocked(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "container.img")
+	if err := os.WriteFile(image, []byte("locked"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	l, err := lockContainer(context.Background(), image, dir, lockWait)
+	if err != nil {
+		t.Fatalf("lockContainer: %v", err)
+	}
+	if err := errors.Join(os.Remove(image), os.WriteFile(image, []byte("other"), 0o600)); err != nil {
+		t.Fatalf("replacing the image file: %v", err)
+	}
+	if got, err := os.ReadFile(l.path()); err != nil || string(got) != "locked" {
+		t.Errorf("the lock's path reads %q (%v), want the locked file", got, err)
+	}
+	if err := l.release(); err != nil {
+		t.Errorf("release: %v", err)
+	}
+	requireNoDescriptors(t, dir)
+}

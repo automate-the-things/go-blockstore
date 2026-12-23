@@ -26,9 +26,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-enclave"
+	"github.com/jeremyhahn/go-luks2/pkg/luks2"
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks/luktest"
 )
@@ -216,31 +218,172 @@ func TestNativeTestKeyVerifiesWithoutUnlocking(t *testing.T) {
 	}
 }
 
-// TestNativeRefusesADMIntegrityContainer holds the refusal to its own error:
-// without the check, Open and TestKey fail for other reasons or not at all.
-func TestNativeRefusesADMIntegrityContainer(t *testing.T) {
-	device := newContainerFile(t, 32<<20)
-	luktest.Rewrite(t, device, func(m map[string]any) error {
+// addIntegrity gives segment 0 the member key, with the value cryptsetup writes
+// for a dm-integrity segment.
+func addIntegrity(key string) func(map[string]any) error {
+	return func(m map[string]any) error {
 		segment := m["segments"].(map[string]any)["0"].(map[string]any)
-		segment["integrity"] = map[string]any{
+		segment[key] = map[string]any{
 			"type":               "hmac(sha256)",
 			"journal_encryption": "none",
 			"journal_integrity":  "none",
 		}
 		return nil
-	})
-
-	backend := Native{}
-	ctx := context.Background()
-	mapping := "bs-vg0_integrity-" + strconv.Itoa(os.Getpid())
-	ops := map[string]func() error{
-		"Open":    func() error { return backend.Open(ctx, device, mapping, luksTestPassphrase(t)) },
-		"TestKey": func() error { return backend.TestKey(ctx, device, luksTestPassphrase(t)) },
 	}
-	for name, op := range ops {
+}
+
+// countingKey counts how often its contents are borrowed.
+type countingKey struct {
+	enclave.ByteAccess
+	borrows atomic.Int64
+}
+
+func (k *countingKey) WithBytes(fn func([]byte) error) error {
+	k.borrows.Add(1)
+	return k.ByteAccess.WithBytes(fn)
+}
+
+// keyOperations are the operations that try a key on an existing container.
+func keyOperations(device string) map[string]func(context.Context, enclave.ByteAccess) error {
+	mapping := "bs-vg0_integrity-" + strconv.Itoa(os.Getpid())
+	return map[string]func(context.Context, enclave.ByteAccess) error{
+		"Open": func(ctx context.Context, key enclave.ByteAccess) error {
+			return (Native{}).Open(ctx, device, mapping, key)
+		},
+		"TestKey": func(ctx context.Context, key enclave.ByteAccess) error {
+			return (Native{}).TestKey(ctx, device, key)
+		},
+	}
+}
+
+// TestNativeRefusesADMIntegrityContainer holds the refusal to its own error:
+// without the check, Open and TestKey fail for other reasons or not at all. The
+// passphrase is not touched, no lock is left behind, and DataOffset still reads
+// the container, which is what keeps a volume group that holds one listable.
+func TestNativeRefusesADMIntegrityContainer(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	original, err := strconv.ParseInt(luktest.Read(t, device).Segments["0"].Offset, 10, 64)
+	if err != nil {
+		t.Fatalf("the segment offset: %v", err)
+	}
+	luktest.Rewrite(t, device, addIntegrity("integrity"))
+
+	for name, op := range keyOperations(device) {
 		t.Run(name, func(t *testing.T) {
-			if err := op(); !errors.Is(err, errIntegrity) {
+			key := &countingKey{ByteAccess: luksTestPassphrase(t)}
+			if err := op(context.Background(), key); !errors.Is(err, errIntegrity) {
 				t.Errorf("%s = %v, want %v", name, err, errIntegrity)
+			}
+			if got := key.borrows.Load(); got != 0 {
+				t.Errorf("%s borrowed the passphrase %d times before refusing, want 0", name, got)
+			}
+			if !tryExclusive(t, device) {
+				t.Errorf("%s left the container locked", name)
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+	t.Run("DataOffset", func(t *testing.T) {
+		offset, err := (Native{}).DataOffset(context.Background(), device)
+		if err != nil {
+			t.Fatalf("DataOffset: %v", err)
+		}
+		if offset != original {
+			t.Errorf("DataOffset = %d, want the segment's %d", offset, original)
+		}
+	})
+}
+
+// TestNativeRefusesOnlyTheExactIntegrityMember: LUKS2 names are case-sensitive,
+// so a foreign member Integrity does not make a dm-integrity segment.
+func TestNativeRefusesOnlyTheExactIntegrityMember(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	luktest.Rewrite(t, device, addIntegrity("Integrity"))
+
+	for name, op := range keyOperations(device) {
+		t.Run(name, func(t *testing.T) {
+			if err := op(context.Background(), luksTestPassphrase(t)); errors.Is(err, errIntegrity) {
+				t.Errorf("%s = %v for a segment with no member integrity", name, err)
+			}
+		})
+	}
+}
+
+// TestCheckedVolumeStaysLockedUntilTheOperationReturns stands where Open and
+// TestKey unlock: after the header check, with no go-luks2 call in progress.
+func TestCheckedVolumeStaysLockedUntilTheOperationReturns(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	errOp := errors.New("the operation failed")
+
+	for name, want := range map[string]error{"success": nil, "failure": errOp} {
+		t.Run(name, func(t *testing.T) {
+			ran := false
+			err := withCheckedVolume(context.Background(), device, func(*luks2.Volume) error {
+				ran = true
+				if tryExclusive(t, device) {
+					t.Error("a writer could lock the container between the header check and the unlock")
+				}
+				return want
+			}, luks2.WithReadOnly())
+			if !ran || !errors.Is(err, want) {
+				t.Errorf("withCheckedVolume = %v (operation ran: %v), want %v", err, ran, want)
+			}
+			if !tryExclusive(t, device) {
+				t.Error("the container is still locked after the operation returned")
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+}
+
+// hookedContext runs hook each time its error is asked for, which go-luks2 does
+// before it takes a lock: exactly where a writer could get in.
+type hookedContext struct {
+	context.Context
+	hook func()
+}
+
+func (c hookedContext) Err() error {
+	c.hook()
+	return c.Context.Err()
+}
+
+// TestNativeRefusesAHeaderRewrittenDuringTheOperation plays a writer that obeys
+// the lock and turns the container into a dm-integrity one at the first, then
+// the second, then the third opportunity, until there is none left. However
+// late it gets in, the header the key is tried on is the one that was checked.
+func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	pristine, err := os.ReadFile(device)
+	if err != nil {
+		t.Fatalf("reading the container: %v", err)
+	}
+
+	for name, op := range keyOperations(device) {
+		t.Run(name, func(t *testing.T) {
+			for opportunity := int64(1); ; opportunity++ {
+				if err := os.WriteFile(device, pristine, 0o600); err != nil {
+					t.Fatalf("restoring the container: %v", err)
+				}
+				var calls atomic.Int64
+				rewritten := false
+				ctx := hookedContext{Context: context.Background(), hook: func() {
+					if calls.Add(1) == opportunity && tryExclusive(t, device) {
+						luktest.Rewrite(t, device, addIntegrity("integrity"))
+						rewritten = true
+					}
+				}}
+				err := op(ctx, luksTestPassphrase(t))
+				if !rewritten {
+					if opportunity == 1 {
+						t.Fatal("the writer never got in, so this test shows nothing")
+					}
+					return
+				}
+				if !errors.Is(err, errIntegrity) {
+					t.Fatalf("%s = %v for a container rewritten at opportunity %d, want %v",
+						name, err, opportunity, errIntegrity)
+				}
 			}
 		})
 	}

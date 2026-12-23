@@ -118,10 +118,7 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 	if key == nil {
 		return errNilKey
 	}
-	return withVolume(ctx, device, func(v *luks2.Volume) error {
-		if err := refuseIntegrity(ctx, v); err != nil {
-			return err
-		}
+	return withCheckedVolume(ctx, device, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
@@ -133,10 +130,35 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 	})
 }
 
+// withCheckedVolume runs op on a container whose header has passed
+// refuseIntegrity, and keeps that header from being rewritten until op has
+// returned: go-luks2 reads it again for every call op makes.
+func withCheckedVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) error {
+	lock, err := lockContainer(ctx, device, cryptsetupLockDir, lockWait)
+	if err != nil {
+		return err
+	}
+	opErr := withVolume(ctx, lock.path(), func(v *luks2.Volume) error {
+		if err := refuseIntegrity(ctx, v); err != nil {
+			return err
+		}
+		return op(v)
+	}, opts...)
+	if opErr != nil {
+		// go-luks2 names the descriptor the volume was opened through.
+		opErr = fmt.Errorf("%s: %w", device, opErr)
+	}
+	if releaseErr := lock.release(); releaseErr != nil {
+		return errors.Join(opErr, fmt.Errorf("unlocking the header of %s: %w", device, releaseErr))
+	}
+	return opErr
+}
+
 // refuseIntegrity returns errIntegrity when any segment of the volume's header
 // declares dm-integrity. It reads the header's JSON because luks2.Segment does
 // not carry the integrity member, and luks2.Target, which does, needs an
-// unlocked key.
+// unlocked key. It decodes into maps because LUKS2 names are case-sensitive and
+// Go's matching of struct fields is not.
 func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 	header, err := v.Header(ctx)
 	if err != nil {
@@ -146,16 +168,16 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 	if err != nil {
 		return fmt.Errorf("reading the LUKS header's segments: %w", err)
 	}
-	var metadata struct {
-		Segments map[string]struct {
-			Integrity json.RawMessage `json:"integrity"`
-		} `json:"segments"`
-	}
+	var metadata map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &metadata); err != nil {
 		return fmt.Errorf("reading the LUKS header's segments: %w", err)
 	}
-	for id, segment := range metadata.Segments {
-		if segment.Integrity != nil {
+	var segments map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(metadata["segments"], &segments); err != nil {
+		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	}
+	for id, segment := range segments {
+		if _, ok := segment["integrity"]; ok {
 			return fmt.Errorf("segment %s: %w", id, errIntegrity)
 		}
 	}
@@ -176,10 +198,7 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 	if key == nil {
 		return errNilKey
 	}
-	return withVolume(ctx, device, func(v *luks2.Volume) error {
-		if err := refuseIntegrity(ctx, v); err != nil {
-			return err
-		}
+	return withCheckedVolume(ctx, device, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
