@@ -95,18 +95,19 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 }
 
 // withVolume pins the device for one operation and releases the pin when it
-// returns. A failure to release is reported alongside the operation's own error
-// rather than instead of it.
-func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) error {
+// returns or panics. A failure to release is reported alongside the operation's
+// own error rather than instead of it.
+func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) (err error) {
 	v, err := luks2.Open(ctx, device, opts...)
 	if err != nil {
 		return err
 	}
-	opErr := op(v)
-	if closeErr := v.Close(); closeErr != nil {
-		return errors.Join(opErr, closeErr)
-	}
-	return opErr
+	defer func() {
+		if closeErr := v.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	return op(v)
 }
 
 // Open unlocks the container and creates its plaintext mapping.
@@ -118,10 +119,8 @@ func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) err
 // see each provider's resize path.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
-		activate: func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) error {
-			_, err := dmcrypt.Activate(ctx, v, volumeKey, name)
-			return err
-		},
+		activate:   dmcrypt.Activate,
+		lookup:     dmcrypt.Lookup,
 		deactivate: dmcrypt.Deactivate,
 		release:    (*containerLock).release,
 	})
@@ -130,7 +129,8 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 // openSteps are the steps of Open that need device-mapper, or that cannot be
 // made to fail from outside. They are a parameter so tests can supply their own.
 type openSteps struct {
-	activate   func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) error
+	activate   func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
+	lookup     func(ctx context.Context, name string) (*dmcrypt.Mapping, error)
 	deactivate func(ctx context.Context, name string) error
 	release    func(l *containerLock) error
 }
@@ -138,12 +138,12 @@ type openSteps struct {
 // openMapping is Open with its steps given. An error means there is no mapping
 // from this call: whatever fails after the activation, the mapping it created
 // is removed again. A mapping that was already there makes the activation fail,
-// and is left alone.
+// and is left alone; so is one that has since taken the name.
 func openMapping(ctx context.Context, device, name string, key enclave.ByteAccess, steps openSteps) error {
 	if key == nil {
 		return errNilKey
 	}
-	activated := false
+	var created *dmcrypt.Mapping
 	err := withLockedVolume(ctx, device, steps.release, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
@@ -151,19 +151,39 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		}
 		defer volumeKey.Destroy()
 
-		if err := steps.activate(ctx, v, volumeKey, name); err != nil {
+		mapping, err := steps.activate(ctx, v, volumeKey, name)
+		if err != nil {
 			return err
 		}
-		activated = true
+		created = mapping
 		return nil
 	})
-	if err == nil || !activated {
+	if err == nil || created == nil {
 		return err
 	}
 	// Not under ctx: a caller that has given up must not be left with a
 	// plaintext device either. Deactivate bounds its own retries.
-	if rollbackErr := steps.deactivate(context.WithoutCancel(ctx), name); rollbackErr != nil {
+	if rollbackErr := removeCreated(context.WithoutCancel(ctx), created, steps); rollbackErr != nil {
 		return errors.Join(err, fmt.Errorf("removing the mapping %s again: %w", name, rollbackErr))
+	}
+	return err
+}
+
+// removeCreated removes the mapping an activation returned, and nothing else:
+// when its name is gone, or leads to another mapping, there is nothing to do.
+func removeCreated(ctx context.Context, created *dmcrypt.Mapping, steps openSteps) error {
+	current, err := steps.lookup(ctx, created.Name)
+	if err == nil {
+		if current.UUID != created.UUID || current.Major != created.Major || current.Minor != created.Minor {
+			return nil
+		}
+		// Deactivate takes only a name, so a mapping replaced between the
+		// lookup and this call is still removed; go-luks2 has no call that
+		// closes that gap.
+		err = steps.deactivate(ctx, created.Name)
+	}
+	if errors.Is(err, dmcrypt.ErrNotActive) {
+		return nil
 	}
 	return err
 }
@@ -175,26 +195,31 @@ func withCheckedVolume(ctx context.Context, device string, op func(v *luks2.Volu
 	return withLockedVolume(ctx, device, (*containerLock).release, op, opts...)
 }
 
-// withLockedVolume is withCheckedVolume with the lock's release given.
-func withLockedVolume(ctx context.Context, device string, release func(*containerLock) error, op func(v *luks2.Volume) error, opts ...luks2.Option) error {
+// withLockedVolume is withCheckedVolume with the lock's release given. The lock
+// is released and the volume closed even when op panics, as it does when the
+// caller's key does; the panic goes on to the caller.
+func withLockedVolume(ctx context.Context, device string, release func(*containerLock) error, op func(v *luks2.Volume) error, opts ...luks2.Option) (err error) {
 	lock, err := lockContainer(ctx, device, cryptsetupLockDir, lockWait)
 	if err != nil {
 		return err
 	}
-	opErr := withVolume(ctx, lock.path(), func(v *luks2.Volume) error {
+	defer func() {
+		if releaseErr := release(lock); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlocking the header of %s: %w", device, releaseErr))
+		}
+	}()
+
+	err = withVolume(ctx, lock.path(), func(v *luks2.Volume) error {
 		if err := refuseIntegrity(ctx, v); err != nil {
 			return err
 		}
 		return op(v)
 	}, opts...)
-	if opErr != nil {
+	if err != nil {
 		// go-luks2 names the descriptor the volume was opened through.
-		opErr = fmt.Errorf("%s: %w", device, opErr)
+		err = fmt.Errorf("%s: %w", device, err)
 	}
-	if releaseErr := release(lock); releaseErr != nil {
-		return errors.Join(opErr, fmt.Errorf("unlocking the header of %s: %w", device, releaseErr))
-	}
-	return opErr
+	return err
 }
 
 // refuseIntegrity returns errIntegrity when any segment of the volume's header

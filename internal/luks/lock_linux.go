@@ -82,15 +82,21 @@ const noDevice = 0
 // file. Anything else is refused. The descriptor decides what it is, not the
 // path, which could name something else by the time it is opened; so the open
 // itself must neither block, as a FIFO's would, nor adopt a terminal.
+//
+// It runs before luks2.Open and only ever hands that a descriptor's path, so
+// its refusals carry the errors luks2.Open would have classified them with.
 func openNode(device string) (*os.File, uint64, error) {
+	if !filepath.IsAbs(device) {
+		return nil, 0, fmt.Errorf("opening the LUKS container: %w: %q is not an absolute path", luks2.ErrInvalidArgument, device)
+	}
 	// #nosec G304 -- the device path is the caller's subject.
 	node, err := os.OpenFile(device, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("opening the LUKS container: %w", err)
+		return nil, 0, fmt.Errorf("opening the LUKS container: %w: %w", openErrorKind(device, err), err)
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(node.Fd()), &stat); err != nil {
-		return nil, 0, errors.Join(fmt.Errorf("identifying %s: %w", device, err), node.Close())
+		return nil, 0, errors.Join(fmt.Errorf("identifying %s: %w: %w", device, luks2.ErrIO, err), node.Close())
 	}
 	switch stat.Mode & unix.S_IFMT {
 	case unix.S_IFREG:
@@ -98,15 +104,41 @@ func openNode(device string) (*os.File, uint64, error) {
 	case unix.S_IFBLK:
 		return node, uint64(stat.Rdev), nil //nolint:unconvert // Rdev is not uint64 on every GOARCH
 	default:
-		return nil, 0, errors.Join(fmt.Errorf("%s is neither a block device nor an image file", device), node.Close())
+		return nil, 0, errors.Join(
+			fmt.Errorf("%w: %s is neither a block device nor an image file", luks2.ErrInvalidArgument, device),
+			node.Close())
 	}
+}
+
+// openErrorKind returns the error luks2.Open classifies a failure to open
+// device with.
+func openErrorKind(device string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return luks2.ErrPermissionDenied
+	case errors.Is(err, os.ErrNotExist):
+		return luks2.ErrDeviceNotFound
+	case errors.Is(err, unix.EBUSY):
+		return luks2.ErrDeviceInUse
+	}
+	// A path that leads nowhere usable, or to a socket, is the caller's mistake;
+	// a device that will not open is not.
+	info, statErr := os.Stat(device)
+	if statErr != nil || (!info.Mode().IsRegular() && info.Mode()&os.ModeDevice == 0) {
+		return luks2.ErrInvalidArgument
+	}
+	return luks2.ErrIO
 }
 
 // acquire takes the locks in go-luks2's order, the node's first. rdev is what
 // openNode reported for the node.
 func (l *containerLock) acquire(ctx context.Context, lockDir string, rdev uint64, deadline time.Time) error {
 	err := pollLock(ctx, l.node.Name(), deadline, func() (bool, error) {
-		return tryFlock(l.node, unix.LOCK_SH)
+		held, err := tryFlock(l.node, unix.LOCK_SH)
+		if err != nil {
+			err = fmt.Errorf("%w: %w", luks2.ErrIO, err)
+		}
+		return held, err
 	})
 	if err != nil || rdev == noDevice {
 		return err
@@ -172,6 +204,9 @@ func (l *lockFile) try(open lockFileOpener) (bool, error) {
 	held, err := tryFlock(file, unix.LOCK_SH)
 	if err == nil && held {
 		held, err = l.names(file)
+	}
+	if err != nil {
+		err = fmt.Errorf("%w: %w", luks2.ErrMetadataLockUnavailable, err)
 	}
 	if err != nil || !held {
 		return false, errors.Join(err, file.Close())

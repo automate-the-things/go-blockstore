@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -36,63 +38,105 @@ import (
 // envDestructive is the opt-in pkg/local's suite asks for too.
 const envDestructive = "GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE"
 
-// loopContainer attaches a loop device to a new image file, formats a container
-// on it and returns its path. The device is detached with the test.
-func loopContainer(t *testing.T) string {
+// backingSizeMB leaves room for LVM's metadata and the container's header.
+const backingSizeMB = 64
+
+// loopContainer is a LUKS2 container on a logical volume over a loop device.
+type loopContainer struct {
+	device  string // the logical volume
+	mapping string // the name to open it under
+}
+
+// newLoopContainer builds a container the way pkg/local's testVG builds its
+// volume group, and takes it down with the test. The group's and the mapping's
+// names are the ones make integration-clean-local looks for, and it reaches the
+// loop device through the group, so it reclaims all three after a kill.
+func newLoopContainer(t *testing.T) loopContainer {
 	t.Helper()
 	if os.Getenv(envDestructive) != "1" {
-		t.Fatalf("%s must be set to 1: this test attaches a loop device and creates a LUKS mapping on this host",
+		t.Fatalf("%s must be set to 1: this test creates a loop device, a volume group and a LUKS mapping on this host",
 			envDestructive)
 	}
 	if os.Geteuid() != 0 {
-		t.Fatal("this test manages a loop device and must run as root; re-run with sudo -E")
+		t.Fatal("this test manages a loop device and LVM and must run as root; re-run with sudo -E")
 	}
 
 	image := filepath.Join(t.TempDir(), "backing.img")
-	if err := errors.Join(os.WriteFile(image, nil, 0o600), os.Truncate(image, 32<<20)); err != nil {
+	if err := errors.Join(os.WriteFile(image, nil, 0o600), os.Truncate(image, backingSizeMB<<20)); err != nil {
 		t.Fatalf("creating the backing file: %v", err)
 	}
-	device, err := loop.Attach(context.Background(), image)
+	loopDev, err := loop.Attach(context.Background(), image)
 	if err != nil {
 		t.Fatalf("attaching a loop device to %s: %v", image, err)
 	}
+	// Cleanups run last first: a mapping the test opened, the group, the device.
 	t.Cleanup(func() {
 		// The handle detaches only what is still backed by this test's image.
-		if state, err := device.Detach(context.Background()); err != nil || state != loop.Released {
-			t.Errorf("detaching %s = %v, %v; want it released", device.Path(), state, err)
+		if state, err := loopDev.Detach(context.Background()); err != nil || state != loop.Released {
+			t.Errorf("detaching %s = %v, %v; want it released", loopDev.Path(), state, err)
 		}
 	})
-	if err := (Native{}).Format(context.Background(), device.Path(), luksTestPassphrase(t)); err != nil {
+
+	const volume = "lock"
+	vg := fmt.Sprintf("bsit%dx0", os.Getpid()) // pkg/local counts from 1
+	runLVM(t, "pvcreate", "--force", "--yes", loopDev.Path())
+	runLVM(t, "vgcreate", vg, loopDev.Path())
+	t.Cleanup(func() {
+		if out, err := exec.Command("vgremove", "--force", vg).CombinedOutput(); err != nil {
+			t.Errorf("removing the volume group %s: %v\n%s", vg, err, out)
+		}
+	})
+	runLVM(t, "lvcreate", "--yes", "--name", volume, "--extents", "100%FREE", "--setautoactivation", "n", vg)
+
+	c := loopContainer{
+		device:  filepath.Join("/dev", vg, volume),
+		mapping: fmt.Sprintf("bs-%s_%s", vg, volume),
+	}
+	if err := (Native{}).Format(context.Background(), c.device, luksTestPassphrase(t)); err != nil {
 		t.Fatalf("Format: %v", err)
 	}
-	return device.Path()
+	return c
+}
+
+// runLVM runs one LVM command and fails the test with its output.
+func runLVM(t *testing.T, name string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, out)
+	}
 }
 
 // writeLockIsFree makes one attempt at the exclusive lock cryptsetup takes to
-// write the header of the block device rdev, and gives it up again as
+// write the header of the block device at path, and gives it up again as
 // cryptsetup does, removing the file.
-func writeLockIsFree(lockDir string, rdev uint64) (free bool, err error) {
-	dir, err := openLockDir(lockDir)
+//
+// It stands in for cryptsetup, so it shares nothing with the code under test:
+// the lock's path is spelled out here, and a wrong one there shows as a lock
+// that is free when it should be held.
+func writeLockIsFree(path string) (free bool, err error) {
+	var device unix.Stat_t
+	if err := unix.Stat(path, &device); err != nil {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if err := unix.Mkdir("/run/cryptsetup", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return false, fmt.Errorf("creating /run/cryptsetup: %w", err)
+	}
+	lock := fmt.Sprintf("/run/cryptsetup/L_%d:%d", unix.Major(device.Rdev), unix.Minor(device.Rdev))
+	fd, err := unix.Open(lock, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("opening %s: %w", lock, err)
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
+	defer func() { err = errors.Join(err, unix.Close(fd)) }()
 
-	l := &lockFile{dir: dir, name: fmt.Sprintf("L_%d:%d", unix.Major(rdev), unix.Minor(rdev))}
-	file, err := openLockFile(dir, l.name)
+	err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return false, nil
+	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("locking %s: %w", lock, err)
 	}
-	defer func() { err = errors.Join(err, file.Close()) }()
-
-	free, err = tryFlock(file, unix.LOCK_EX)
-	if err != nil || !free {
-		return false, err
-	}
-	if free, err = l.names(file); err != nil || !free {
-		return false, err
-	}
-	return true, unix.Unlinkat(int(dir.Fd()), l.name, 0)
+	// Nothing else uses this device, so the file is still the one just opened.
+	return true, unix.Unlink(lock)
 }
 
 // headerWriter wants to write a container's header. Once it has been refused
@@ -160,12 +204,9 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 // lock file of a real block device, /run/cryptsetup/L_<major>:<minor>. An image
 // file has none, so the unit tests cannot reach this path end to end.
 func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
-	device := loopContainer(t)
-	rdev, err := blockDeviceNumber(device)
-	if err != nil {
-		t.Fatalf("blockDeviceNumber: %v", err)
-	}
-	free := func() (bool, error) { return writeLockIsFree(cryptsetupLockDir, rdev) }
+	container := newLoopContainer(t)
+	device, mapping := container.device, container.mapping
+	free := func() (bool, error) { return writeLockIsFree(device) }
 	if isFree, err := free(); err != nil || !isFree {
 		t.Fatalf("before any operation, the exclusive lock is free: %v, %v; want it free", isFree, err)
 	}
@@ -193,8 +234,6 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 		})
 	})
 	t.Run("Open", func(t *testing.T) {
-		// Named so that make integration-clean-local finds it after a kill.
-		mapping := fmt.Sprintf("bs-bsit%dx0_lock", os.Getpid())
 		requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
 			err := (Native{}).Open(ctx, device, mapping, key)
 			if err == nil {

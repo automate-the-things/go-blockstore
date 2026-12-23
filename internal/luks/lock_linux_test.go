@@ -290,6 +290,9 @@ func TestLockContainerRefusesOtherKindsOfFile(t *testing.T) {
 				if err != nil && !strings.Contains(err.Error(), "neither a block device nor an image file") {
 					t.Errorf("lockContainer = %v, want a refusal of the kind of file", err)
 				}
+				if err != nil && !errors.Is(err, luks2.ErrInvalidArgument) {
+					t.Errorf("lockContainer = %v, want ErrInvalidArgument", err)
+				}
 			case <-time.After(10 * time.Second):
 				// A blocked open of the FIFO ends when a writer arrives.
 				writer, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
@@ -300,5 +303,46 @@ func TestLockContainerRefusesOtherKindsOfFile(t *testing.T) {
 			}
 			requireNoDescriptors(t, path)
 		})
+	}
+}
+
+// TestLockFailuresKeepTheirClass: a lock that fails, rather than being held by
+// somebody else, matches what go-luks2 reports for the same lock.
+func TestLockFailuresKeepTheirClass(t *testing.T) {
+	dir := t.TempDir()
+	// flock(2) refuses a descriptor that has been closed.
+	closed, err := os.Create(filepath.Join(dir, "closed"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	deadline := time.Now().Add(lockWait)
+
+	err = (&containerLock{node: closed}).acquire(context.Background(), dir, noDevice, deadline)
+	if !errors.Is(err, luks2.ErrIO) || !errors.Is(err, unix.EBADF) {
+		t.Errorf("locking the container = %v, want ErrIO and EBADF", err)
+	}
+	_, err = acquireLockFile(context.Background(), dir, testRdev, deadline, func(*os.File, string) (*os.File, error) {
+		return closed, nil
+	})
+	if !errors.Is(err, luks2.ErrMetadataLockUnavailable) || !errors.Is(err, unix.EBADF) {
+		t.Errorf("locking the lock file = %v, want ErrMetadataLockUnavailable and EBADF", err)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestOpenErrorKind covers the failures no file on a test host can produce.
+func TestOpenErrorKind(t *testing.T) {
+	for cause, want := range map[error]error{
+		unix.EBUSY: luks2.ErrDeviceInUse,
+		unix.EIO:   luks2.ErrIO,
+	} {
+		// /dev/full is a device, so the path is not what is at fault.
+		err := &os.PathError{Op: "open", Path: "/dev/full", Err: cause}
+		if got := openErrorKind("/dev/full", err); !errors.Is(got, want) {
+			t.Errorf("openErrorKind(%v) = %v, want %v", cause, got, want)
+		}
 	}
 }
