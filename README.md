@@ -176,6 +176,16 @@ granting the workload `CAP_SYS_ADMIN` has the shape wrong.
 | an LSM profile permitting `mount(2)` | the default AppArmor profile denies it | `--security-opt apparmor=<profile>` | node-level profile |
 | `/dev/mapper/control` | the device-mapper control node | `--device /dev/mapper/control` (**not** a bind mount) | the node must be **allowed**, not merely mounted in |
 | the specific block device | and nothing else under `/dev` | `--device <path>` | `hostPath` |
+| the host's `/run/cryptsetup`, read-write | the lock on a LUKS header is a file in it, and excludes only programs that see the same directory | `--mount type=bind,src=/run/cryptsetup,dst=/run/cryptsetup` | `hostPath` with `type: DirectoryOrCreate` |
+
+**The last row is the one nothing reports.** `/run/cryptsetup` must exist on the
+host before the container starts, and `/run` is normally emptied by a reboot.
+`DirectoryOrCreate` sees to that, and Docker's `--mount` refuses to start without
+the directory. Without the mount this library creates a private directory, takes its lock
+there and carries on: the header is then **not protected** from programs outside
+the container, a `cryptsetup` on the host among them. The library cannot refuse
+this, because a private directory looks exactly like that of a host that has not
+run `cryptsetup` yet.
 
 **Never `--privileged`.** It grants every capability, disables the seccomp
 profile *and* the LSM confinement wholesale, and exposes every host device, so it
