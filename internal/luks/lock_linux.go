@@ -61,7 +61,7 @@ type containerLock struct {
 // a parameter so tests can supply their own.
 func lockContainer(ctx context.Context, device, lockDir string, wait time.Duration) (*containerLock, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, openRefusal(ctx, device, &luks2.Error{Op: "Open", Path: device, Kind: err})
 	}
 	node, rdev, err := openNode(ctx, device)
 	if err != nil {
@@ -121,9 +121,11 @@ func openNode(ctx context.Context, device string) (*os.File, uint64, error) {
 	return nil, noDevice, openRefusal(ctx, device, refusal)
 }
 
-// openRefusal returns the error luks2.Open gives for a device openNode could not
-// use. It returns refusal, openNode's own, if luks2.Open succeeds after all. The
-// call does not wait on a FIFO: luks2.Open refuses one before opening it.
+// openRefusal returns the error luks2.Open gives for a device this package could
+// not open. It returns refusal, this package's own, if luks2.Open succeeds after
+// all. The call does not wait on a FIFO, which luks2.Open refuses on a stat
+// before it opens anything; only a FIFO put in the path's place between that
+// stat and the open could make it wait.
 func openRefusal(ctx context.Context, device string, refusal *luks2.Error) error {
 	v, err := luks2.Open(ctx, device, luks2.WithReadOnly())
 	if err != nil {
@@ -137,23 +139,31 @@ func openRefusal(ctx context.Context, device string, refusal *luks2.Error) error
 
 // acquire takes the locks in go-luks2's order, the node's first. rdev is what
 // openNode reported for the node.
+//
+// A failure is the one Volume.Header gives, go-luks2's first call to take these
+// locks for a caller that holds none: the same Op, Path, Kind and Detail.
 func (l *containerLock) acquire(ctx context.Context, lockDir string, rdev uint64, deadline time.Time) error {
 	err := pollLock(ctx, l.node.Name(), deadline, func() (bool, error) {
 		held, err := tryFlock(l.node, unix.LOCK_SH)
 		if err != nil {
-			err = fmt.Errorf("%w: %w", luks2.ErrIO, err)
+			err = &luks2.Error{Kind: luks2.ErrIO, Detail: "could not lock " + l.node.Name(), Err: err}
 		}
 		return held, err
 	})
-	if err != nil || rdev == noDevice {
-		return err
+	if err == nil && rdev != noDevice {
+		l.file, err = acquireLockFile(ctx, lockDir, rdev, deadline, openLockFile)
 	}
-	l.file, err = acquireLockFile(ctx, lockDir, rdev, deadline, openLockFile)
+	// Every failure above is made as a *luks2.Error that lacks these two.
+	var refusal *luks2.Error
+	if errors.As(err, &refusal) {
+		refusal.Op, refusal.Path = "Volume.Header", l.node.Name()
+	}
 	return err
 }
 
 // path names the locked descriptor itself, so that a volume opened on it is the
-// locked device even if the caller's path has come to name another.
+// locked device even if the caller's path has come to name another. go-luks2
+// opens it by this path, so /proc must be mounted.
 func (l *containerLock) path() string {
 	return fmt.Sprintf("/proc/self/fd/%d", l.node.Fd())
 }
@@ -185,7 +195,7 @@ type lockFileOpener func(dir *os.File, name string) (*os.File, error)
 func acquireLockFile(ctx context.Context, lockDir string, rdev uint64, deadline time.Time, open lockFileOpener) (*lockFile, error) {
 	dir, err := openLockDir(lockDir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", luks2.ErrMetadataLockUnavailable, err)
+		return nil, err
 	}
 	l := &lockFile{dir: dir, name: fmt.Sprintf("L_%d:%d", unix.Major(rdev), unix.Minor(rdev))}
 
@@ -198,20 +208,27 @@ func acquireLockFile(ctx context.Context, lockDir string, rdev uint64, deadline 
 	return l, nil
 }
 
+// metadataLockUnavailable is go-luks2's error for a lock file that cannot be
+// used at all, as opposed to one somebody holds. doing says what failed on path.
+func metadataLockUnavailable(doing, path string, err error) error {
+	return &luks2.Error{Kind: luks2.ErrMetadataLockUnavailable, Detail: doing + " " + path, Err: err}
+}
+
 // try makes one attempt at the lock. The file is opened anew each time because
 // a releasing holder unlinks it: a lock on an inode the directory no longer
 // names excludes nobody, and counts as not taken.
 func (l *lockFile) try(open lockFileOpener) (bool, error) {
+	path := filepath.Join(l.dir.Name(), l.name)
 	file, err := open(l.dir, l.name)
 	if err != nil {
-		return false, fmt.Errorf("%w: %w", luks2.ErrMetadataLockUnavailable, err)
+		return false, metadataLockUnavailable("open cryptsetup's lock file", path, err)
 	}
 	held, err := tryFlock(file, unix.LOCK_SH)
 	if err == nil && held {
 		held, err = l.names(file)
 	}
 	if err != nil {
-		err = fmt.Errorf("%w: %w", luks2.ErrMetadataLockUnavailable, err)
+		err = metadataLockUnavailable("lock", path, err)
 	}
 	if err != nil || !held {
 		return false, errors.Join(err, file.Close())
@@ -256,12 +273,12 @@ func openLockDir(path string) (*os.File, error) {
 	fd, err := unix.Open(path, flags, 0)
 	if errors.Is(err, unix.ENOENT) {
 		if mkdirErr := unix.Mkdir(path, 0o700); mkdirErr != nil && !errors.Is(mkdirErr, unix.EEXIST) {
-			return nil, &os.PathError{Op: "mkdir", Path: path, Err: mkdirErr}
+			return nil, metadataLockUnavailable("create cryptsetup's lock directory", path, mkdirErr)
 		}
 		fd, err = unix.Open(path, flags, 0)
 	}
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, metadataLockUnavailable("open cryptsetup's lock directory", path, err)
 	}
 	return os.NewFile(uintptr(fd), path), nil // #nosec G115 -- a descriptor the kernel just returned
 }
@@ -293,7 +310,7 @@ func pollLock(ctx context.Context, path string, deadline time.Time, try func() (
 	for attempt := 1; ; attempt++ {
 		held, err := try()
 		if err != nil {
-			return fmt.Errorf("locking %s: %w", path, err)
+			return err
 		}
 		if held {
 			return nil
@@ -301,16 +318,18 @@ func pollLock(ctx context.Context, path string, deadline time.Time, try func() (
 
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return &luks2.LockTimeoutError{
+			return &luks2.Error{Kind: luks2.ErrLockContended, Err: &luks2.LockTimeoutError{
 				Path: path, Waited: time.Since(started), Attempts: attempt, Err: unix.EWOULDBLOCK,
-			}
+			}}
 		}
 		timer := time.NewTimer(min(backoff, remaining))
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return fmt.Errorf("waiting to lock %s: %w", path, ctx.Err())
 		case <-timer.C:
+		}
+		timer.Stop()
+		if err := ctx.Err(); err != nil {
+			return &luks2.Error{Kind: err, Detail: "waiting to lock " + path, Err: err}
 		}
 		backoff = min(2*backoff, lockBackoffMax)
 	}
