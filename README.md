@@ -39,67 +39,16 @@ pkg/
              kernel keyring, and refuses a deployment that cannot serve them
 ```
 
-## High availability
+## Limits
 
-`pkg/ha` runs one controller per node. Each managed volume gets its own lease
-key and its own goroutine; the holder promotes the local copy and renews at a
-third of the TTL, and a lost lease fences that volume immediately — including
-cancelling a promotion already in flight.
+Three limits matter before you deploy:
 
-Two things about it are worth reading before deploying it, and both are spelled
-out in full in the package documentation:
-
-- **The lease is a control-plane fence, not a data-plane fence.** Losing it
-  makes the controller stop acting. It does not make the kernel stop accepting
-  writes to a device that is already Primary and already mounted, so a node that
-  is partitioned rather than dead keeps writing while its peer takes over.
-  Closing that gap needs DRBD's own `fencing resource-and-stonith` with a fence
-  agent, or quorum. A lease is coordination; a fence is a power switch.
-- **Only an `uptodate` local copy is promoted.** Every other replication state
-  is refused with a reason, `sync-source` included — that bucket says the peer
-  is behind, not that the local disk is current. The controller never forces a
-  promotion: DRBD's refusal of a stale one is a feature it surfaces.
-
-The controller drives `Promote` and `Demote` and nothing else. Mounting is the
-workload orchestrator's step, taken after `Config.Observer` reports that this
-node became primary; unmounting is what makes the demote on the way back out
-possible.
-
-### The Coordinator must be able to lease
-
-In every deployment, clustered or not. The `Coordinator` contract lets an
-implementation without consensus reject `AcquireLease` and `Watch` as "not
-supported" while still serving the key/value family, and go-qrdb is such an
-implementation — its lease and watch families are raft-only. `pkg/ha` does not
-carry a second, CAS-based arbitration path for that case, because the promotion
-path has exactly one gatekeeper and a second mechanism selected by
-configuration is a second thing to get wrong on the path where wrong means two
-nodes writing to one device.
-
-So the deployment supplies a Coordinator that leases:
-
-- **Clustered** — go-qrdb in raft mode. The lease means cross-node ownership
-  arbitrated by a quorum. This is the only configuration in which a replicated
-  pair managed from *both* of its nodes is safe.
-- **Single-node** — an in-process Coordinator serving the whole contract without
-  raft (go-trusted-platform's `pkg/storage/coordination.Local`). It arbitrates
-  among the goroutines of one process and its guarantees stop at the process
-  boundary. It does **not** protect a replicated pair whose two nodes each run
-  their own control plane: two processes sharing neither map nor leases would
-  both acquire "the" lease and both promote.
-
-A Coordinator that cannot lease is not specially detected — "not supported" is
-implementation-defined — so it surfaces as an ordinary operational failure and
-the controller promotes nothing. A volume that never leaves `campaigning` is the
-symptom.
-
-Deployment caveat: an **embedded** go-qrdb coordinator (go-qrdb #174) never
-reaps an expired lease's key, so it fences but never re-elects. Run a
-coordinator backend whose lease sweeper is running.
-
-Nothing in `pkg/ha` has been run against real DRBD or a real two-node pair; it
-is verified against the contracts its dependencies publish. Read it as
-contract-validated, not hardware-validated, failover.
+- If the primary's node dies, the other node is **not** promoted automatically. An
+  operator must [promote it](docs/volume-failover/user.md#recover-when-the-active-node-has-died).
+- The failover lease does not stop writes on a node that is still primary. Read
+  [what the lease does and does not fence](docs/volume-failover/architecture.md#what-the-lease-does-and-does-not-fence).
+- The library contains no coordinator. Failover needs one from you that meets the
+  [coordinator requirements](docs/volume-failover/architecture.md#coordinator-requirements).
 
 ## Deployment: privilege belongs in ONE component
 
