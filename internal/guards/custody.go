@@ -195,8 +195,8 @@ var custodyBuildConfigs = []struct {
 //     surface actually carries. keyBytes and secretData are still material and
 //     do match.
 //
-//     Two refinements, both learned from what the first version fired on and
-//     written down here rather than tuned into silence. The bare word `key` as
+//     Two refinements keep the rule off names that are not key material, and
+//     are written down here rather than tuned into silence. The bare word `key` as
 //     a STRING does not match: pkg/common.Coordinator is a key/value store
 //     whose Get, Put, Delete, CompareAndSwap and AcquireLease all take
 //     `key string`, and that is the key of a key/value pair — the sense the

@@ -60,8 +60,8 @@ type fakeRunner struct {
 	// resolves a device to its major:minor by stat(2) BEFORE reading the
 	// table, so a path that is not there is a *mountinfo.DeviceError wrapping
 	// ENOENT, not an empty answer — and a plaintext mapping that is closed is
-	// exactly such a path. A fake that answered "not mounted" for any string
-	// masked that (#69 review).
+	// exactly such a path. A fake that answers "not mounted" for any string
+	// masks that.
 	absentDevices map[string]bool
 	tableLookups  int
 	tableHook     func()

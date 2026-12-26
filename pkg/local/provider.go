@@ -1593,9 +1593,8 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	wasActive := lv.active()
 
 	if p.wipeOnDelete {
-		// No snapshot can exist here — Delete refused above — so the
-		// copy-on-write ordering this used to need is gone with the hazard that
-		// motivated it. See the godoc.
+		// No snapshot can exist here — Delete refused above — so the wipe needs
+		// no copy-on-write ordering. See the godoc.
 		if err := p.wipe(ctx, volID, wasActive); err != nil {
 			return err
 		}
