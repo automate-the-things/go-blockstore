@@ -26,7 +26,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jeremyhahn/go-blockstore/internal/blkdev"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
@@ -725,6 +724,8 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
 	r.on(binDRBDAdm, "up", testVolume).returns("")
 
+	broughtUp := r.ranSignal(binDRBDAdm, "up", testVolume)
+
 	deleteErr := make(chan error, 1)
 	go func() { deleteErr <- p.Delete(context.Background(), testVolume) }()
 	<-inWindow
@@ -735,13 +736,10 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 		attachErr <- err
 	}()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "drbdadm up vol1") >= 0 {
-			close(release)
-			t.Fatalf("the resource was brought up while a delete sat between its status probe "+
-				"and its lvremove:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(broughtUp, lockedOutWindow) {
+		close(release)
+		t.Fatalf("the resource was brought up while a delete sat between its status probe "+
+			"and its lvremove:\n  %s", strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -817,6 +815,8 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	r.on(binDRBDAdm, "down", testVolume).returns("")
 	r.on(binDRBDAdm, "primary", testVolume).returns("")
 
+	promoted := r.ranSignal(binDRBDAdm, "primary", testVolume)
+
 	detachErr := make(chan error, 1)
 	go func() { detachErr <- p.Detach(context.Background(), testVolume, testNode) }()
 	<-inWindow
@@ -824,13 +824,10 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	promoteErr := make(chan error, 1)
 	go func() { promoteErr <- p.Promote(context.Background(), testVolume) }()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "drbdadm primary vol1") >= 0 {
-			close(release)
-			t.Fatalf("the volume was promoted while a detach sat between its role check "+
-				"and its teardown:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(promoted, lockedOutWindow) {
+		close(release)
+		t.Fatalf("the volume was promoted while a detach sat between its role check "+
+			"and its teardown:\n  %s", strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2128,6 +2125,8 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 		"--extents", "20%ORIGIN", "vg0/vol1").returns("")
 	r.on(binDRBDAdm, "secondary", testVolume).returns("")
 
+	demoted := r.ranSignal(binDRBDAdm, "secondary", testVolume)
+
 	snapErr := make(chan error, 1)
 	go func() {
 		_, err := p.Snapshot(context.Background(), testVolume, "nightly")
@@ -2142,13 +2141,10 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 	// off by the lock it cannot reach drbdadm at all; unserialized it gets
 	// there as soon as the goroutine is scheduled, which is far inside this
 	// window — that asymmetry is what makes removing the lock fail the test.
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if i := indexOfCommand(r.commands(), "drbdadm secondary vol1"); i >= 0 {
-			close(release)
-			t.Fatalf("the volume was demoted while a snapshot sat between its Primary check "+
-				"and its lvcreate:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(demoted, lockedOutWindow) {
+		close(release)
+		t.Fatalf("the volume was demoted while a snapshot sat between its Primary check "+
+			"and its lvcreate:\n  %s", strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2582,13 +2578,10 @@ func TestProvisionDoesNotPublishUntilComplete(t *testing.T) {
 				_, attachErr = p.Attach(context.Background(), testVolume, testNode)
 				close(attachDone)
 			}()
-			// Long enough for that goroutine to reach the lock. It must not get
-			// past it while this hook — and so the provision — is still running.
-			time.Sleep(50 * time.Millisecond)
-			select {
-			case <-attachDone:
+			// It must not get past the lock while this hook — and so the
+			// provision — is still running.
+			if firedWithin(attachDone, lockedOutWindow) {
 				t.Errorf("Attach completed with %v while the provision still held the lock", attachErr)
-			default:
 			}
 		})
 
@@ -3634,6 +3627,7 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	r.scriptLVS(lvsJSON(lvEntry{Name: "vol1", VG: testVG, Size: strconv.FormatInt(testSize, 10)}))
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
 	r.scriptProvision("vol2", testSize)
+	removed := r.ranSignal(binLVRemove, "--force", "vg0/vol1")
 
 	mountErr := make(chan error, 1)
 	go func() {
@@ -3661,13 +3655,10 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	}()
 
 	// Nothing may recycle the minor while the mount is parked on it.
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "lvremove --force vg0/vol1") >= 0 {
-			close(release)
-			t.Fatalf("vol1 was torn down while a mount sat between its lookup and its probe:\n  %s",
-				strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(removed, lockedOutWindow) {
+		close(release)
+		t.Fatalf("vol1 was torn down while a mount sat between its lookup and its probe:\n  %s",
+			strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -3726,6 +3717,7 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	r.scriptStatus(emptyStatus)
 	r.scriptLVS(lvsJSON(lvEntry{Name: "vol1", VG: testVG, Size: strconv.FormatInt(testSize, 10)}))
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
+	removed := r.ranSignal(binLVRemove, "--force", "vg0/vol1")
 
 	unmountErr := make(chan error, 1)
 	go func() {
@@ -3736,13 +3728,10 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	deleted := make(chan error, 1)
 	go func() { deleted <- p.Delete(context.Background(), testVolume) }()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "lvremove --force vg0/vol1") >= 0 {
-			close(release)
-			t.Fatalf("vol1 was removed while an unmount was still resolving its target:\n  %s",
-				strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(removed, lockedOutWindow) {
+		close(release)
+		t.Fatalf("vol1 was removed while an unmount was still resolving its target:\n  %s",
+			strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)

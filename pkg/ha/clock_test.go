@@ -24,9 +24,30 @@ import (
 // with a message rather than the suite's timeout.
 const waitTimeout = 5 * time.Second
 
-// pollInterval is how often a barrier re-checks. Short enough that a test
-// finishes promptly, long enough not to spin a core.
-const pollInterval = 200 * time.Microsecond
+// signal wakes every goroutine waiting for something to change. A waiter takes
+// the channel before it checks its condition, so a change between the check and
+// the wait is not lost.
+type signal struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func newSignal() *signal { return &signal{ch: make(chan struct{})} }
+
+// next returns a channel that closes on the next notify.
+func (s *signal) next() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ch
+}
+
+// notify wakes every current waiter.
+func (s *signal) notify() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(s.ch)
+	s.ch = make(chan struct{})
+}
 
 // testClock is a manually driven [Clock]; nothing fires unless a test advances it.
 type testClock struct {
@@ -40,6 +61,11 @@ type testClock struct {
 	// leaves its timer behind, so "one waiter is pending" can mean an orphan
 	// rather than the loop being parked where the test expects.
 	created int
+
+	// changed signals each timer registration and each reading of the clock.
+	// The controller stamps every status write from the clock while it holds
+	// the status lock, so a waiter woken by that reading sees the new status.
+	changed *signal
 }
 
 type clockWaiter struct {
@@ -49,10 +75,14 @@ type clockWaiter struct {
 
 // newTestClock returns a clock at a fixed, arbitrary instant.
 func newTestClock() *testClock {
-	return &testClock{now: time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)}
+	return &testClock{
+		now:     time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC),
+		changed: newSignal(),
+	}
 }
 
 func (c *testClock) Now() time.Time {
+	defer c.changed.notify()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
@@ -61,6 +91,7 @@ func (c *testClock) Now() time.Time {
 // After registers a waiter. The channel is buffered so firing it never blocks
 // the advancing goroutine, matching time.After.
 func (c *testClock) After(d time.Duration) <-chan time.Time {
+	defer c.changed.notify()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := &clockWaiter{deadline: c.now.Add(d), ch: make(chan time.Time, 1)}
@@ -97,30 +128,43 @@ func (c *testClock) registered() int {
 	return c.created
 }
 
+// pending reports whether any registered timer has not fired yet.
+func (c *testClock) pending() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.waiters) > 0
+}
+
 // awaitTimers blocks until at least n timers have been registered, so an advance is never lost.
 func (c *testClock) awaitTimers(t *testing.T, n int) {
 	t.Helper()
-	deadline := time.Now().Add(waitTimeout)
-	for c.registered() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("the controller registered only %d timer(s); the test waited for %d", c.registered(), n)
-		}
-		time.Sleep(pollInterval)
+	if !await(c.changed, func() bool { return c.registered() >= n }) {
+		t.Fatalf("the controller registered only %d timer(s); the test waited for %d", c.registered(), n)
 	}
 }
 
-// waitFor polls cond until it holds, failing the test with the given message if
-// it does not within waitTimeout.
-func waitFor(t *testing.T, cond func() bool, format string, args ...any) {
+// waitFor checks cond each time changed signals until it holds, failing the test
+// with the given message if it does not within waitTimeout.
+func waitFor(t *testing.T, changed *signal, cond func() bool, format string, args ...any) {
 	t.Helper()
-	deadline := time.Now().Add(waitTimeout)
+	if !await(changed, cond) {
+		t.Fatalf(format, args...)
+	}
+}
+
+// await reports whether cond held within waitTimeout, checking it on each signal.
+func await(changed *signal, cond func() bool) bool {
+	timeout := time.NewTimer(waitTimeout)
+	defer timeout.Stop()
 	for {
+		next := changed.next()
 		if cond() {
-			return
+			return true
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf(format, args...)
+		select {
+		case <-next:
+		case <-timeout.C:
+			return cond()
 		}
-		time.Sleep(pollInterval)
 	}
 }

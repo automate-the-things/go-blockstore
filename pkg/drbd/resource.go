@@ -296,11 +296,11 @@ func (p *Provider) listMeta() ([]resourceMeta, error) {
 	entries, err := os.ReadDir(p.cfg.StateDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return []resourceMeta{}, nil
 		}
 		return nil, fmt.Errorf("listing state directory %q: %w", p.cfg.StateDir, err)
 	}
-	var out []resourceMeta
+	out := []resourceMeta{}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue

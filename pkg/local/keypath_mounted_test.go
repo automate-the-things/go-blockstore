@@ -62,8 +62,8 @@ func TestAKeyPathTheMountSubstitutesIsRefusedAgainstTheMountedFilesystem(t *test
 
 	// The first half of the evidence: asked of the filesystem as it stands
 	// before mount(2), the containment check says the key is outside. If this
-	// ever starts refusing, the fixture has stopped being the case #51 is
-	// about and everything below proves nothing.
+	// ever starts refusing, the fixture no longer holds a key path that only
+	// the mount moves inside, and everything below proves nothing.
 	if err := p.checkKeyFileOutside(target, "the path this volume is being mounted on"); err != nil {
 		t.Fatalf("the pre-mount check refused before anything was mounted: %v\n"+
 			"this fixture must be one prediction ACCEPTS, or the test is not measuring the gap", err)

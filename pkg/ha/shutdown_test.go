@@ -395,7 +395,7 @@ func TestStoppingAfterAFenceKeepsTheDemoteFailure(t *testing.T) {
 	r.coord.expireNow(r.leaseKey(testVolume))
 	r.awaitPhase(testVolume, PhaseFenced)
 
-	waitFor(t, func() bool { return errors.Is(r.status(testVolume).Err, stillOpen) },
+	waitFor(t, r.clock.changed, func() bool { return errors.Is(r.status(testVolume).Err, stillOpen) },
 		"the failed demote was never recorded before the stop")
 
 	// It parks on the retry wait, then the caller stops it.
@@ -496,7 +496,7 @@ func TestGracefulStopRenewsTheLeaseWhileDemoting(t *testing.T) {
 	r.clock.awaitTimers(t, 2)
 	r.clock.Advance(r.ctrl.Config().RenewInterval)
 
-	waitFor(t, func() bool { return countOp(r.coord.recorded(), "Renew") > renewsBefore },
+	waitFor(t, r.clock.changed, func() bool { return countOp(r.coord.recorded(), "Renew") > renewsBefore },
 		"the lease was not renewed while the demote was in flight; a slow demote would outlive it")
 
 	if !r.coord.held(r.leaseKey(testVolume)) {
@@ -568,9 +568,9 @@ func TestAFailedRenewalDuringShutdownDoesNotDerailIt(t *testing.T) {
 	before := countOp(r.coord.recorded(), "Renew")
 	r.clock.awaitTimers(t, 2)
 	r.clock.Advance(r.ctrl.Config().RenewInterval)
-	waitFor(t, func() bool { return countOp(r.coord.recorded(), "Renew") > before },
+	waitFor(t, r.clock.changed, func() bool { return countOp(r.coord.recorded(), "Renew") > before },
 		"the shutdown never attempted a renewal")
-	waitFor(t, func() bool { return r.logs.saw("renewal during shutdown failed") },
+	waitFor(t, r.clock.changed, func() bool { return r.logs.saw("renewal during shutdown failed") },
 		"the failed renewal during shutdown was never reported")
 
 	close(release)
@@ -632,7 +632,7 @@ func TestALeaseEndingDuringTheShutdownDemoteIsFenced(t *testing.T) {
 		t.Fatal("the lease did not end")
 	}
 	// The announcement is withdrawn while the demote is still blocked.
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		s, err := r.ctrl.Status(testVolume)
 		return err == nil && s.Phase == PhaseFenced && !s.Primary
 	}, "the volume was still announced as primary while the demote blocked and the lease was gone")
@@ -782,7 +782,7 @@ func TestALeaseEndingAndAFailedDemoteBothSurvive(t *testing.T) {
 	}
 
 	r.coord.expireNow(r.leaseKey(testVolume))
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		s, err := r.ctrl.Status(testVolume)
 		return err == nil && s.Phase == PhaseFenced && !s.Primary
 	}, "the volume was still announced as primary while the demote blocked and the lease was gone")
@@ -855,7 +855,7 @@ func TestACleanStopClearsAResolvedRenewalWarning(t *testing.T) {
 
 	r.coord.setRenewErr(errors.New("coordinator timed out"))
 	r.clock.Advance(r.ctrl.Config().RenewInterval)
-	waitFor(t, func() bool { return errors.Is(r.status(testVolume).Err, ErrRenewFailed) },
+	waitFor(t, r.clock.changed, func() bool { return errors.Is(r.status(testVolume).Err, ErrRenewFailed) },
 		"the failed renewal was never recorded")
 
 	r.coord.setRenewErr(nil)

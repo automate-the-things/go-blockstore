@@ -89,9 +89,8 @@ func TestRunExitsNonZeroOnADirtyTree(t *testing.T) {
 	}
 }
 
-// TestRunRefusesAnEmptyScannerSet is #47's other stated requirement at the
-// command line: an empty guard set exits non-zero rather than reading as a
-// clean sweep.
+// TestRunRefusesAnEmptyScannerSet: at the command line, an empty guard set
+// exits non-zero rather than reading as a clean sweep.
 func TestRunRefusesAnEmptyScannerSet(t *testing.T) {
 	var out, errOut strings.Builder
 	if code := run(&out, &errOut, ".", nil); code != exitFindings {
