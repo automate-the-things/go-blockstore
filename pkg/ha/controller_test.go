@@ -745,6 +745,8 @@ func TestRenewalIsScheduledAgainstTheDeadlineNotTheReturn(t *testing.T) {
 	r.clock.Advance(2 * time.Second)
 	waitFor(t, r.clock.changed, func() bool { return countOp(r.coord.recorded(), "Renew") > renewsBefore },
 		"no renewal was attempted two seconds into a lease with only four seconds left")
+	// The next timer is registered only after the renewal's outcome is recorded.
+	r.clock.awaitTimers(t, 2)
 
 	// And the renewal restored a full deadline, so the cadence returns to the
 	// configured interval.
@@ -847,6 +849,8 @@ func TestAPromotionUpdatesTheReportedRole(t *testing.T) {
 		t.Fatalf("Repl.Conn = %q, want the connection state the read reported", got.Repl.Conn)
 	}
 	// The observer saw the same thing, since that is what an orchestrator acts on.
+	// It is told before the controller parks on its next timer.
+	r.clock.awaitTimers(t, 1)
 	for _, s := range r.obs.seenCopy() {
 		if s.Primary && s.Repl.Role != common.ReplRolePrimary {
 			t.Fatalf("an announced status carried Repl.Role %q", s.Repl.Role)
