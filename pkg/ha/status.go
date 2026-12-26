@@ -33,16 +33,16 @@ var (
 	// interleave two of those sequences against one device, and the lease
 	// cannot prevent it, because both would be running under the same node's
 	// single lease.
-	ErrAlreadyManaged = errors.New("volume already managed by this controller")
+	ErrAlreadyManaged = errors.New("ha: volume already managed by this controller")
 
 	// ErrNotManaged is returned by Status for a volume with no manager.
-	ErrNotManaged = errors.New("volume not managed by this controller")
+	ErrNotManaged = errors.New("ha: volume not managed by this controller")
 
 	// ErrNotPromotable reports that the local replication state is not one the
 	// controller will promote. It is wrapped with the state and the reason.
 	// It is a refusal, not a failure: the volume is intact and the controller
 	// retries on the next reconcile.
-	ErrNotPromotable = errors.New("replication state is not safe to promote")
+	ErrNotPromotable = errors.New("ha: replication state is not safe to promote")
 
 	// ErrNotServiceable reports that the local copy ALREADY holds the primary
 	// role, and is in a state this controller will not announce as serving.
@@ -51,11 +51,11 @@ var (
 	// see [adoptEligibility]. The controller does not demote in this case: the
 	// copy is already in service, and pulling it out from under a running
 	// workload is not a decision a refusal to announce should make.
-	ErrNotServiceable = errors.New("the local copy is primary but not in a state safe to serve")
+	ErrNotServiceable = errors.New("ha: the local copy is primary but not in a state safe to serve")
 
 	// ErrLeaseTooShort reports that too little of the acknowledged lease
 	// remained for the controller to initiate a promotion under it.
-	ErrLeaseTooShort = errors.New("insufficient acknowledged lease remaining to promote")
+	ErrLeaseTooShort = errors.New("ha: insufficient acknowledged lease remaining to promote")
 
 	// ErrRenewFailed reports a renewal the backend did not acknowledge. The
 	// lease is NOT lost — Done decides that, not this — but the deadline did
@@ -65,11 +65,11 @@ var (
 	// allowed to clear exactly this and nothing else: a refusal standing from
 	// the last reconcile is a fact about the VOLUME, and no amount of talking
 	// to the Coordinator resolves it.
-	ErrRenewFailed = errors.New("lease renewal was not acknowledged")
+	ErrRenewFailed = errors.New("ha: lease renewal was not acknowledged")
 
 	// ErrFenced reports that the lease was lost. Once it is set the controller
 	// initiates no promotion for that volume until it is elected again.
-	ErrFenced = errors.New("fenced: primary lease lost")
+	ErrFenced = errors.New("ha: fenced: primary lease lost")
 
 	// ErrRoleNotYielded reports that the best-effort demote after a fence did
 	// not take, so the local copy may still be writable with no lease behind
@@ -81,7 +81,7 @@ var (
 	// it, so it survives the controller moving on — a retry loop that replaced
 	// it with a contender's error would stop reporting the unsafe state exactly
 	// when nobody is watching.
-	ErrRoleNotYielded = errors.New("the local copy could not be demoted after the lease was lost")
+	ErrRoleNotYielded = errors.New("ha: the local copy could not be demoted after the lease was lost")
 )
 
 // Phase is the controller's relationship to one volume's primary lease.
