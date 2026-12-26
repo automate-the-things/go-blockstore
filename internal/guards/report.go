@@ -24,9 +24,8 @@ import (
 //
 // It is the top of the same fail-closed chain as ErrScanFoundNothingToExamine,
 // one level up: a sweep over zero scanners produces zero findings and exits 0,
-// which is byte-for-byte what a clean tree produces. That is not a theoretical
-// confusion — it is the observation that opened #47. A guard sweep over this
-// repository printed nothing, and the nothing meant "there are no guards".
+// which is byte-for-byte what a clean tree produces. The error keeps "there are
+// no guards" from reading as "the tree is clean".
 var ErrNoScanners = errors.New("guards: the sweep had no scanners to run, so its silence means nothing")
 
 // ErrFindings reports that the tree violates at least one guard.

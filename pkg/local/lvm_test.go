@@ -457,12 +457,22 @@ func TestMountpointsForOnAnEmptyDevice(t *testing.T) {
 	runner := newFakeRunner().withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
 	p := newTestProvider(t, runner)
 
-	mounts, err := p.mountpointsFor(context.Background(), "")
-	if err != nil {
-		t.Fatalf("mountpointsFor: %v", err)
-	}
-	if len(mounts) != 0 {
-		t.Fatalf("mountpointsFor = %v, want none", mounts)
+	for name, lookup := range map[string]func(context.Context, string) ([]string, error){
+		"mountpointsFor":        p.mountpointsFor,
+		"visibleMountpointsFor": p.visibleMountpointsFor,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mounts, err := lookup(context.Background(), "")
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if mounts == nil {
+				t.Fatalf("%s = nil, want an empty slice", name)
+			}
+			if len(mounts) != 0 {
+				t.Fatalf("%s = %v, want none", name, mounts)
+			}
+		})
 	}
 }
 
