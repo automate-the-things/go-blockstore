@@ -16,6 +16,7 @@
 package guards
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -377,6 +378,31 @@ const (
 	ciOthers     = "GIT_TEST_ASSUME_DIFFERENT_OWNER=1"
 )
 
+// ciMountName is the scenario of a mount below the workspace, ciOddName the one where
+// the table escapes the path of the workspace, ciLinesName the one of a newline in it,
+// and ciAboveName the one where the path goes through a symbolic link. ciBesideName is
+// the scenario of mounts that are not below the workspace.
+const (
+	ciMountName  = "a mount below the workspace"
+	ciOddName    = "a mount below a workspace with a space, a tab and a backslash"
+	ciLinesName  = "a mount below a workspace with newlines"
+	ciAboveName  = "a mount below a workspace behind a symbolic link"
+	ciBesideName = "the workspace is a mount, and so is a directory beside it"
+)
+
+// ciNoTableName is the scenario of a mount table that cannot be read, ciNoMountsName
+// the one of a table without a line.
+const (
+	ciNoTableName  = "no mount table"
+	ciNoMountsName = "an empty mount table"
+)
+
+// ciMountTable is the mount table that the step reads. A test may not mount anything on
+// every host, so a scenario can have the step read a prepared table: checkCICheckout
+// writes another path into the text of the step. Nothing that the workflow is given can
+// do that.
+const ciMountTable = "/proc/self/mountinfo"
+
 // ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
 type ciCheckoutCase struct {
 	name   string
@@ -386,6 +412,12 @@ type ciCheckoutCase struct {
 
 	noToken bool // the run has no token
 	link    bool // the workspace is a symbolic link
+	above   bool // the workspace is in a directory behind a symbolic link
+
+	dir     string   // the name of the workspace; empty for one without a character to escape
+	mounts  []string // the mount points of a prepared table, from the workspace; nil for the table of the host
+	noTable bool     // the prepared table is not there
+	keeps   bool     // the step must leave each file of the workspace
 
 	used func(workspace *ciRepo) // leaves there what an older run left
 	env  []string                // more environment
@@ -423,6 +455,11 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
 		origin   = ciStepIndent + `git remote add origin "${SERVER%/}/$REPOSITORY"` + "\n"
 		linked   = `if [ -L "${GITHUB_WORKSPACE%/}" ]; then` + "\n"
+
+		remove     = `find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete` + "\n" + ciStepIndent
+		mountsRead = "here=$(pwd -P && echo .)\n"
+		mountsFail = `if ! mounts=$(cut -d ' ' -f 5 ` + ciMountTable + `) || [ -z "$mounts" ]; then` + "\n"
+		mountBelow = `if [[ $mounts == *"$below"* ]]; then` + "\n"
 	)
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
@@ -434,6 +471,17 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
 		{"a workspace that is a link", linked, "if false; then\n", ciLinkName, "the step passed"},
 		{"the files behind a link go", linked, `find "$GITHUB_WORKSPACE/" -mindepth 1 -delete` + "\n" + ciStepIndent + linked, ciLinkName, "the directory behind the link holds []"},
+		{"no look at the mounts", mountBelow, "if false; then\n", ciMountName, "the step passed"},
+		{"a look at the mounts after the deletion", mountsRead, remove + mountsRead, ciMountName, "the workspace holds []"},
+		{"a mount table that cannot be read is empty", mountsFail, `mounts=$(cut -d ' ' -f 5 ` + ciMountTable + ") || :\n" + ciStepIndent + "if false; then\n", ciNoTableName, "the step passed"},
+		{"a mount table without a line is good", ` || [ -z "$mounts" ]`, "", ciNoMountsName, "the step passed"},
+		{"a mount beside the workspace is below it", "${here%/}/", "${here%/}", ciBesideName, "the step ended with 1"},
+		{"a path with its symbolic link", "$(pwd -P && echo .)", "$(pwd -L && echo .)", ciAboveName, "the step passed"},
+		{"a backslash as it is", ciStepIndent + `here=${here//\\/\\134}` + "\n", "", ciOddName, "the step passed"},
+		{"a space as it is", ciStepIndent + `here=${here// /\\040}` + "\n", "", ciOddName, "the step passed"},
+		{"a tab as it is", ciStepIndent + `here=${here//$'\t'/\\011}` + "\n", "", ciOddName, "the step passed"},
+		{"a newline as it is", ciStepIndent + `here=${here//$'\n'/\\012}` + "\n", "", ciLinesName, "the step passed"},
+		{"a path without the newline at its end", mountsRead, "here=$(pwd -P)\n", ciLinesName, "the step passed"},
 		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
 		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
 		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
@@ -480,6 +528,11 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	commit := r.git("rev-parse", "HEAD")
 	r.git("tag", "v1", commit) // which the step leaves where it is
 	long := r.commitTree(r.tree(ciLongFile + strings.Repeat("h", 256)))
+	mounted := func(workspace *ciRepo) {
+		workspace.write("left", "of an older run\n")
+		workspace.write("cache/mounted/kept", "not of a run\n")
+	}
+	const below = "a mount is below the workspace"
 	cases := []ciCheckoutCase{
 		{name: ciGoodName, repo: p.dir, commit: commit},
 		{name: ciUsedName, repo: p.dir, commit: commit, used: func(workspace *ciRepo) {
@@ -495,6 +548,13 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			}
 		}},
 		{name: ciLinkName, repo: p.dir, commit: commit, link: true, fails: "the workspace is a symbolic link"},
+		{name: ciMountName, repo: p.dir, commit: commit, used: mounted, mounts: []string{".", "cache/mounted"}, keeps: true, fails: below},
+		{name: ciOddName, repo: p.dir, commit: commit, used: mounted, dir: "a \tb\\040c", mounts: []string{"cache/mounted"}, keeps: true, fails: below},
+		{name: ciLinesName, repo: p.dir, commit: commit, used: mounted, dir: "a\nb\n", mounts: []string{"cache/mounted"}, keeps: true, fails: below},
+		{name: ciAboveName, repo: p.dir, commit: commit, used: mounted, above: true, mounts: []string{"cache/mounted"}, keeps: true, fails: below},
+		{name: ciBesideName, repo: p.dir, commit: commit, used: mounted, dir: "a workspace", mounts: []string{"..", ".", "../a workspace2", "../a workspace2/b"}},
+		{name: ciNoTableName, repo: p.dir, commit: commit, used: mounted, noTable: true, keeps: true, fails: "cannot read the mount table"},
+		{name: ciNoMountsName, repo: p.dir, commit: commit, used: mounted, mounts: []string{}, keeps: true, fails: "cannot read the mount table"},
 		// A stand-in, because root can remove every file.
 		{name: ciStuckName, repo: p.dir, commit: commit, fails: strings.TrimSpace(ciPrinted), env: []string{"SAYS=" + ciPrinted,
 			`BASH_FUNC_find%%=() { builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 1; }`}},
@@ -514,6 +574,14 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			cases = append(cases, ciCheckoutCase{name: ciOthersName, repo: p.dir, server: server, commit: commit, env: []string{ciOthers}})
 		}
 	}
+	if _, err := os.Stat(ciMountTable); err != nil {
+		ciWeaker(t, "this host has no "+ciMountTable+", so nothing shows that the step can read a real one", "run on Linux")
+		for i := range cases {
+			if cases[i].mounts == nil {
+				cases[i].mounts = []string{"."}
+			}
+		}
+	}
 	return cases
 }
 
@@ -522,7 +590,14 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	t.Helper()
 	work := t.TempDir()
-	workspace := &ciRepo{t: t, dir: filepath.Join(work, "workspace")}
+	parent := work
+	if c.above {
+		parent = filepath.Join(work, "above")
+		if err := errors.Join(os.Mkdir(filepath.Join(work, "real"), 0o700), os.Symlink("real", parent)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workspace := &ciRepo{t: t, dir: filepath.Join(parent, cmp.Or(c.dir, "workspace"))}
 	home := filepath.Join(work, "home")
 	for _, dir := range []string{workspace.dir, home} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
@@ -532,6 +607,14 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 
 	if c.used != nil {
 		c.used(workspace)
+	}
+	left, err := ciHolding(workspace.dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := ciMountTable
+	if c.mounts != nil || c.noTable {
+		table = ciPrepareMounts(t, work, workspace.dir, c)
 	}
 	target := &ciRepo{t: t, dir: filepath.Join(work, "target")}
 	if c.link {
@@ -563,18 +646,22 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		if c.noToken {
 			context["github.token"] = ""
 		}
-		left := filepath.Join(work, "GITHUB_ENV")
-		if err := os.WriteFile(left, nil, 0o600); err != nil {
+		environment := filepath.Join(work, "GITHUB_ENV")
+		if err := os.WriteFile(environment, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+left)
+		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+environment)
 		env = append(env, c.env...)
 		later = slices.Clone(env)
 		for name, value := range ciCheckoutEnv {
 			env = append(env, name+"="+ciInterpolate(value, context))
 		}
-		stdout, stderr, status = runCIBody(ciStepShell(source, "lint", ciCheckout), workspace.dir, env)
-		for name, value := range readCIOutput(left) {
+		body := strings.ReplaceAll(ciStepShell(source, "lint", ciCheckout), ciMountTable, table)
+		stdout, stderr, status = runCIBody(body, workspace.dir, env)
+		if status != 0 || c.fails != "" {
+			return // no step comes after it
+		}
+		for name, value := range readCIOutput(environment) {
 			later = append(later, name+"="+value)
 		}
 	}); err != nil {
@@ -602,6 +689,11 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			wrongf("the directory behind the link holds %q, %w, want the file that was there", held, err)
 		}
 	}
+	if c.keeps {
+		if held, err := ciHolding(workspace.dir, ""); err != nil || !slices.Equal(held, left) {
+			wrongf("the workspace holds %q, %w, want the files that were there, %q", held, err, left)
+		}
+	}
 	switch {
 	case c.fails == "" && status != 0:
 		wrongf("the step ended with %d, want 0", status)
@@ -617,6 +709,28 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		wrongf("the step printed:\n%s%s", stdout, stderr)
 	}
 	return errors.Join(wrong...)
+}
+
+// ciPrepareMounts writes the mount table of a scenario, as Linux would for these mount
+// points, and returns its path as a word for the shell.
+func ciPrepareMounts(t *testing.T, work, workspace string, c *ciCheckoutCase) string {
+	t.Helper()
+	table := filepath.Join(work, "mounts")
+	if !c.noTable {
+		resolved, err := filepath.EvalSymlinks(workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		escape := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`)
+		var lines strings.Builder
+		for i, point := range c.mounts {
+			fmt.Fprintf(&lines, "%d 1 8:1 /a\\040root %s rw,relatime shared:1 - ext4 /dev/sda1 rw\n", 30+i, escape.Replace(filepath.Join(resolved, point)))
+		}
+		if err := os.WriteFile(table, []byte(lines.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return "'" + strings.ReplaceAll(table, "'", `'\''`) + "'"
 }
 
 // checkCIWorkspace compares a workspace with what a good run of the step leaves:

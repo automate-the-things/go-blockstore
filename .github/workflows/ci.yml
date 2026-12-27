@@ -303,6 +303,27 @@ jobs:
             exit 1
           fi
           cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
@@ -571,6 +592,27 @@ jobs:
             exit 1
           fi
           cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
@@ -666,6 +708,27 @@ jobs:
             exit 1
           fi
           cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
@@ -899,6 +962,27 @@ jobs:
             exit 1
           fi
           cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
