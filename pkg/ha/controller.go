@@ -409,8 +409,10 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 				// Announce the fence now, from this goroutine, while the manager is blocked in Demote.
 				c.cfg.Logger.Warn("fenced during shutdown: the lease ended before the demote finished",
 					"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key())
-				v.fenced(fmt.Errorf("%w: %q, the lease ended during the shutdown demote",
-					ErrFenced, v.volID))
+				v.fenced(&VolumeError{
+					VolumeID: v.volID, Detail: ", the lease ended during the shutdown demote",
+					Sentinel: ErrFenced,
+				})
 				return
 			case <-c.cfg.Clock.After(c.renewDelay(deadline)):
 				issued := c.cfg.Clock.Now()
@@ -432,10 +434,15 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 	// A lease that ended during the demote makes this a fence, recorded on the manager goroutine.
 	if leaseEnded(lease) {
 		// Complete the fence record with the demote's outcome, which takes precedence.
-		reason := fmt.Errorf("%w: %q, the lease ended during the shutdown demote", ErrFenced, v.volID)
+		reason := &VolumeError{
+			VolumeID: v.volID, Detail: ", the lease ended during the shutdown demote",
+			Sentinel: ErrFenced,
+		}
 		if demoteErr != nil {
-			reason = fmt.Errorf("%w; %w: the demote did not complete either: %w",
-				reason, ErrRoleNotYielded, demoteErr)
+			reason = &VolumeError{
+				Op: opShutdownDemote, VolumeID: v.volID,
+				Prior: reason, Sentinel: ErrRoleNotYielded, Err: demoteErr,
+			}
 		}
 		c.cfg.Logger.Warn("shutdown ended fenced",
 			"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key(), "err", reason)
@@ -450,8 +457,11 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 	if demoteErr != nil {
 		c.cfg.Logger.Warn("stopping while still primary: the lease will be left to expire",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", demoteErr)
-		v.stopped(fmt.Errorf("stopping %q while still primary: demote failed, leaving the lease to expire: %w",
-			v.volID, demoteErr))
+		v.stopped(&VolumeError{
+			Op: "stopping", VolumeID: v.volID,
+			Detail: " while still primary: demote failed, leaving the lease to expire",
+			Err:    demoteErr,
+		})
 		return
 	}
 
@@ -461,7 +471,7 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 	if err := c.releaseLease(ctx, lease); err != nil {
 		c.cfg.Logger.Warn("could not release the primary lease; leaving it to expire",
 			"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key(), "err", err)
-		v.stopped(fmt.Errorf("releasing the primary lease for %q: %w", v.volID, err))
+		v.stopped(&VolumeError{Op: "releasing the primary lease for", VolumeID: v.volID, Err: err})
 		return
 	}
 	c.cfg.Logger.Info("released the primary lease", "node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key())
