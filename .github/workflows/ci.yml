@@ -302,6 +302,17 @@ jobs:
           fi
           cd "${GITHUB_WORKSPACE:?}"
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. Without symbolic links, as git sees it.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
+          GIT_CONFIG_VALUE_0=$(pwd -P)
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
+            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+          } >> "${GITHUB_ENV:?}"
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -309,11 +320,9 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          # In a container the workspace can belong to another user, and git would
-          # refuse to work in it.
-          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
-          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
+          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -560,6 +569,17 @@ jobs:
           fi
           cd "${GITHUB_WORKSPACE:?}"
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. Without symbolic links, as git sees it.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
+          GIT_CONFIG_VALUE_0=$(pwd -P)
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
+            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+          } >> "${GITHUB_ENV:?}"
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -567,11 +587,9 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          # In a container the workspace can belong to another user, and git would
-          # refuse to work in it.
-          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
-          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
+          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -645,6 +663,17 @@ jobs:
           fi
           cd "${GITHUB_WORKSPACE:?}"
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. Without symbolic links, as git sees it.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
+          GIT_CONFIG_VALUE_0=$(pwd -P)
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
+            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+          } >> "${GITHUB_ENV:?}"
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -652,11 +681,9 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          # In a container the workspace can belong to another user, and git would
-          # refuse to work in it.
-          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
-          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
+          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -868,6 +895,17 @@ jobs:
           fi
           cd "${GITHUB_WORKSPACE:?}"
           find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. Without symbolic links, as git sees it.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
+          GIT_CONFIG_VALUE_0=$(pwd -P)
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
+            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+          } >> "${GITHUB_ENV:?}"
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -875,11 +913,9 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          # In a container the workspace can belong to another user, and git would
-          # refuse to work in it.
-          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
-          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
+          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
