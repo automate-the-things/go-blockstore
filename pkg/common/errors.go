@@ -58,9 +58,13 @@ var (
 	// providers report it with, so a caller writes one branch instead of one per
 	// backend.
 	//
-	// Providers WRAP it with the detail that identifies the offending value:
+	// Providers return an ArgumentError, which wraps it with the detail that
+	// identifies the offending value:
 	//
-	//	return fmt.Errorf("%w: volume name %q contains %q", common.ErrInvalidArgument, name, string(c))
+	//	return &common.ArgumentError{
+	//		Name:   "volume name",
+	//		Reason: fmt.Sprintf("volume name %q contains %q", name, string(c)),
+	//	}
 	//
 	// Returning the bare sentinel passes the caller a rejection with nothing to
 	// act on — which value, and why — and validation errors are read by whoever
