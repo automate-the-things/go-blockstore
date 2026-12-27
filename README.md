@@ -167,12 +167,15 @@ and hands the **already-mounted filesystem** to the workload.
 no device access, no key. It receives a directory. A deployment that finds itself
 granting the workload `CAP_SYS_ADMIN` has the shape wrong.
 
-**The storage component's minimum**, measured rather than assumed:
+**The storage component's minimum.** The rows marked "replicated volumes only" come
+from the startup checks in `pkg/preflight`, not from a run against real DRBD:
 
 | Requirement | Why | Docker | Kubernetes |
 |---|---|---|---|
 | `CAP_SYS_ADMIN` | device-mapper ioctls, `mount(2)` | `--cap-add SYS_ADMIN` | `securityContext.capabilities.add: ["SYS_ADMIN"]` |
-| seccomp: default **+ `add_key`, `keyctl`, `request_key`** | the volume key reaches dm-crypt as a keyring reference | `--security-opt seccomp=<profile>.json` | `securityContext.seccompProfile` (localhost) |
+| `CAP_NET_ADMIN` (replicated volumes only) | DRBD's generic-netlink control | `--cap-add NET_ADMIN` | `securityContext.capabilities.add: ["NET_ADMIN"]` |
+| the `drbd` kernel module (replicated volumes only) | `drbdadm` and `drbdsetup` reach DRBD through its netlink family; a container cannot load the module | `modprobe drbd` on the host | `modprobe drbd` on the node |
+| seccomp: default **+ `add_key`, `keyctl`, `request_key`** | the volume key reaches dm-crypt as a keyring reference. A narrow profile for replicated volumes must also allow at least `socket`, `ioctl`, `sendto` and `recvfrom` | `--security-opt seccomp=<profile>.json` | `securityContext.seccompProfile` (localhost) |
 | an LSM profile permitting `mount(2)` | the default AppArmor profile denies it | `--security-opt apparmor=<profile>` | node-level profile |
 | `/dev/mapper/control` | the device-mapper control node | `--device /dev/mapper/control` (**not** a bind mount) | the node must be **allowed**, not merely mounted in |
 | the specific block device | and nothing else under `/dev` | `--device <path>` | `hostPath` |
