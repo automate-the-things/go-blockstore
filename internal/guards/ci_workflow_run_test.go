@@ -345,6 +345,9 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 	}
 }
 
+// ciGoodName is the scenario of an empty workspace and a repository for everybody.
+const ciGoodName = "a good run"
+
 // ciUsedName is the scenario of a workspace with the files of an older run.
 const ciUsedName = "a workspace used before"
 
@@ -417,12 +420,15 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	const (
 		fetch    = `"${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null`
 		checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
+		origin   = ciStepIndent + `git remote add origin "${SERVER%/}/$REPOSITORY"` + "\n"
 		linked   = `if [ -L "${GITHUB_WORKSPACE%/}" ]; then` + "\n"
 	)
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
 	type mistake struct{ name, old, broken, scenario, says string }
 	mistakes := []mistake{
+		{"no origin", origin, "", ciGoodName, "the addresses of origin"},
+		{"an origin with the token", origin, strings.Replace(origin, "${SERVER%/}", "${SERVER/:\\/\\//://x-access-token:$TOKEN@}", 1), ciGoodName, "files that hold \"" + ciSecret},
 		{"the old files stay", " -delete\n", "\n", ciUsedName, "the files that differ from the commit"},
 		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
 		{"a workspace that is a link", linked, "if false; then\n", ciLinkName, "the step passed"},
@@ -474,7 +480,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	r.git("tag", "v1", commit) // which the step leaves where it is
 	long := r.commitTree(r.tree(ciLongFile + strings.Repeat("h", 256)))
 	cases := []ciCheckoutCase{
-		{name: "a good run", repo: p.dir, commit: commit},
+		{name: ciGoodName, repo: p.dir, commit: commit},
 		{name: ciUsedName, repo: p.dir, commit: commit, used: func(workspace *ciRepo) {
 			workspace.git("init", "--quiet")
 			workspace.git("config", "old.setting", "left")
@@ -540,11 +546,13 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	var stdout, stderr string
 	var status int
 	var later []string // the environment of a step after this one
+	var address string // of the repository
 	if err := catchWiring(func() {
 		server := c.server
 		if server == "" {
 			server = "file://" + filepath.Dir(c.repo)
 		}
+		address = server + "/" + filepath.Base(c.repo)
 		context := map[string]any{
 			"github.server_url": server,
 			"github.repository": filepath.Base(c.repo),
@@ -597,7 +605,7 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	case c.fails == "" && status != 0:
 		wrongf("the step ended with %d, want 0", status)
 	case c.fails == "":
-		wrong = append(wrong, checkCIWorkspace(workspace, c.commit)...)
+		wrong = append(wrong, checkCIWorkspace(workspace, c.commit, address)...)
 		wrong = append(wrong, checkCILater(workspace.dir, c.repo, later)...)
 	case status == 0:
 		wrongf("the step passed, and it must fail")
@@ -612,8 +620,8 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 
 // checkCIWorkspace compares a workspace with what a good run of the step leaves:
 // the files of the commit and nothing beside them, and a repository that knows this
-// commit alone.
-func checkCIWorkspace(workspace *ciRepo, commit string) []error {
+// commit alone, and its own address.
+func checkCIWorkspace(workspace *ciRepo, commit, address string) []error {
 	var wrong []error
 	ask := func(what, want string, args ...string) {
 		if got, err := workspace.try(args...); err != nil || got != want {
@@ -628,15 +636,18 @@ func checkCIWorkspace(workspace *ciRepo, commit string) []error {
 		wrong = append(wrong, errors.New("the read-only directory of an older run is there"))
 	}
 	ask("the branches and tags", "", "for-each-ref")
-	ask("the remotes", "", "remote")
-	// What git init writes is in `core` alone.
+	ask("the remotes", "origin", "remote")
+	ask("the addresses of origin", address, "config", "--local", "--get-all", "remote.origin.url")
+	// What git init writes is in `core` alone, and a remote has an address and what
+	// to fetch from it.
 	config, err := workspace.try("config", "--local", "--name-only", "--list")
 	if err != nil {
 		wrong = append(wrong, fmt.Errorf("the settings: %q, %w", config, err))
 	}
 	for setting := range strings.Lines(config) {
-		if !strings.HasPrefix(setting, "core.") {
-			wrong = append(wrong, fmt.Errorf("the repository has the setting %q", strings.TrimSpace(setting)))
+		setting = strings.TrimSpace(setting)
+		if !strings.HasPrefix(setting, "core.") && setting != "remote.origin.url" && setting != "remote.origin.fetch" {
+			wrong = append(wrong, fmt.Errorf("the repository has the setting %q", setting))
 		}
 	}
 	return wrong
