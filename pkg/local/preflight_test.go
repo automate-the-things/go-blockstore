@@ -275,14 +275,14 @@ func TestPreflightSettingSpellings(t *testing.T) {
 }
 
 // TestPreflightModeSpellingsAreStableAndComplete pins the whole error text of a
-// misspelt setting, including the list of accepted values and its order.
+// misspelled setting, including the list of accepted values and its order.
 func TestPreflightModeSpellingsAreStableAndComplete(t *testing.T) {
 	_, err := NewFromSettings(map[string]string{
 		SettingVolumeGroup: "vg0",
 		SettingPreflight:   "none",
 	})
 	if err == nil {
-		t.Fatal("a misspelt preflight setting was accepted")
+		t.Fatal("a misspelled preflight setting was accepted")
 	}
 	want := common.ErrInvalidArgument.Error() + `: preflight="none" is not one of all, configured, off`
 	if err.Error() != want {
