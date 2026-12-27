@@ -15,12 +15,15 @@ package guards
 
 import (
 	"fmt"
+	"go/build"
 	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -337,6 +340,94 @@ func TestCustodyFindsABorrowInAPackageUnrelatedToTheEnclave(t *testing.T) {
 	}
 	if from := borrowers(result); !slices.Equal(from, want) {
 		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
+	}
+}
+
+// TestCustodyResolvesImportsForEachPlatform: whether a call is a borrow can hang on the
+// definition an imported package has on one platform. It is found whichever platform the
+// scan runs on, so there is one borrow for each.
+func TestCustodyResolvesImportsForEachPlatform(t *testing.T) {
+	result, err := KeyMaterialCustody().Scan(filepath.Join("testdata", "platforms"))
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if from, want := borrowers(result), []string{"pkg/caller.onLinux", "pkg/caller.onWindows"}; !slices.Equal(from, want) {
+		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
+	}
+}
+
+// TestCustodyAnImportOneConfigurationLacksIsAScanFailure: the definitions of the platform
+// the scan runs on must not stand in for the ones a configuration does not have.
+func TestCustodyAnImportOneConfigurationLacksIsAScanFailure(t *testing.T) {
+	for goos, tc := range map[string]struct{ imported, used, says string }{
+		"windows": {"golang.org/x/sys/unix", "unix.Flock", "undefined: unix.Flock"}, // it has the package without the function
+		"linux":   {"golang.org/x/sys/windows", "windows.CloseHandle", "could not import golang.org/x/sys/windows"},
+	} {
+		t.Run(goos, func(t *testing.T) {
+			root := t.TempDir()
+			writeTree(t, root, map[string]string{
+				"pkg/p/p.go": "package p\n\nimport \"" + tc.imported + "\"\n\nvar _ = " + tc.used + "\n",
+			})
+
+			before := build.Default
+			_, err := KeyMaterialCustody().Scan(root)
+			if err == nil {
+				t.Fatalf("a package that uses %s scanned as clean under GOOS=%s", tc.used, goos)
+			}
+			for _, want := range []string{"pkg/p", "GOOS=" + goos, tc.says} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error does not name %s: %v", want, err)
+				}
+			}
+			if !reflect.DeepEqual(build.Default, before) {
+				t.Errorf("after the failure build.Default is %+v, want it as it was: %+v", build.Default, before)
+			}
+		})
+	}
+}
+
+// TestCustodyKnowsTheEnclaveInEveryConfiguration: a package that reads an enclave through
+// an interface of its own can be of one platform, and what leads to go-enclave of the other.
+func TestCustodyKnowsTheEnclaveInEveryConfiguration(t *testing.T) {
+	const read = "package p\n\nfunc read(k interface{ WithBytes(func([]byte) error) error }) error {\n\treturn k.WithBytes(nil)\n}\n"
+	for reader, anchor := range map[string]string{"linux": "windows", "windows": "linux"} {
+		t.Run("read on "+reader, func(t *testing.T) {
+			root := t.TempDir()
+			writeTree(t, root, map[string]string{
+				"internal/luks/key_" + anchor + ".go": anchorOnly,
+				"pkg/p/p_" + reader + ".go":           read,
+			})
+
+			result, err := KeyMaterialCustody().Scan(root)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if from, want := borrowers(result), []string{"pkg/p.read"}; !slices.Equal(from, want) {
+				t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
+			}
+		})
+	}
+}
+
+// TestCustodyConcurrentScansLeaveTheBuildContextAlone: a scan sets build.Default for its
+// imports. Scans at the same time must not meet each other's, which the race detector
+// sees, and none may stay.
+func TestCustodyConcurrentScansLeaveTheBuildContextAlone(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{"internal/luks/manager.go": anchorOnly})
+	before := build.Default
+
+	var scans sync.WaitGroup
+	for range 4 {
+		scans.Go(func() {
+			if result, err := KeyMaterialCustody().Scan(root); err != nil || len(result.Findings) != 0 {
+				t.Errorf("Scan = %v, %v; want no finding", result.Findings, err)
+			}
+		})
+	}
+	scans.Wait()
+	if !reflect.DeepEqual(build.Default, before) {
+		t.Errorf("after the scans build.Default is %+v, want it as it was: %+v", build.Default, before)
 	}
 }
 
