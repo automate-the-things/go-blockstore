@@ -18,6 +18,7 @@ package luks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,6 +326,9 @@ func TestLockFailuresKeepTheirClass(t *testing.T) {
 	if !errors.Is(err, luks2.ErrIO) || !errors.Is(err, unix.EBADF) {
 		t.Errorf("locking the container = %v, want ErrIO and EBADF", err)
 	}
+	requireRefusal(t, "locking the container", err, &luks2.Error{
+		Op: "Volume.Header", Path: closed.Name(), Kind: luks2.ErrIO, Detail: "could not lock " + closed.Name(),
+	})
 	_, err = acquireLockFile(context.Background(), dir, testRdev, deadline, func(*os.File, string) (*os.File, error) {
 		return closed, nil
 	})
@@ -332,6 +336,187 @@ func TestLockFailuresKeepTheirClass(t *testing.T) {
 		t.Errorf("locking the lock file = %v, want ErrMetadataLockUnavailable and EBADF", err)
 	}
 	requireNoDescriptors(t, dir)
+}
+
+// waitingContext runs hook when a wait for a lock begins: that is when its Done
+// is first asked for.
+type waitingContext struct {
+	context.Context
+	hook func()
+}
+
+func (c waitingContext) Done() <-chan struct{} {
+	c.hook()
+	return c.Context.Done()
+}
+
+// requireRefusal checks that err holds a *luks2.Error with want's fields, and
+// matches its Kind.
+func requireRefusal(t *testing.T, what string, err error, want *luks2.Error) {
+	t.Helper()
+	var got *luks2.Error
+	if !errors.As(err, &got) {
+		t.Errorf("%s = %v, want a *luks2.Error", what, err)
+		return
+	}
+	if !errors.Is(err, want.Kind) || !errors.Is(got.Kind, want.Kind) || got.Op != want.Op || got.Path != want.Path || got.Detail != want.Detail {
+		t.Errorf("%s = kind %v, op %q, path %q, detail %q; want %v, %q, %q, %q",
+			what, got.Kind, got.Op, got.Path, got.Detail, want.Kind, want.Op, want.Path, want.Detail)
+	}
+}
+
+// TestLockFailuresAreGoLUKS2s: a caller stopped by a context or by another holder
+// gets the error go-luks2 gives when it takes the locks itself.
+func TestLockFailuresAreGoLUKS2s(t *testing.T) {
+	const shortWait = 20 * time.Millisecond
+	dir := t.TempDir()
+	image := filepath.Join(dir, "container.img")
+	writer, err := os.Create(image)
+	if err != nil {
+		t.Fatalf("creating the image file: %v", err)
+	}
+	if held, lockErr := tryFlock(writer, unix.LOCK_EX); lockErr != nil || !held {
+		t.Fatalf("taking the writer's lock = %v, %v", held, lockErr)
+	}
+
+	for name, tc := range map[string]struct {
+		wait    time.Duration
+		context func() (context.Context, context.CancelFunc)
+		kind    error
+		timeout bool
+		public  bool // Open and TestKey, which wait for lockWait, can show it
+	}{
+		"already canceled": {
+			wait: lockWait,
+			context: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			kind: context.Canceled, public: true,
+		},
+		"deadline already passed": {
+			wait: lockWait,
+			context: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			kind: context.DeadlineExceeded, public: true,
+		},
+		"canceled while waiting": {
+			wait: lockWait,
+			context: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				return waitingContext{ctx, cancel}, cancel
+			},
+			kind: context.Canceled, public: true,
+		},
+		"timed out": {
+			wait: shortWait,
+			context: func() (context.Context, context.CancelFunc) {
+				return context.WithCancel(context.Background())
+			},
+			kind: luks2.ErrLockContended, timeout: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := tc.context()
+			defer cancel()
+			v, theirs := luks2.Open(ctx, image, luks2.WithReadOnly(), luks2.WithLockWait(tc.wait))
+			if theirs == nil {
+				_, theirs = v.Header(ctx)
+				if err := v.Close(); err != nil {
+					t.Fatalf("closing go-luks2's volume: %v", err)
+				}
+			}
+			var want *luks2.Error
+			if !errors.As(theirs, &want) || !errors.Is(want.Kind, tc.kind) || want.Path != image {
+				t.Fatalf("go-luks2 = %v, want a *luks2.Error of kind %v for %s", theirs, tc.kind, image)
+			}
+
+			ctx, cancel = tc.context()
+			defer cancel()
+			_, err := lockContainer(ctx, image, dir, tc.wait)
+			requireRefusal(t, "lockContainer", err, want)
+			var timeout *luks2.LockTimeoutError
+			if errors.As(err, &timeout) != tc.timeout || tc.timeout && timeout.Path != image {
+				t.Errorf("lockContainer = %v; its LockTimeoutError is %+v, want one: %v", err, timeout, tc.timeout)
+			}
+			if !tc.public {
+				return
+			}
+			for op, run := range keyOperations(image) {
+				ctx, cancel := tc.context()
+				requireRefusal(t, op, run(ctx, luksTestPassphrase(t)), want)
+				cancel()
+			}
+		})
+	}
+
+	// A lock that is not taken is given up all the same, and that can fail too.
+	t.Run("and the release fails", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, err := lockContainer(waitingContext{ctx, func() {
+			closeBehindItsOwner(t, image, fmt.Sprintf("/proc/self/fd/%d", writer.Fd()))
+			cancel()
+		}}, image, dir, lockWait)
+		requireRefusal(t, "lockContainer", err, &luks2.Error{
+			Op: "Volume.Header", Path: image, Kind: context.Canceled, Detail: "waiting to lock " + image,
+		})
+		if !errors.Is(err, unix.EBADF) {
+			t.Errorf("lockContainer = %v, want the release's EBADF in it", err)
+		}
+	})
+
+	if err := writer.Close(); err != nil {
+		t.Errorf("closing the writer: %v", err)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestUnusableLockFileNamesTheDevice: cryptsetup's lock file is taken for a block
+// device only, so the image file here is given a block device's number. The
+// details are go-luks2's words.
+func TestUnusableLockFileNamesTheDevice(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "container.img")
+	occupied := filepath.Join(dir, "occupied")
+	if err := errors.Join(
+		os.WriteFile(image, nil, 0o600),
+		os.MkdirAll(filepath.Join(occupied, testLockName), 0o700),
+	); err != nil {
+		t.Fatalf("creating the files: %v", err)
+	}
+	orphan := filepath.Join(dir, "absent", "cryptsetup")
+
+	for name, tc := range map[string]struct {
+		lockDir string
+		detail  string
+		cause   error
+	}{
+		"lock directory is a file":        {image, "open cryptsetup's lock directory " + image, unix.ENOTDIR},
+		"lock directory cannot be made":   {orphan, "create cryptsetup's lock directory " + orphan, unix.ENOENT},
+		"lock file's name is a directory": {occupied, "open cryptsetup's lock file " + filepath.Join(occupied, testLockName), unix.EISDIR},
+	} {
+		t.Run(name, func(t *testing.T) {
+			node, err := os.Open(image)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			l := &containerLock{node: node}
+			err = l.acquire(context.Background(), tc.lockDir, testRdev, time.Now().Add(lockWait))
+			requireRefusal(t, "acquire", err, &luks2.Error{
+				Op: "Volume.Header", Path: image, Kind: luks2.ErrMetadataLockUnavailable, Detail: tc.detail,
+			})
+			if !errors.Is(err, tc.cause) {
+				t.Errorf("acquire = %v, want it to match %v", err, tc.cause)
+			}
+			if err := l.release(); err != nil {
+				t.Errorf("release: %v", err)
+			}
+			requireNoDescriptors(t, dir)
+		})
+	}
 }
 
 // TestOpenRefusalIsOpenNodesOwnWhenGoLUKS2Succeeds: a device that openNode could

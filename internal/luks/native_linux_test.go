@@ -444,9 +444,9 @@ func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
 	}
 }
 
-// closeVolumeBehindItsBack closes the descriptor v holds, so that v's own close
-// fails. v was opened through the lock's descriptor, which is left alone.
-func closeVolumeBehindItsBack(t *testing.T, v *luks2.Volume, device string) {
+// closeBehindItsOwner closes the one descriptor open on device besides kept, a
+// path in /proc/self/fd, so that its owner's own close fails.
+func closeBehindItsOwner(t *testing.T, device, kept string) {
 	t.Helper()
 	const fds = "/proc/self/fd"
 	entries, err := os.ReadDir(fds)
@@ -456,7 +456,7 @@ func closeVolumeBehindItsBack(t *testing.T, v *luks2.Volume, device string) {
 	closed := 0
 	for _, entry := range entries {
 		path := filepath.Join(fds, entry.Name())
-		if target, err := os.Readlink(path); err != nil || target != device || path == v.Path() {
+		if target, err := os.Readlink(path); err != nil || target != device || path == kept {
 			continue
 		}
 		fd, err := strconv.Atoi(entry.Name())
@@ -469,7 +469,7 @@ func closeVolumeBehindItsBack(t *testing.T, v *luks2.Volume, device string) {
 		closed++
 	}
 	if closed != 1 {
-		t.Fatalf("closed %d descriptors of the volume, want 1", closed)
+		t.Fatalf("closed %d descriptors of %s, want 1", closed, device)
 	}
 }
 
@@ -512,7 +512,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 						t.Errorf("activated %q, want %q", name, mapping)
 					}
 					if tc.closeFails {
-						closeVolumeBehindItsBack(t, v, device)
+						closeBehindItsOwner(t, device, v.Path())
 					}
 					if tc.activate != nil {
 						return nil, tc.activate
@@ -562,7 +562,7 @@ func TestOtherOperationsReportAFailedCleanup(t *testing.T) {
 	err := withLockedVolume(context.Background(), device, func(l *containerLock) error {
 		return errors.Join(errRelease, l.release())
 	}, func(v *luks2.Volume) error {
-		closeVolumeBehindItsBack(t, v, device)
+		closeBehindItsOwner(t, device, v.Path())
 		return nil
 	}, luks2.WithReadOnly())
 	for _, want := range []error{errRelease, unix.EBADF} {
