@@ -277,7 +277,7 @@ func (m *Manager) TestPassphrase(ctx context.Context, volID, device string) erro
 func (m *Manager) DataOffset(ctx context.Context, device string) (int64, error) {
 	offset, err := m.backend.DataOffset(ctx, device)
 	if err != nil {
-		return 0, fmt.Errorf("%s: reading the LUKS header on %s: %w", m.errScope, device, err)
+		return 0, &ManagerError{Scope: m.errScope, Op: opReadHeader, Device: device, Err: err}
 	}
 	return offset, nil
 }
