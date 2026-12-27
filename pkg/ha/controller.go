@@ -136,7 +136,7 @@ func (c *Controller) register(volID string) (*volume, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.managed[volID]; exists {
-		return nil, fmt.Errorf("%w: %q", ErrAlreadyManaged, volID)
+		return nil, &VolumeError{VolumeID: volID, Sentinel: ErrAlreadyManaged}
 	}
 	v := &volume{
 		ctrl:  c,
