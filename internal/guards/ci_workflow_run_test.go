@@ -142,10 +142,10 @@ func TestCIWorkflowLintNames(t *testing.T) {
 		job, step := place.job, place.step
 		t.Run(job+", "+step, func(t *testing.T) {
 			t.Parallel()
-			if err := checkCINames(source, job, step, t.TempDir()); err != nil {
+			if err := checkCINames(t, source, job, step); err != nil {
 				t.Error(err)
 			}
-			if err := checkCINames(bare, job, step, t.TempDir()); err != nil {
+			if err := checkCINames(t, bare, job, step); err != nil {
 				t.Errorf("without its comments: %v", err)
 			}
 		})
@@ -175,7 +175,7 @@ func TestCIWorkflowLintNames(t *testing.T) {
 			t.Run(job+", "+step+", "+mistake.name, func(t *testing.T) {
 				t.Parallel()
 				broken := replaceInCIStep(t, bare, job, "name: "+step+"\n", mistake.old, mistake.broken)
-				if checkCINames(broken, job, step, t.TempDir()) == nil {
+				if checkCINames(t, broken, job, step) == nil {
 					t.Errorf("%q in place of %q goes unnoticed", mistake.broken, mistake.old)
 				}
 			})
@@ -196,11 +196,17 @@ const (
 )
 
 // checkCINames runs one step of a job with a function in place of its tool.
-func checkCINames(source, job, name, work string) error {
+func checkCINames(t *testing.T, source, job, name string) error {
+	t.Helper()
+	work := t.TempDir()
 	var wrong []error
 	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
 	err := catchWiring(func() {
 		body := ciInterpolate(ciStepShell(source, job, name), map[string]any{"env.COVERAGE_THRESHOLD": "90"})
+		if name == ciCheckout {
+			// Every host has this table. It is not in the workspace, which the step empties.
+			body = ciPrepareMounts(t, body, t.TempDir(), work, &ciCheckoutCase{mounts: []string{"."}})
+		}
 		run := func(tool string) (stdout, stderr string, status int) {
 			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted, ciCompares,
 				"GITHUB_WORKSPACE="+work, "SERVER=https://host", "REPOSITORY=a/b", "COMMIT=c", "TOKEN="+ciSecret,
@@ -424,7 +430,7 @@ const (
 )
 
 // ciMountTable is the mount table that the step reads. A test may not mount anything on
-// every host, so a scenario can have the step read a prepared table: checkCICheckout
+// every host, so a scenario can have the step read a prepared table: ciPrepareMounts
 // writes another path into the text of the step. Nothing that the workflow is given can
 // do that.
 const ciMountTable = "/proc/self/mountinfo"
@@ -691,9 +697,12 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	table := ciMountTable
+	var body string
+	if err := catchWiring(func() { body = ciStepShell(source, "lint", ciCheckout) }); err != nil {
+		return err
+	}
 	if c.mounts != nil || c.noTable {
-		table = ciPrepareMounts(t, work, workspace.dir, c)
+		body = ciPrepareMounts(t, body, work, workspace.dir, c)
 	}
 	target := &ciRepo{t: t, dir: filepath.Join(work, "target")}
 	if c.link {
@@ -742,7 +751,6 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		for name, value := range ciCheckoutEnv {
 			env = append(env, name+"="+ciInterpolate(value, context))
 		}
-		body := strings.ReplaceAll(ciStepShell(source, "lint", ciCheckout), ciMountTable, table)
 		stdout, stderr, status = runCIBody(body, workspace.dir, env)
 		if status != 0 || c.fails != "" {
 			return // no step comes after it
@@ -830,8 +838,9 @@ func checkCIFetches(home, log string, c *ciCheckoutCase) []error {
 }
 
 // ciPrepareMounts writes the mount table of a scenario, as Linux would for these mount
-// points, and returns its path as a word for the shell.
-func ciPrepareMounts(t *testing.T, work, workspace string, c *ciCheckoutCase) string {
+// points, into the directory work, and returns the shell of the step with this table in
+// place of the one of the host.
+func ciPrepareMounts(t *testing.T, body, work, workspace string, c *ciCheckoutCase) string {
 	t.Helper()
 	table := filepath.Join(work, "mounts")
 	if !c.noTable {
@@ -848,7 +857,7 @@ func ciPrepareMounts(t *testing.T, work, workspace string, c *ciCheckoutCase) st
 			t.Fatal(err)
 		}
 	}
-	return "'" + strings.ReplaceAll(table, "'", `'\''`) + "'"
+	return strings.ReplaceAll(body, ciMountTable, "'"+strings.ReplaceAll(table, "'", `'\''`)+"'")
 }
 
 // checkCIWorkspace compares a workspace with what a good run of the step leaves:
