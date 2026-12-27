@@ -55,30 +55,49 @@ var reservedLVMSubstrings = []string{
 // names the thing being validated so the error says which argument was wrong.
 func validateName(kind, name string) error {
 	if name == "" {
-		return fmt.Errorf("%w: %s is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s is empty", kind),
+		}
 	}
 	if !nameRe.MatchString(name) {
-		return fmt.Errorf("%w: %s %q must match %s", common.ErrInvalidArgument, kind, name, nameRe)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q must match %s", kind, name, nameRe),
+		}
 	}
 	if _, bad := reservedNames[name]; bad {
-		return fmt.Errorf("%w: %s %q is reserved by drbdadm", common.ErrInvalidArgument, kind, name)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is reserved by drbdadm", kind, name),
+		}
 	}
 	if digitsRe.MatchString(name) {
-		return fmt.Errorf("%w: %s %q must not be all digits: drbdsetup would read it as a minor number", common.ErrInvalidArgument, kind, name)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q must not be all digits: drbdsetup would read it as a minor number", kind, name),
+		}
 	}
 	if strings.HasPrefix(name, "minor-") {
-		return fmt.Errorf("%w: %s %q must not start with %q: drbdsetup reserves that spelling", common.ErrInvalidArgument, kind, name, "minor-")
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q must not start with %q: drbdsetup reserves that spelling", kind, name, "minor-"),
+		}
 	}
 	for _, prefix := range reservedLVMPrefixes {
 		if strings.HasPrefix(name, prefix) {
-			return fmt.Errorf("%w: %s %q starts with %q, which LVM reserves; lvcreate would refuse it",
-				common.ErrInvalidArgument, kind, name, prefix)
+			return &common.ArgumentError{
+				Name:   kind,
+				Reason: fmt.Sprintf("%s %q starts with %q, which LVM reserves; lvcreate would refuse it", kind, name, prefix),
+			}
 		}
 	}
 	for _, sub := range reservedLVMSubstrings {
 		if strings.Contains(name, sub) {
-			return fmt.Errorf("%w: %s %q contains %q, which LVM reserves; lvcreate would refuse it",
-				common.ErrInvalidArgument, kind, name, sub)
+			return &common.ArgumentError{
+				Name:   kind,
+				Reason: fmt.Sprintf("%s %q contains %q, which LVM reserves; lvcreate would refuse it", kind, name, sub),
+			}
 		}
 	}
 	return nil
