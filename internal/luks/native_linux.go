@@ -403,9 +403,9 @@ func (e *deviceError) Error() string { return e.message }
 
 func (e *deviceError) Unwrap() []error { return e.wrapped }
 
-// Is matches what errors.Is matches on original itself.
+// Is matches what errors.Is matches on original itself, and the copy of it that As gives.
 func (e *deviceError) Is(target error) bool {
-	if reflect.TypeOf(target).Comparable() && e.original == target { //nolint:errorlint // errors.Is calls this for each error of the tree
+	if reflect.TypeOf(target).Comparable() && (e.original == target || e.renamed == target) { //nolint:errorlint // errors.Is calls this for each error of the tree
 		return true
 	}
 	matcher, ok := e.original.(interface{ Is(target error) bool }) //nolint:errorlint // see above

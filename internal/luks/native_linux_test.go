@@ -603,6 +603,9 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 				if !errors.As(err, &refusal) || refusal.Path != tc.device {
 					t.Errorf("%s = %+v, want a *luks2.Error whose Path is %s", op, refusal, tc.device)
 				}
+				if !errors.Is(err, refusal) {
+					t.Errorf("errors.Is does not find in %v the *luks2.Error that errors.As gives", err)
+				}
 				if strings.Contains(err.Error(), "/proc/self/fd") {
 					t.Errorf("%s = %v, which names a closed descriptor", op, err)
 				}
@@ -662,6 +665,14 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 		} {
 			if !found {
 				t.Errorf("errors.As finds no *%s for %s in %v", name, device, err)
+			}
+		}
+		for name, given := range map[string]error{
+			"PathError": read, "LockTimeoutError": timeout, "FIPSImportRequiredError": fips,
+			"FIPSMigrationError": migration, "KeyringError": keyring,
+		} {
+			if !errors.Is(err, given) {
+				t.Errorf("errors.Is does not find in %v the *%s that errors.As gives", err, name)
 			}
 		}
 		for _, wanted := range []error{
