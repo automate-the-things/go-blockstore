@@ -287,8 +287,9 @@ func TestLockContainerRefusesOtherKindsOfFile(t *testing.T) {
 			}()
 			select {
 			case err := <-refused:
-				if err != nil && !strings.Contains(err.Error(), "neither a block device nor an image file") {
-					t.Errorf("lockContainer = %v, want a refusal of the kind of file", err)
+				var refusal *luks2.Error
+				if err != nil && (!errors.As(err, &refusal) || refusal.Path != path) {
+					t.Errorf("lockContainer = %v, want a *luks2.Error for %s", err, path)
 				}
 				if err != nil && !errors.Is(err, luks2.ErrInvalidArgument) {
 					t.Errorf("lockContainer = %v, want ErrInvalidArgument", err)
@@ -333,16 +334,62 @@ func TestLockFailuresKeepTheirClass(t *testing.T) {
 	requireNoDescriptors(t, dir)
 }
 
-// TestOpenErrorKind covers the failures no file on a test host can produce.
-func TestOpenErrorKind(t *testing.T) {
-	for cause, want := range map[error]error{
-		unix.EBUSY: luks2.ErrDeviceInUse,
-		unix.EIO:   luks2.ErrIO,
+// TestOpenRefusalIsOpenNodesOwnWhenGoLUKS2Succeeds: a device that openNode could
+// not use and luks2.Open can is refused all the same, and not left open.
+func TestOpenRefusalIsOpenNodesOwnWhenGoLUKS2Succeeds(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "container.img")
+	if err := os.WriteFile(image, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	refusal := &luks2.Error{Op: "Open", Path: image, Kind: luks2.ErrIO, Err: unix.EIO}
+	if err := openRefusal(context.Background(), image, refusal); !errors.Is(err, refusal) {
+		t.Errorf("openRefusal = %v, want %v", err, refusal)
+	}
+	requireNoDescriptors(t, dir)
+}
+
+// TestContainerLockReleaseClosesEverything: Open reports success over a failed
+// release because one still closes every descriptor, and so gives up every lock,
+// whichever step fails. A descriptor closed beforehand makes its steps fail.
+func TestContainerLockReleaseClosesEverything(t *testing.T) {
+	for name, pick := range map[string]func(*containerLock) *os.File{
+		"node":           func(l *containerLock) *os.File { return l.node },
+		"lock file":      func(l *containerLock) *os.File { return l.file.file },
+		"lock directory": func(l *containerLock) *os.File { return l.file.dir },
 	} {
-		// /dev/full is a device, so the path is not what is at fault.
-		err := &os.PathError{Op: "open", Path: "/dev/full", Err: cause}
-		if got := openErrorKind("/dev/full", err); !errors.Is(got, want) {
-			t.Errorf("openErrorKind(%v) = %v, want %v", cause, got, want)
-		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			image := filepath.Join(dir, "container.img")
+			if err := os.WriteFile(image, nil, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			l, err := lockContainer(context.Background(), image, dir, lockWait)
+			if err != nil {
+				t.Fatalf("lockContainer: %v", err)
+			}
+			l.file = acquireTestLock(t, dir) // as for a block device
+			// Not by its Close, which release still has to call.
+			if err := unix.Close(int(pick(l).Fd())); err != nil {
+				t.Fatalf("closing the descriptor: %v", err)
+			}
+
+			if err := l.release(); !errors.Is(err, unix.EBADF) {
+				t.Errorf("release = %v, want EBADF", err)
+			}
+			for _, file := range []*os.File{l.node, l.file.file, l.file.dir} {
+				if err := file.Close(); !errors.Is(err, os.ErrClosed) {
+					t.Errorf("closing %s after the release = %v, want it closed already", file.Name(), err)
+				}
+			}
+			requireNoDescriptors(t, dir)
+			if !tryExclusive(t, image) {
+				t.Error("the container is still locked")
+			}
+			lockPath := filepath.Join(dir, testLockName)
+			if _, err := os.Stat(lockPath); err == nil && !tryExclusive(t, lockPath) {
+				t.Error("the lock file left behind is still locked")
+			}
+		})
 	}
 }
