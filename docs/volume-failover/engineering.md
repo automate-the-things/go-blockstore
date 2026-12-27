@@ -1,0 +1,179 @@
+# Volume failover: engineering
+
+> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-23
+> Conflicts with this document are defects. Fix them here first.
+
+Package `pkg/ha`. It has no build tag. The shape and its reasons are in
+[architecture.md](architecture.md).
+
+## Exported surface
+
+| Function | Purpose |
+|---|---|
+| `New(provider, coord, cfg)` | Builds a controller from a `common.ReplicatedProvider` and a `common.Coordinator` (`pkg/ha/controller.go:54`) |
+| `Manage(ctx, volID)` | Runs one volume. Blocks until `ctx` ends |
+| `Status(volID)` | The current status of one volume |
+| `Managed()` | The managed volume IDs |
+| `Config()` | The configuration with defaults applied |
+
+Run one goroutine per volume:
+
+```go
+ctrl, err := ha.New(provider, coordinator, ha.Config{
+    NodeID:   "node-01",
+    Observer: onChange,
+})
+if err != nil {
+    return err
+}
+go func() { errs <- ctrl.Manage(ctx, volumeID) }()
+```
+
+## Configuration
+
+An invalid value fails with `common.ErrInvalidArgument`.
+
+| Field | Default | Rule |
+|---|---|---|
+| `NodeID` | required | Unique per node |
+| `LeaseTTL` | 15 s (`DefaultLeaseTTL`) | At least 1 s |
+| `RenewInterval` | `LeaseTTL` / 3 | At most `LeaseTTL` / 3 |
+| `RetryInterval` | `RenewInterval` | Pause between attempts |
+| `PromoteGuard` | `RenewInterval` | Lease time that must remain before a promotion. Less than `LeaseTTL` |
+| `ActionTimeout` | 30 s | Budget for a demotion after a lost lease or at shutdown, and for releasing the lease. A promotion is bounded only by the lease |
+| `ReleaseAttempts` | 3 | A value below 1 becomes 3 |
+| `KeyPrefix` | `blockstore/ha/primary/` | The volume ID is appended |
+| `Observer` | none | Called on every change |
+| `Logger` | discards | A `*slog.Logger` |
+| `Clock` | `SystemClock{}` | Replaced in tests |
+
+After the primary's node dies, the peer holds the lease within `LeaseTTL` plus one
+`RetryInterval`, but it does not promote. Its state is `connecting`, and only
+`uptodate` is promoted. It reports `ErrNotPromotable` until the link returns or an
+operator promotes it. After a promotion by hand, the controller announces the node as
+primary at its next renewal.
+
+The refusal depends on what DRBD reports at that moment. If the peer gets the lease
+before DRBD has noticed the lost link, the state still reads `uptodate` and the
+controller calls `Promote`. The outcome has not been tested. A short `LeaseTTL` makes
+this more likely.
+
+If the lease is lost while the link still works and the old primary has demoted
+itself, the peer promotes within the same time, plus the promotion itself.
+
+Both times assume that the coordinator expires leases on time. Coordinators count
+whole seconds, so a fractional `LeaseTTL` is rounded up.
+
+## States
+
+| Phase | Meaning |
+|---|---|
+| `idle` | Not started yet |
+| `campaigning` | Waiting for the lease, or for a copy that can be promoted |
+| `leading` | Holds the lease |
+| `fenced` | Lost the lease; demoting |
+| `stopped` | `Manage` is returning. The Observer sees it; `Status` then returns `ErrNotManaged` |
+
+`Status` carries `VolumeID`, `NodeID`, `Phase`, `LeaseKey`, `Epoch`, `Primary`,
+`Repl`, `LeaseDeadline`, `Err` and `UpdatedAt`. `Epoch` counts how often this
+controller acquired the lease.
+
+**Act on `Status.Primary`, not on the phase.** A node can be `leading` without
+being primary, for example while it waits to be promotable.
+
+## Promotion rules
+
+| Replication state | Promote a Secondary | Keep announcing an existing Primary |
+|---|---|---|
+| `uptodate` | yes | yes |
+| `sync-source` | no | yes |
+| `connecting` | no | yes |
+| `standalone`, `sync-target`, `inconsistent`, `down`, `unknown` | no: `ErrNotPromotable` | no: `ErrNotServiceable` |
+
+`ErrNotServiceable` withdraws the announcement but does not demote. The node stays
+DRBD primary until the lease ends or an operator acts.
+
+A read of the replication state that fails keeps the last announcement
+(`pkg/ha/volume.go:155`). One failed read is not evidence that the data is bad.
+
+## Invariants
+
+1. Nothing is promoted without a held lease that has at least `PromoteGuard` left.
+2. When the lease is lost, `Primary` becomes false before the demotion starts. A clean
+   shutdown is different: see [Shutdown](#shutdown).
+3. The deadline is counted from the time the last successful acquire or renew was
+   sent, not from when the answer arrived. It paces renewals and guards promotions.
+   Fencing follows the lease's `Done` channel.
+4. The lease is released only after a successful demotion. Otherwise it expires.
+5. A failed renewal alone does not fence. The end of the lease does.
+
+## Shutdown
+
+Cancel the context and wait for `Manage` to return. The controller keeps renewing
+the lease while it demotes, and then releases it. This can take up to
+`ActionTimeout`. Unmount before cancelling, because a mounted volume cannot be
+demoted. Do not wait for the Observer to tell you: in a clean shutdown `Primary`
+becomes false only after the demotion has returned.
+
+`Manage` returns nil after a clean stop. It returns an error only for an invalid
+volume ID or `ErrAlreadyManaged`. All other failures appear in the status.
+
+## Observer
+
+The Observer is called synchronously and in order, when the phase, `Primary` or
+the error text changes.
+
+- Do not block in it. A blocked Observer stops the renewal, and the lease runs out.
+- Pass the status to another goroutine that mounts and unmounts.
+- When `Primary` becomes false, stop the workload and unmount at once. The demotion
+  fails while the volume is mounted.
+
+## Error semantics
+
+| Error | Meaning |
+|---|---|
+| `ErrAlreadyManaged` | The volume is already managed by this controller |
+| `ErrNotManaged` | `Status` for an unknown volume |
+| `ErrNotPromotable` | The local copy is not `uptodate` |
+| `ErrNotServiceable` | The node is primary, but its copy must not be used |
+| `ErrLeaseTooShort` | Less than `PromoteGuard` was left on the lease. It also withdraws the announcement of a node that is already primary |
+| `ErrRenewFailed` | A renewal failed; the lease may still be valid |
+| `ErrFenced` | The lease ended |
+| `ErrRoleNotYielded` | The demotion after a lost lease failed. **The node may still be primary** |
+
+Everything fails closed except the last row, which the library cannot fix. Alert on:
+
+- `ErrRoleNotYielded`.
+- Phase `stopped` with a non-nil `Err`. A demotion that fails during a shutdown is
+  reported this way, without `ErrRoleNotYielded`.
+
+The controller does not retry the demotion. The error is cleared when this controller
+acquires the lease again, not when the node is demoted. An operator must unmount and
+demote the node.
+
+## Coordinator contract
+
+`pkg/ha` uses only `AcquireLease` and the returned `Lease`: `Renew`, `Release`,
+`Done` and `Key` (`pkg/common/coordinator.go`). `Done` must close when the lease is
+lost or expires, even while the coordinator cannot be reached. The controller fences
+only on `Done`, never on its own deadline. A lease held by another node must return `common.ErrLeaseHeld`.
+
+## Persistence
+
+None. After a restart, the controller competes for the lease again. If it gets the
+lease and the node is already primary, it takes the volume over under the rules above.
+If the other node holds the lease, it does **not** demote this node. This node stays
+primary until an operator demotes it.
+
+## Test strategy
+
+`make test` runs the package against an in-process coordinator, a controlled clock
+and a fake provider. The fake panics on any method other than the three the
+controller may use.
+
+Not tested: real DRBD, a real two-node pair, a clustered coordinator, and a network
+partition between real nodes.
+
+## Observability
+
+Use `Status`, the Observer and `Config.Logger`. The package exports no metrics.
