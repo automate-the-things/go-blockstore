@@ -103,6 +103,18 @@ func preflightDetail(active bool, setting string) string {
 	return "not required by this configuration, or preflight is off (" + setting + ")"
 }
 
+// PropagationDetail says what the propagation guard will do, or what turns it
+// on. The off case names setting, the provider's mount-propagation setting,
+// because the operator who most needs to read this line is the one who did not
+// know it existed.
+func PropagationDetail(active bool, setting string) string {
+	if active {
+		return "each mount must be visible outside this namespace, or Mount refuses"
+	}
+	return "a mount invisible to another namespace will NOT be refused; set " +
+		setting + "=shared where a workload elsewhere consumes these mounts"
+}
+
 // String renders the whole posture, one guard per line, for a component to print
 // at startup.
 //
