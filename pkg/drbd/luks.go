@@ -74,8 +74,10 @@ var ErrMappingStale = errors.New("the volume's plaintext mapping is smaller than
 type KeyProvider = luks.KeyProvider
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
-// re-reading it on each call so a rotated key file takes effect without
-// restarting the process. It is what luks_key_file installs.
+// re-reading it on each call, so a changed key file is presented from the next
+// operation on, without restarting the process. Changing the file does not
+// re-key a container that already exists: it still opens only with the
+// passphrase its keyslot holds. It is what luks_key_file installs.
 func FileKeyProvider(path string) KeyProvider { return luks.FileKeyProvider(errScope, path) }
 
 // StaticKeyProvider returns a KeyProvider backed by a fixed passphrase, held in

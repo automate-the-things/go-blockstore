@@ -55,8 +55,10 @@ import (
 type SecretProvider func(ctx context.Context, resource string) (enclave.ByteAccess, error)
 
 // FileSecretProvider returns a SecretProvider that reads the secret from a
-// file, re-reading it on each call so a rotated file takes effect without
-// restarting the process. The file's bytes are the secret, minus trailing
+// file, re-reading it on each call, so a changed file is used for the next
+// resource file generated, without restarting the process. Only Provision
+// generates one: a volume that already exists keeps the secret in its resource
+// file until that file is regenerated and adjusted on both nodes. The file's bytes are the secret, minus trailing
 // newline: an operator writing one with a text editor gets a newline they did
 // not intend, and unlike a LUKS key file — where the bytes are the passphrase
 // and cryptsetup says so — DRBD's shared secret is a string in a config file

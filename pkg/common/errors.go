@@ -35,19 +35,20 @@ var (
 	// of the operation itself: the caller attaches first and retries.
 	ErrNotAttached = errors.New("common: not attached")
 
-	// ErrUnsupported is returned when a provider does not implement an
-	// optional operation — shrinking on Resize, or snapshots on a backend that
-	// has none. The request is well-formed; this backend simply cannot serve
-	// it, so retrying or reconfiguring is pointless without choosing another
-	// provider.
+	// ErrUnsupported is returned when a provider cannot serve a well-formed
+	// request: an optional operation it does not implement — shrinking on
+	// Resize, or snapshots on a backend that has none — a storage class or
+	// replica count it does not offer, or a node it does not drive. Retrying
+	// is pointless without choosing another provider, which for a node can be
+	// the same backend running on that node.
 	ErrUnsupported = errors.New("common: operation not supported by provider")
 
 	// ErrInvalidArgument is the portable sentinel for hostile or malformed input
 	// rejected by a provider's own validation — a volume or snapshot name
 	// outside the character set a backend will accept, a filesystem type it will
 	// not create, a mount flag not on its allowlist, a mount target that is not
-	// a clean absolute path, a node that appears nowhere in the backend's
-	// configuration.
+	// a clean absolute path, a node that is neither host of a replicated
+	// volume.
 	//
 	// It is the counterpart to ErrUnsupported rather than a variant of it.
 	// ErrUnsupported answers a well-formed request this backend cannot serve;
@@ -81,7 +82,7 @@ var (
 	// It is deliberately not ErrUnsupported. That sentinel tells a caller the
 	// backend cannot serve the request at all and retrying is pointless; this
 	// one says the request is fine and the volume is simply in the wrong role
-	// at the moment. A controller holding the volume's primary lease acts on
+	// at the moment. A controller holding the volume's primary lease can act on
 	// the difference.
 	ErrNotPrimary = errors.New("common: not primary on this node")
 

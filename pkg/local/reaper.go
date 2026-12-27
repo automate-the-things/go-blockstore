@@ -126,8 +126,9 @@ func Orphaned(findings []MappingFinding) []MappingFinding {
 	return orphans
 }
 
-// InspectMappings finds every plaintext mapping this provider owns and says
-// what it concluded about each, without changing anything.
+// InspectMappings finds every plaintext mapping under a name this provider would
+// have chosen for one of its volumes and says what it concluded about each,
+// without changing anything.
 //
 // It never enumerates device-mapper. The candidate set is derived from the
 // volumes in THIS provider's own volume group, and for each one it asks whether
@@ -161,11 +162,7 @@ func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error
 		if lvs[i].isSnapshot() {
 			continue
 		}
-		finding, found, err := p.inspectMapping(ctx, &lvs[i], owner)
-		if err != nil {
-			return findings, err
-		}
-		if found {
+		if finding, found := p.inspectMapping(ctx, &lvs[i], owner); found {
 			findings = append(findings, finding)
 		}
 	}
@@ -173,8 +170,9 @@ func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error
 	return findings, nil
 }
 
-// inspectMapping decides about one volume's mapping, if it has one.
-func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingOwner) (MappingFinding, bool, error) {
+// inspectMapping decides about one volume's mapping, and reports whether it has
+// one. A mapping that cannot be read is a finding, not an error.
+func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingOwner) (finding MappingFinding, found bool) {
 	name := p.mappingName(lv.Name)
 
 	info, open, err := p.luks.Mapping(ctx, name)
@@ -185,13 +183,13 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 			Mapping:  name,
 			Verdict:  VerdictUnattributable,
 			Reason:   "the mapping's backing device could not be established: " + err.Error(),
-		}, true, nil
+		}, true
 	}
 	if !open {
-		return MappingFinding{}, false, nil
+		return MappingFinding{}, false
 	}
 
-	finding := MappingFinding{
+	finding = MappingFinding{
 		VolumeID:  lv.Name,
 		Mapping:   name,
 		Backing:   info.Backing,
@@ -204,11 +202,11 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 	case idErr != nil:
 		finding.Verdict = VerdictUnattributable
 		finding.Reason = "the volume's own device identity could not be read: " + idErr.Error()
-		return finding, true, nil
+		return finding, true
 	case info.BackingID != wantID:
 		finding.Verdict = VerdictUnattributable
 		finding.Reason = fmt.Sprintf("the mapping decrypts %s, not this volume (%s)", info.BackingID, wantID)
-		return finding, true, nil
+		return finding, true
 	}
 
 	// Nothing here tears anything down; the verdicts are a classification. VerdictOrphaned needs this node and an ended boot; the oracle is consulted only for this node's running boot.
@@ -230,7 +228,7 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 		finding.Verdict = VerdictOrphaned
 		finding.Reason = "made by this node on a boot that has ended, so nothing holding it can still exist"
 	}
-	return finding, true, nil
+	return finding, true
 }
 
 // madeOnThisBoot is the half of every same-boot reason that is established
@@ -262,12 +260,12 @@ func (p *Provider) sameBootVerdict(ctx context.Context, volID string) (MappingVe
 // The caller supplies the tick, so this holds no timer of its own and never
 // sleeps: a test drives it by sending on a channel and gets a deterministic
 // sweep rather than a wall-clock wait, and a component in production supplies a
-// time.Ticker. Each sweep's findings go to report, which is what makes a reaped
-// mapping an audit event rather than a silent removal.
+// time.Ticker. Each sweep's findings go to report, and nothing is removed: acting
+// on a finding is the caller's.
 //
 // A sweep that fails is reported and does not stop the loop. The condition that
-// broke one sweep — an LVM tool that failed, a mapping whose identity could not
-// be read — is very often gone by the next, and a reaper that exits on the
+// broke one sweep — an LVM tool that failed, a boot ID that could not be read —
+// is very often gone by the next, and a reaper that exits on the
 // first failure stops being a guard at the moment something is wrong.
 func (p *Provider) RunReaper(ctx context.Context, tick <-chan struct{}, report func([]MappingFinding, error)) error {
 	sweep := func() {

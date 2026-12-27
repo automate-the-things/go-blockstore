@@ -77,7 +77,8 @@ func TestExecRunnerDistinguishesAMissingBinary(t *testing.T) {
 }
 
 // TestExecRunnerForcesTheCLocale keeps a localized host from translating the
-// lvs, blkid and findmnt output this package parses.
+// lvs, vgs and blkid output this package parses. What is mounted is read from
+// the mount table, not from a command.
 func TestExecRunnerForcesTheCLocale(t *testing.T) {
 	out, err := execRunner{}.Run(context.Background(), nil, "sh", "-c", "printf '%s' \"$LC_ALL\"")
 	if err != nil {

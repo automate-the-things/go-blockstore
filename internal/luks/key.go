@@ -26,9 +26,11 @@ import (
 // KeyProvider supplies the passphrase that unlocks a volume's LUKS container,
 // as a locked enclave rather than as bytes.
 //
-// It is called each time a provider formats, unlocks or resizes an encrypted
-// volume, always with the volume's ID, so an implementation can hold a distinct
-// key per volume.
+// It is called each time a provider formats or unlocks a volume's container, or
+// checks that the key opens it, always with the volume's ID, so an
+// implementation can hold a distinct key per volume. A resize calls it only
+// where it has to unlock the container itself, as the local provider does for a
+// detached volume.
 //
 // THE PROVIDER TAKES OWNERSHIP of what it is handed and destroys the enclave as
 // soon as the LUKS operation has consumed the passphrase, so every call returns
@@ -62,8 +64,10 @@ import (
 type KeyProvider func(ctx context.Context, volID string) (enclave.ByteAccess, error)
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
-// re-reading it on each call so a rotated key file takes effect without
-// restarting the process. Trailing newlines are not stripped: the file's bytes
+// re-reading it on each call, so a changed key file is presented from the next
+// operation on, without restarting the process. Changing the file does not
+// re-key a container that already exists: it still opens only with the
+// passphrase its keyslot holds. Trailing newlines are not stripped: the file's bytes
 // are the passphrase, which is what `cryptsetup --key-file` did with a file of
 // its own and what any container already formatted that way expects.
 //
