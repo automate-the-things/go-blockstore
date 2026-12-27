@@ -1,6 +1,6 @@
 # Local volumes: user guide
 
-> **Status: NORMATIVE** · Scope: local-volumes · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: local-volumes · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 This guide is for whoever configures and runs a program that stores its volumes on local disks through this library.
@@ -156,6 +156,6 @@ Give both the same `lock_dir`, on a local filesystem. With different directories
 | `cannot resize an encrypted volume while it is attached` | Encrypted volumes grow only when detached | Detach, resize, attach |
 | `volume has snapshots` | Snapshots block deletion | Delete the snapshots it names |
 | Filesystem is smaller than the volume | XFS was resized while unmounted | Mount it and repeat the resize. If it is encrypted, run `sudo xfs_growfs <target>` instead |
-| An operation hangs | Another process holds the volume's lock | Wait for it, or stop it. The lock is freed when it exits |
+| An operation hangs | Another process holds the volume's lock | Wait for it, or stop it. The lock is freed when it exits. A program that sets a deadline on the call gets an error when the deadline passes |
 | Status reports a header tag mismatch | The recorded size is wrong | Attach the volume |
 | Delete fails with `volume is mounted beneath another filesystem` | Something else is mounted over the volume's directory | Unmount the filesystem on top, then delete again |

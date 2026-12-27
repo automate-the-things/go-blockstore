@@ -1,6 +1,6 @@
 # go-blockstore
 
-> **Status: REFERENCE** · Scope: the go-blockstore Go module · Last verified: 2026-12-23
+> **Status: REFERENCE** · Scope: the go-blockstore Go module · Last verified: 2026-12-27
 > The detail of each feature is in [docs/](docs/README.md).
 
 go-blockstore is a Go library that manages block volumes on Linux. It is for developers
@@ -56,6 +56,9 @@ To include the DRBD provider, build your program with its tag:
 go build -tags drbd ./...
 ```
 
+Without the tag, `factory.NewProvider("drbd", ...)` returns
+`common.ErrProviderNotRegistered`.
+
 ## Quick start
 
 This program creates a 10 GiB volume in the LVM volume group `vg0` and mounts it at
@@ -99,8 +102,9 @@ func run(ctx context.Context) error {
 }
 ```
 
-If a privilege is missing, `NewProvider` returns an error that names the cause and the
-fix. See [troubleshooting](docs/privilege-preflight/user.md#troubleshooting).
+With the default settings, `NewProvider` checks the needed privileges. If one is
+missing, it returns an error that names the cause and the fix. See
+[troubleshooting](docs/privilege-preflight/user.md#troubleshooting).
 
 ## Configuration
 
@@ -132,6 +136,7 @@ Three limits matter before you deploy:
 
 | Command | What it does |
 |---|---|
+| `make install-tools` | Installs the linters and scanners that `make lint` and `make security` need into `$(go env GOPATH)/bin`. Put that directory on your `PATH` |
 | `make build` | Builds every package |
 | `make test` | Runs the unit tests with the race detector. Needs no root and no block device |
 | `make lint` | Checks formatting, runs the linters and runs `make guards` |
@@ -150,9 +155,9 @@ skip.
 
 | Command | Needs |
 |---|---|
-| `make integration-test-local` | Root and `GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/local-volumes/engineering.md#test-strategy) |
+| `make integration-test-local` | Root, the LVM tools and `GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/local-volumes/engineering.md#test-strategy) |
 | `make integration-test-cryptsetup` | The same, and `cryptsetup`. [Creates and destroys real volumes](docs/volume-encryption/engineering.md#test-strategy) |
-| `make integration-test-drbd` | Root, a real DRBD pair and `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/replicated-volumes/engineering.md#test-strategy) |
+| `make integration-test-drbd` | Root, a real DRBD pair, the `GO_BLOCKSTORE_DRBD_*` variables that describe it, and `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/replicated-volumes/engineering.md#test-strategy) |
 | `make preflight-matrix` | [Docker, Go and `/dev/mapper/control`](docs/privilege-preflight/engineering.md#the-preflight-matrix) |
 | `make test-kernel-mountinfo`, `make test-kernel-keypath`, `make test-kernel-dm` | [A suitable live kernel](docs/mount-guards/engineering.md#test-strategy) |
 
