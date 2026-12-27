@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"sort"
@@ -1806,11 +1805,7 @@ func (p *Provider) reportedSize(ctx context.Context, volID string, lv lvInfo, fs
 			// itself, not by something that resembles it.
 			return p.detachedSize(volID, current)
 		}
-		return 0, fmt.Errorf("go-blockstore/local: %s is tagged %q but carries %s, not a LUKS container; "+
-			"something rewrote it out of band or the tag was applied to the wrong volume. "+
-			"Remove the tag with `lvchange --deltag %s %s` once you have established which",
-			p.lvRef(volID), strings.Join(lv.luksHeaderTags(), ", "), describeFSType(fsType),
-			strings.Join(lv.luksHeaderTags(), " --deltag "), p.lvRef(volID))
+		return 0, &HeaderError{Volume: p.lvRef(volID), Tags: lv.luksHeaderTags(), Found: describeFSType(fsType)}
 	}
 	return p.usableSize(ctx, volID, lv)
 }
@@ -1888,14 +1883,9 @@ func (p *Provider) requireTagMatchesHeader(volID string, lv lvInfo, offset int64
 	case !tagged:
 		return nil
 	case err != nil:
-		return fmt.Errorf("go-blockstore/local: %s records its LUKS header unreadably: %w; "+
-			"its container really has a %d-byte header. Attach the volume to have it re-recorded",
-			p.lvRef(volID), err, offset)
+		return &HeaderError{Volume: p.lvRef(volID), Actual: offset, Err: err}
 	case header != offset:
-		return fmt.Errorf("go-blockstore/local: %s records a %d-byte LUKS header but its container has a "+
-			"%d-byte one; a detached read of this volume would report its capacity wrongly. "+
-			"Attach the volume to have the tag re-recorded from the container",
-			p.lvRef(volID), header, offset)
+		return &HeaderError{Volume: p.lvRef(volID), Recorded: header, Actual: offset}
 	}
 	return nil
 }
@@ -1905,9 +1895,7 @@ func (p *Provider) detachedSize(volID string, lv lvInfo) (int64, error) {
 	header, tagged, err := lv.luksHeaderFromTags()
 	switch {
 	case err != nil:
-		return 0, fmt.Errorf("go-blockstore/local: %s records its LUKS header unreadably: %w; "+
-			"attach the volume to have it re-recorded from the container itself",
-			p.lvRef(volID), err)
+		return 0, &HeaderError{Volume: p.lvRef(volID), Err: err}
 	case tagged:
 		return usableBytes(lv.SizeBytes, header), nil
 	default:
