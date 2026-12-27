@@ -89,13 +89,15 @@ var flagTable = map[string]Option{
 
 // Arguments turns validated options into the two things mount(2) takes.
 //
-// A read-only request becomes MS_RDONLY here rather than a "ro" token, so it
-// cannot be lost among the data options; a caller's validation has already
-// refused an "rw" alongside it.
+// A read-only request becomes MS_RDONLY, and so does a "ro" flag; the two
+// together are the same as either alone. Kernel flags only add up, so a flag
+// naming a default, "rw" included, does not undo one already set: refusing "rw"
+// alongside a read-only request is the caller's validation. Data options are
+// passed on in order, repeats and contradictions included.
 //
-// An option absent from the table contributes nothing, which is safe only
-// because every caller validates against Lookup first — an unvetted token
-// reaching here would be silently dropped rather than applied.
+// An option absent from the table contributes nothing and is not reported: a
+// caller must have refused it already, through Lookup or through a list of its
+// own that is a subset of the table.
 func Arguments(readOnly bool, flags []string) (uintptr, string) {
 	var out uintptr
 	if readOnly {
