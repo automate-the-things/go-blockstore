@@ -167,10 +167,10 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 
 	enc, err := p.secrets(ctx, resource)
 	if err != nil {
-		return fmt.Errorf("obtaining the replication secret for %q: %w", resource, err)
+		return &SecretError{Op: opSecretObtain, Resource: resource, Err: err}
 	}
 	if enc == nil {
-		return fmt.Errorf("the secret provider returned no secret for %q", resource)
+		return &SecretError{Op: opSecretObtain, Resource: resource}
 	}
 
 	borrowErr := enc.WithBytes(func(buf []byte) error {
@@ -179,7 +179,7 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 			return err
 		}
 		if _, writeErr := w.Write(secret); writeErr != nil {
-			return fmt.Errorf("writing the replication secret for %q: %w", resource, writeErr)
+			return &SecretError{Op: opSecretWrite, Resource: resource, Err: writeErr}
 		}
 		return nil
 	})
