@@ -21,6 +21,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
 
@@ -2441,6 +2442,58 @@ func TestListLVsSurfacesAnLvsFailure(t *testing.T) {
 	}
 	if errors.Is(err, common.ErrNotFound) {
 		t.Fatalf("a missing volume group was reported as a missing volume: %v", err)
+	}
+}
+
+// TestFailedLookupReleasesTheLock requires each locked operation that stops at
+// the volume lookup to leave the volume unlocked for the next caller.
+func TestFailedLookupReleasesTheLock(t *testing.T) {
+	ctx := context.Background()
+	operations := map[string]func(p *Provider) error{
+		"Attach": func(p *Provider) error {
+			_, err := p.Attach(ctx, "data", "")
+			return err
+		},
+		"Detach":  func(p *Provider) error { return p.Detach(ctx, "data", "") },
+		"Mount":   func(p *Provider) error { return p.Mount(ctx, "data", "/mnt/data", common.MountOptions{}) },
+		"Unmount": func(p *Provider) error { return p.Unmount(ctx, "data", "/mnt/data") },
+		"Resize":  func(p *Provider) error { return p.Resize(ctx, "data", gib) },
+		"Snapshot": func(p *Provider) error {
+			_, err := p.Snapshot(ctx, "data", "nightly")
+			return err
+		},
+		"Delete": func(p *Provider) error { return p.Delete(ctx, "data") },
+	}
+	for name, operation := range operations {
+		for _, listingFails := range []bool{false, true} {
+			scenario := "/missing volume"
+			if listingFails {
+				scenario = "/failed listing"
+			}
+			t.Run(name+scenario, func(t *testing.T) {
+				runner := newFakeRunner()
+				if listingFails {
+					runner.fail("lvs", 5, "Volume group \"vg0\" not found")
+				}
+				p := newTestProvider(t, runner)
+
+				err := operation(p)
+				if err == nil {
+					t.Fatal("the operation succeeded without a volume")
+				}
+				if got := errors.Is(err, common.ErrNotFound); got == listingFails {
+					t.Errorf("error = %v, ErrNotFound = %t, want %t", err, got, !listingFails)
+				}
+
+				lockCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+				release, err := p.lockVolumes(lockCtx, "data")
+				if err != nil {
+					t.Fatalf("the volume is still locked: %v", err)
+				}
+				release()
+			})
+		}
 	}
 }
 
