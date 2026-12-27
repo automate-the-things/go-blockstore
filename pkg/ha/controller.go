@@ -112,9 +112,11 @@ func (c *Controller) Status(volID string) (Status, error) {
 // It returns nil for a clean stop, and an error only for a request it would not
 // start: an invalid volume id, or a volume this controller already manages
 // ([ErrAlreadyManaged]). A stop that could not complete cleanly — a demote or a
-// release the backend refused — is reported through the final [Status] and the
-// logger, not through this return value, because by then the caller has already
-// asked for a shutdown and there is nothing left for it to decide.
+// release the backend refused — is reported through the final [Status] given to
+// Config.Observer and the logger, not through this return value, because by
+// then the caller has already asked for a shutdown and there is nothing left
+// for it to decide. [Controller.Status] no longer answers for the volume once
+// Manage has returned.
 func (c *Controller) Manage(ctx context.Context, volID string) error {
 	if err := validateVolumeID(volID); err != nil {
 		return err
