@@ -24,13 +24,16 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-enclave"
+	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
 	"github.com/jeremyhahn/go-luks2/pkg/luks2"
+	"golang.org/x/sys/unix"
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks/luktest"
 )
@@ -441,25 +444,42 @@ func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
 
 // TestOpenRemovesOnlyTheMappingItCreated: an Open that fails after its
 // activation leaves no plaintext mapping behind, whether or not its caller is
-// still waiting, and one that activated nothing removes nothing.
+// still waiting, and one that activated nothing removes nothing. The name alone
+// does not make a mapping its own: one that took the name since is left alone.
 func TestOpenRemovesOnlyTheMappingItCreated(t *testing.T) {
 	const mapping = "bs-vg0_rollback"
 	errActivate := errors.New("the activation failed")
 	errRelease := errors.New("the release failed")
 	errDeactivate := errors.New("the deactivation failed")
+	errLookup := errors.New("the lookup failed")
 	device := newFastContainerFile(t)
 
+	ours := dmcrypt.Mapping{Name: mapping, UUID: "CRYPT-LUKS2-ours", Major: 252, Minor: 7}
+	otherUUID, otherMajor, otherMinor := ours, ours, ours
+	otherUUID.UUID = "CRYPT-LUKS2-theirs"
+	otherMajor.Major++
+	otherMinor.Minor++
+
 	cases := map[string]struct {
-		passphrase                     string // the container's own when empty
-		cancel                         bool   // the caller gives up once the mapping exists
-		activate, release, deactivate  error
-		want                           []error
-		wantActivations, wantRollbacks int
+		passphrase                            string           // the container's own when empty
+		cancel                                bool             // the caller gives up once the mapping exists
+		replace                               *dmcrypt.Mapping // takes the name before the rollback
+		gone                                  bool             // the mapping is removed before the rollback
+		activate, release, lookup, deactivate error
+		want                                  []error
+		wantActivations, wantRollbacks        int
+		wantLive                              *dmcrypt.Mapping // what has the name afterwards
 	}{
-		"success":                      {wantActivations: 1},
+		"success":                      {wantActivations: 1, wantLive: &ours},
 		"release fails":                {release: errRelease, want: []error{errRelease}, wantActivations: 1, wantRollbacks: 1},
 		"release fails, canceled":      {cancel: true, release: errRelease, want: []error{errRelease}, wantActivations: 1, wantRollbacks: 1},
-		"release and rollback fail":    {release: errRelease, deactivate: errDeactivate, want: []error{errRelease, errDeactivate}, wantActivations: 1, wantRollbacks: 1},
+		"release and rollback fail":    {release: errRelease, deactivate: errDeactivate, want: []error{errRelease, errDeactivate}, wantActivations: 1, wantRollbacks: 1, wantLive: &ours},
+		"replaced, other UUID":         {replace: &otherUUID, release: errRelease, want: []error{errRelease}, wantActivations: 1, wantLive: &otherUUID},
+		"replaced, other major":        {replace: &otherMajor, release: errRelease, want: []error{errRelease}, wantActivations: 1, wantLive: &otherMajor},
+		"replaced, other minor":        {replace: &otherMinor, release: errRelease, want: []error{errRelease}, wantActivations: 1, wantLive: &otherMinor},
+		"already gone":                 {gone: true, release: errRelease, want: []error{errRelease}, wantActivations: 1},
+		"gone after the lookup":        {release: errRelease, deactivate: dmcrypt.ErrNotActive, want: []error{errRelease}, wantActivations: 1, wantRollbacks: 1, wantLive: &ours},
+		"release and lookup fail":      {release: errRelease, lookup: errLookup, want: []error{errRelease, errLookup}, wantActivations: 1, wantLive: &ours},
 		"activation fails":             {activate: errActivate, want: []error{errActivate}, wantActivations: 1},
 		"activation and release fail":  {activate: errActivate, release: errRelease, want: []error{errActivate, errRelease}, wantActivations: 1},
 		"wrong key, and release fails": {passphrase: "not-the-passphrase", release: errRelease, want: []error{errRelease}},
@@ -473,9 +493,10 @@ func TestOpenRemovesOnlyTheMappingItCreated(t *testing.T) {
 				key = sealTestPassphrase(t, tc.passphrase)
 			}
 
+			var live *dmcrypt.Mapping // what device-mapper has under the name
 			activations, rollbacks := 0, 0
 			err := openMapping(ctx, device, mapping, key, openSteps{
-				activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) error {
+				activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
 					activations++
 					if name != mapping {
 						t.Errorf("activated %q, want %q", name, mapping)
@@ -483,7 +504,28 @@ func TestOpenRemovesOnlyTheMappingItCreated(t *testing.T) {
 					if tc.cancel {
 						cancel()
 					}
-					return tc.activate
+					if tc.activate != nil {
+						return nil, tc.activate
+					}
+					created := ours
+					live = &created
+					return &created, nil
+				},
+				lookup: func(ctx context.Context, name string) (*dmcrypt.Mapping, error) {
+					if name != mapping {
+						t.Errorf("looked up %q, want %q", name, mapping)
+					}
+					if ctx.Err() != nil {
+						t.Errorf("the lookup was given a context that has ended: %v", ctx.Err())
+					}
+					if tc.lookup != nil {
+						return nil, tc.lookup
+					}
+					if live == nil {
+						return nil, dmcrypt.ErrNotActive
+					}
+					found := *live
+					return &found, nil
 				},
 				deactivate: func(ctx context.Context, name string) error {
 					rollbacks++
@@ -493,9 +535,17 @@ func TestOpenRemovesOnlyTheMappingItCreated(t *testing.T) {
 					if ctx.Err() != nil {
 						t.Errorf("the rollback was given a context that has ended: %v", ctx.Err())
 					}
+					if tc.deactivate == nil {
+						live = nil
+					}
 					return tc.deactivate
 				},
-				release: func(l *containerLock) error { return errors.Join(l.release(), tc.release) },
+				release: func(l *containerLock) error {
+					if tc.replace != nil || tc.gone {
+						live = tc.replace
+					}
+					return errors.Join(l.release(), tc.release)
+				},
 			})
 
 			if (err == nil) != (len(tc.want) == 0) {
@@ -510,9 +560,146 @@ func TestOpenRemovesOnlyTheMappingItCreated(t *testing.T) {
 				t.Errorf("%d activations and %d rollbacks, want %d and %d",
 					activations, rollbacks, tc.wantActivations, tc.wantRollbacks)
 			}
+			if (live == nil) != (tc.wantLive == nil) || (live != nil && *live != *tc.wantLive) {
+				t.Errorf("the name leads to %+v afterwards, want %+v", live, tc.wantLive)
+			}
+			// Nothing left of ours is not a failure to remove it.
+			if errors.Is(err, dmcrypt.ErrNotActive) {
+				t.Errorf("openMapping = %v, which reports a mapping that is gone as a failed rollback", err)
+			}
 			requireNoDescriptors(t, filepath.Dir(device))
 		})
 	}
+}
+
+// panickingKey panics when its contents are about to be used.
+type panickingKey struct{ enclave.ByteAccess }
+
+func (panickingKey) WithBytes(func([]byte) error) error { panic(panickingKey{}) }
+
+// TestNativeReleasesTheContainerWhenTheKeyPanics: a caller that recovers its
+// own key's panic is left with neither a locked container nor an open one.
+func TestNativeReleasesTheContainerWhenTheKeyPanics(t *testing.T) {
+	device := newFastContainerFile(t)
+	ops := keyOperations(device)
+	ops["Format"] = func(ctx context.Context, key enclave.ByteAccess) error {
+		return (Native{}).Format(ctx, device, key)
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			func() {
+				defer func() {
+					if _, ok := recover().(panickingKey); !ok {
+						t.Error("the key's panic did not reach the caller")
+					}
+				}()
+				err := op(context.Background(), panickingKey{luksTestPassphrase(t)})
+				t.Errorf("%s returned %v, want the key's panic", name, err)
+			}()
+			if !tryExclusive(t, device) {
+				t.Error("the container is still locked after the panic")
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+}
+
+// TestNativeKeepsTheClassOfARefusedDevice: this package opens the container
+// before go-luks2 does, and a caller still gets the errors luks2.Open gives.
+func TestNativeKeepsTheClassOfARefusedDevice(t *testing.T) {
+	dir := t.TempDir()
+	image, fifo, socket := filepath.Join(dir, "image"), filepath.Join(dir, "fifo"), filepath.Join(dir, "socket")
+	if err := errors.Join(
+		os.WriteFile(image, nil, 0o600),
+		unix.Mkfifo(fifo, 0o600),
+		unix.Mknod(socket, unix.S_IFSOCK|0o600, 0),
+	); err != nil {
+		t.Fatalf("creating the files to refuse: %v", err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	relative, err := filepath.Rel(cwd, image)
+	if err != nil {
+		t.Fatalf("Rel: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		device    string
+		want      error
+		pathError bool
+	}{
+		"missing":        {device: filepath.Join(dir, "absent"), want: luks2.ErrDeviceNotFound, pathError: true},
+		"beneath a file": {device: filepath.Join(image, "absent"), want: luks2.ErrInvalidArgument, pathError: true},
+		"socket":         {device: socket, want: luks2.ErrInvalidArgument, pathError: true},
+		"FIFO":           {device: fifo, want: luks2.ErrInvalidArgument},
+		"directory":      {device: dir, want: luks2.ErrInvalidArgument},
+		"relative path":  {device: relative, want: luks2.ErrInvalidArgument},
+		"empty path":     {device: "", want: luks2.ErrInvalidArgument},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := luks2.Open(context.Background(), tc.device, luks2.WithReadOnly()); !errors.Is(err, tc.want) {
+				t.Errorf("luks2.Open = %v, so %v is not the class to keep", err, tc.want)
+			}
+			for op, run := range keyOperations(tc.device) {
+				requireOpenRefusal(t, op, run(context.Background(), luksTestPassphrase(t)), tc.want, tc.pathError)
+			}
+			requireNoDescriptors(t, dir)
+		})
+	}
+
+	t.Run("permission denied", func(t *testing.T) {
+		if err := os.Chmod(image, 0); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		loseFileCapabilities(t)
+		if _, err := os.ReadFile(image); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("reading %s = %v, want it refused, or this test shows nothing", image, err)
+		}
+		for op, run := range keyOperations(image) {
+			err := run(context.Background(), luksTestPassphrase(t))
+			requireOpenRefusal(t, op, err, luks2.ErrPermissionDenied, true)
+			if !errors.Is(err, os.ErrPermission) {
+				t.Errorf("%s = %v, want it to match os.ErrPermission too", op, err)
+			}
+		}
+	})
+}
+
+// requireOpenRefusal checks the class of an operation's refusal to open its
+// device, and that the path error behind it is reachable when there is one.
+func requireOpenRefusal(t *testing.T, op string, err, want error, pathError bool) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Errorf("%s = %v, want it to match %v", op, err, want)
+	}
+	var cause *os.PathError
+	if errors.As(err, &cause) != pathError {
+		t.Errorf("%s = %v; path error reachable: %v, want %v", op, err, !pathError, pathError)
+	}
+}
+
+// loseFileCapabilities makes the kernel apply file modes to this test even when
+// it runs as root, which otherwise ignores them. Only the test's own thread is
+// affected, and only until the test ends.
+func loseFileCapabilities(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		return
+	}
+	const nobody = 65534
+	runtime.LockOSThread()
+	previous, err := unix.SetfsuidRetUid(nobody)
+	if err != nil {
+		t.Fatalf("setfsuid: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := unix.SetfsuidRetUid(previous); err != nil {
+			t.Errorf("restoring the file system user: %v", err)
+		}
+		runtime.UnlockOSThread()
+	})
 }
 
 // TestNativeDataOffsetRefusesWhatIsNotAContainer covers the read that Status and
