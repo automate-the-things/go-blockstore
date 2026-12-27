@@ -1482,7 +1482,7 @@ func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool
 		}
 		// resize2fs takes the device and finds the mount point itself.
 		if _, err := p.runner.Run(ctx, binResize2fs, dev); err != nil {
-			return false, fmt.Errorf("growing the ext4 filesystem on %q: %w", dev, err)
+			return false, &DeviceError{Op: opGrowExt4, Device: dev, Err: err}
 		}
 	case "xfs":
 		if !mounted {
@@ -1490,13 +1490,18 @@ func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool
 		}
 		// xfs_growfs takes the mount point; there is no offline form.
 		if _, err := p.runner.Run(ctx, binXFSGrowfs, target); err != nil {
-			return false, fmt.Errorf("growing the xfs filesystem at %q: %w", target, err)
+			return false, &DeviceError{Op: opGrowXFS, Target: target, Err: err}
 		}
 	default:
 		// Unreachable: FSType passed validateFSType at provision time, and the
 		// allowlist is these two. A third filesystem added there without a
 		// grow here would otherwise silently leave the filesystem short.
-		return false, fmt.Errorf("%w: no way to grow a %q filesystem", common.ErrUnsupported, meta.FSType)
+		return false, &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("no way to grow a %q filesystem", meta.FSType),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 	return true, nil
 }
