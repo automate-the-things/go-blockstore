@@ -171,6 +171,30 @@ func TestKeyQuotaRemedySaysWhenAnEntryIsReleased(t *testing.T) {
 	}
 }
 
+// TestMountRemedyDoesNotOverstateTheWitness covers a witness that opened the
+// control node and still could not decide, which is ambiguous as well.
+func TestMountRemedyDoesNotOverstateTheWitness(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityMount, Cause: CausePrivilegeOrPolicy}).Remedy()
+	if !strings.Contains(remedy, "was inconclusive") {
+		t.Errorf("the remedy names one reason for a witness that can fail in several ways:\n%s", remedy)
+	}
+	if !strings.Contains(remedy, "CHECK BOTH") {
+		t.Errorf("the remedy no longer asks for both checks:\n%s", remedy)
+	}
+}
+
+// TestDRBDRemedyCoversAKernelWithoutGenericNetlink covers the answers other than
+// ENOENT that the probe reports as an unsupported kernel. Loading the module
+// does not fix those.
+func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported}).Remedy()
+	for _, want := range []string{"modprobe drbd", "address family or protocol is not supported"} {
+		if !strings.Contains(remedy, want) {
+			t.Errorf("the remedy does not say %q:\n%s", want, remedy)
+		}
+	}
+}
+
 // TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing keeps the guard from
 // handing an operator a fix for a condition it did not diagnose.
 func TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing(t *testing.T) {
