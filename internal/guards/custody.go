@@ -175,8 +175,9 @@ var custodyBuildConfigs = []struct {
 //     secret has its own read-out window. lentKey's window forwards and does
 //     nothing else: its one allowed borrow passes the method's own callback,
 //     unchanged, to the WithBytes of the ByteAccess it embeds. A closure, another
-//     function value, a parameter that is assigned to or whose address is taken,
-//     another enclave and a method value are findings there too. Nothing calls lentKey's own WithBytes
+//     function value, a parameter or a receiver (or a field of it) that is assigned
+//     to or whose address is taken, another enclave and a method value are findings
+//     there too. Nothing calls lentKey's own WithBytes
 //     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
@@ -817,7 +818,7 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 			return []Finding{{
 				File: rel, Line: p.line(sel.Sel.Pos()),
 				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s). "+
-					"This borrow hands the bytes to another function, through another value or from another enclave, and that function can read them.",
+					"This borrow hands the bytes to another function, through another value or from another enclave, or forwards from a receiver the method changes, and that function can read them.",
 					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
 			}}
 		}
@@ -842,7 +843,8 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 
 // forwards reports whether call, the call of the borrow sel in the method p.decl, passes
 // that method's own function parameter to the WithBytes of the ByteAccess its receiver
-// embeds, and the method assigns nothing to that parameter and takes no address of it.
+// embeds, and the method assigns nothing to that parameter or to its receiver, or to a
+// field of the receiver, and takes the address of none of them.
 func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
 	decl := p.decl
 	if call == nil || len(call.Args) != 1 || decl == nil || decl.Recv == nil ||
@@ -877,14 +879,25 @@ func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool
 			isParam = isParam || param != nil && p.info.Defs[name] == param
 		}
 	}
-	return isParam && !p.changes(decl.Body, param)
+	return isParam && !p.changes(decl.Body, param) && !p.changes(decl.Body, own)
 }
 
-// changes reports whether body assigns to v, or takes its address, anywhere.
+// changes reports whether body assigns to v or to a field of it, or takes the address of
+// either, anywhere.
 func (p custodyPackage) changes(body ast.Node, v types.Object) bool {
 	is := func(expr ast.Expr) bool {
-		id, ok := ast.Unparen(expr).(*ast.Ident)
-		return ok && (p.info.Uses[id] == v || p.info.Defs[id] == v)
+		for {
+			switch e := ast.Unparen(expr).(type) {
+			case *ast.SelectorExpr:
+				expr = e.X
+			case *ast.StarExpr:
+				expr = e.X
+			case *ast.Ident:
+				return p.info.Uses[e] == v || p.info.Defs[e] == v
+			default:
+				return false
+			}
+		}
 	}
 	changed := false
 	ast.Inspect(body, func(node ast.Node) bool {
