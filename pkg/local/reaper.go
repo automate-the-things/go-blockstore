@@ -41,6 +41,10 @@ const (
 	// VerdictOrphaned means this node made the mapping on a boot that has
 	// ended. Nothing live can be holding it: a holder cannot survive the reboot
 	// of the host it was running on.
+	//
+	// It is also the verdict for a mapping made on the boot that is still
+	// running, when a liveness oracle is configured and reports that the
+	// attachment's owner has gone.
 	VerdictOrphaned MappingVerdict = "orphaned"
 
 	// VerdictUnattributable means ownership could not be established — no
