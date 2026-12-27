@@ -91,7 +91,7 @@ func TestStatusReportsUnmanagedVolumes(t *testing.T) {
 	r.awaitPrimary(testVolume, true)
 	r.stop()
 
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		_, err := r.ctrl.Status(testVolume)
 		return errors.Is(err, ErrNotManaged)
 	}, "the volume was still managed after Manage returned")
@@ -390,7 +390,7 @@ func TestFailedRenewalDoesNotFenceAndDoesNotMoveTheDeadline(t *testing.T) {
 	issued := r.clock.Now().Add(r.ctrl.Config().RenewInterval)
 	r.clock.Advance(r.ctrl.Config().RenewInterval)
 
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		s := r.status(testVolume)
 		return s.Err == nil && s.LeaseDeadline.Equal(issued.Add(DefaultLeaseTTL))
 	}, "an acknowledged renewal did not move the deadline to %s (status: %+v)",
@@ -641,7 +641,7 @@ func TestAFailedRePromotionWithdrawsTheAnnouncement(t *testing.T) {
 	r.clock.Advance(r.ctrl.Config().RenewInterval)
 
 	var got Status
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		got = r.status(testVolume)
 		return errors.Is(got.Err, refusal)
 	}, "the failed re-promotion was never reported (status: %+v)", &got)
@@ -717,7 +717,7 @@ func TestASuccessfulRenewalClearsOnlyTheRenewalError(t *testing.T) {
 
 	// The renewal warning goes; the refusal underneath comes back, because the
 	// reconcile that follows finds the volume still inconsistent.
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		s := r.status(testVolume)
 		return errors.Is(s.Err, ErrNotPromotable) && !errors.Is(s.Err, ErrRenewFailed)
 	}, "the renewal error was not replaced by the standing refusal (status: %+v)", r.status(testVolume))
@@ -743,8 +743,10 @@ func TestRenewalIsScheduledAgainstTheDeadlineNotTheReturn(t *testing.T) {
 	// the cadence measured from the return this tick would fall short and no
 	// renewal would happen at all.
 	r.clock.Advance(2 * time.Second)
-	waitFor(t, func() bool { return countOp(r.coord.recorded(), "Renew") > renewsBefore },
+	waitFor(t, r.clock.changed, func() bool { return countOp(r.coord.recorded(), "Renew") > renewsBefore },
 		"no renewal was attempted two seconds into a lease with only four seconds left")
+	// The next timer is registered only after the renewal's outcome is recorded.
+	r.clock.awaitTimers(t, 2)
 
 	// And the renewal restored a full deadline, so the cadence returns to the
 	// configured interval.
@@ -847,6 +849,8 @@ func TestAPromotionUpdatesTheReportedRole(t *testing.T) {
 		t.Fatalf("Repl.Conn = %q, want the connection state the read reported", got.Repl.Conn)
 	}
 	// The observer saw the same thing, since that is what an orchestrator acts on.
+	// It is told before the controller parks on its next timer.
+	r.clock.awaitTimers(t, 1)
 	for _, s := range r.obs.seenCopy() {
 		if s.Primary && s.Repl.Role != common.ReplRolePrimary {
 			t.Fatalf("an announced status carried Repl.Role %q", s.Repl.Role)

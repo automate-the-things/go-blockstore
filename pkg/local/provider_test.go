@@ -2549,8 +2549,8 @@ func TestResizeRefusesUnrepresentableEncryptedSizes(t *testing.T) {
 	}
 }
 
-// TestResizeGrowsAPreRulingEncryptedVolume: a volume sized at the bare request grows a header's worth rather than reading as a shrink.
-func TestResizeGrowsAPreRulingEncryptedVolume(t *testing.T) {
+// TestResizeGrowsAnEncryptedVolumeSizedWithoutHeader: a volume sized at the bare request grows a header's worth rather than reading as a shrink.
+func TestResizeGrowsAnEncryptedVolumeSizedWithoutHeader(t *testing.T) {
 	runner := newFakeRunner().
 		// Exactly a gibibyte of backing: what the old rule created for a
 		// gibibyte request, leaving only gib-16MiB usable.
