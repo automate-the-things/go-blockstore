@@ -20,16 +20,15 @@
 #
 # WHAT IT PROVES
 # --------------
-#   1. cap SYS_ADMIN + the device, DEFAULT seccomp  → the guard REFUSES, naming
-#      the kernel keyring. This is the trap: device-mapper works, so the
-#      container looks correctly privileged.
-#   2. the same, plus a NARROW seccomp profile that adds add_key, keyctl and
-#      request_key → the guard PASSES. Without this row the guard could be one
-#      that refuses everything.
-#   3. the narrow profile with those three syscalls REMOVED → refuses again.
-#      That is the mutation: the pass in row 2 is caused by the allowance and
-#      not by anything else about the profile.
-#   4. no capabilities at all → refuses, naming device-mapper as well.
+#   1. no capabilities at all → the guard REFUSES, naming device-mapper.
+#   2. cap SYS_ADMIN + the device, DEFAULT seccomp → refuses, naming the kernel
+#      keyring. This is the trap: device-mapper works, so the container looks
+#      correctly privileged.
+#   3. the same, plus a NARROW seccomp profile WITHOUT add_key, keyctl and
+#      request_key → refuses again. That is the mutation: the pass in row 4 is
+#      caused by allowing those three and not by anything else about the profile.
+#   4. the narrow profile with the three syscalls allowed → the guard PASSES.
+#      Without this row the guard could be one that refuses everything.
 #   5-7. the three verdicts the mount(2) capability witness can reach: an LSM
 #      denial, a seccomp denial with the capability PROVEN held, and an EPERM
 #      with no witness available reported as ambiguous rather than guessed.
