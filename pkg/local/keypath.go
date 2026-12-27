@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -145,8 +144,12 @@ func (p *Provider) checkKeyFileOutsideOurVolumes(ctx context.Context, lvs []lvIn
 				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				return fmt.Errorf("%w: checking whether %s is inside %q's mounts: %w",
-					ErrKeyFileUnresolvable, SettingLUKSKeyFile, lvs[i].Name, err)
+				return &KeyPathError{
+					Path:   p.keyFile,
+					Reason: "checking whether " + SettingLUKSKeyFile + " is inside " + strconv.Quote(lvs[i].Name) + "'s mounts",
+					Kind:   ErrKeyFileUnresolvable,
+					Err:    err,
+				}
 			}
 
 			for _, target := range mounts {
