@@ -101,7 +101,7 @@ func (systemMounter) Mount(_ context.Context, source, target, fsType string, fla
 
 	// Address the pinned descriptor through its /proc/self/fd path.
 	if err := unix.Mount(source, fdPath(fd), fsType, flags, data); err != nil {
-		return fmt.Errorf("go-blockstore/mount: mounting %s at %s: %w", source, target, err)
+		return &MountError{Op: opMount, Source: source, Target: target, Err: err}
 	}
 	return nil
 }
@@ -125,7 +125,7 @@ func (systemMounter) Unmount(_ context.Context, target string) error {
 	defer func() { _ = unix.Close(fd) }()
 
 	if err := unix.Unmount(filepath.Join(fdPath(fd), name), unix.UMOUNT_NOFOLLOW); err != nil {
-		return fmt.Errorf("go-blockstore/mount: unmounting %s: %w", target, err)
+		return &MountError{Op: opUnmount, Target: target, Err: err}
 	}
 	return nil
 }
