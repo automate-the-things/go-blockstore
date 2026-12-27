@@ -493,8 +493,16 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // package opens no container with integrity, and a caller told of a failure would keep
 // the volume attached although its plaintext is gone. So that one error is dropped, but
 // only when sysfs proved before the removal that the mapping had no such device beneath
-// it, and proves after it that nothing of the mapping is left. Every other error, and
-// this one without that proof, is returned as it is.
+// it, and proves after it that nothing of the mapping is left.
+//
+// go-luks2 finds the mapping by its name each time it looks. When the name is gone, or is
+// another mapping's, on a later look, it takes that for a success, though somebody can have
+// renamed the mapping. So after a success, and after dmcrypt.ErrNotActive, this package
+// looks for the device it found under name at first, and returns an error matching
+// dmcrypt.ErrStillLive when that is still there, or when sysfs cannot tell. If nothing was
+// found at first, there is no device to look for.
+//
+// Every other error is returned as it is.
 func (Native) Close(ctx context.Context, name string) error {
 	return closeMapping(ctx, name, closeSteps{
 		lookup:     dmcrypt.Lookup,
@@ -513,12 +521,50 @@ type closeSteps struct {
 
 // closeMapping is Close with its steps given.
 func closeMapping(ctx context.Context, name string, steps closeSteps) error {
-	uuid, plain := plainTarget(ctx, name, steps)
+	target, lookupErr := steps.lookup(ctx, name)
+	plain := lookupErr == nil && isPlain(steps.sysfs, target)
 	err := steps.deactivate(ctx, name)
-	if plain && onlyLayerUnknown(err) && nothingLeft(steps.sysfs, name, uuid) {
+	if lookupErr == nil && (err == nil || errors.Is(err, dmcrypt.ErrNotActive)) {
+		if live := stillLive(steps.sysfs, target); live != nil {
+			return live
+		}
+	}
+	if plain && onlyLayerUnknown(err) && nothingLeft(steps.sysfs, name, target.UUID) {
 		return nil
 	}
 	return err
+}
+
+// stillLive returns an error matching dmcrypt.ErrStillLive unless sysfs proves that target,
+// as it was looked up before a close, is gone. It reads that one device. A device
+// with the same number and UUID can also be a new mapping of the same container under the
+// same name: the plaintext is live then too.
+func stillLive(sysfs string, target *dmcrypt.Mapping) error {
+	numbers := filepath.Join(sysfs, "dev", "block")
+	number := deviceNumber(target)
+	dir := filepath.Join(numbers, number)
+	var uuid string
+	err := readAttribute(filepath.Join(dir, "dm", "uuid"), &uuid)
+	if err == nil {
+		if uuid != target.UUID {
+			return nil // another device has the number
+		}
+		return fmt.Errorf("%w: the device-mapper device %s with the UUID %q is still there",
+			dmcrypt.ErrStillLive, number, target.UUID)
+	}
+	if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr = os.Stat(numbers); statErr == nil {
+			return nil
+		}
+		err = statErr // there is no sysfs, which says nothing about the device
+	}
+	return fmt.Errorf("%w: whether the device-mapper device %s with the UUID %q is still there is not known: %w",
+		dmcrypt.ErrStillLive, number, target.UUID, err)
+}
+
+// deviceNumber returns the number of target as sysfs writes it.
+func deviceNumber(target *dmcrypt.Mapping) string {
+	return fmt.Sprintf("%d:%d", target.Major, target.Minor)
 }
 
 // The device-mapper UUIDs of cryptsetup's targets, which go-luks2 gives its own, and
@@ -548,36 +594,35 @@ func onlyLayerUnknown(err error) bool {
 	return ok && failure != nil && failure.Kind == dmcrypt.ErrStillLive //nolint:errorlint // see above
 }
 
-// plainTarget returns the UUID of the LUKS2 mapping called name, and whether sysfs
-// proves that it is stacked on one device which is no integrity layer. Any other target
+// isPlain reports whether target is a LUKS2 mapping and sysfs proves that it is
+// stacked on one device which is no integrity layer. Any other target
 // of cryptsetup's beneath it counts as one: an integrity layer is told by its UUID, as
 // its name can have been changed. It reads the target and what is beneath it, and no
 // other device: a host can have many.
-func plainTarget(ctx context.Context, name string, steps closeSteps) (uuid string, plain bool) {
-	target, err := steps.lookup(ctx, name)
-	if err != nil || !strings.HasPrefix(target.UUID, luks2UUIDPrefix) {
-		return "", false
+func isPlain(sysfs string, target *dmcrypt.Mapping) bool {
+	if !strings.HasPrefix(target.UUID, luks2UUIDPrefix) {
+		return false
 	}
-	number := fmt.Sprintf("%d:%d", target.Major, target.Minor)
-	dir := filepath.Join(steps.sysfs, "dev", "block", number)
+	number := deviceNumber(target)
+	dir := filepath.Join(sysfs, "dev", "block", number)
 	device, err := readDMDevice(dir)
 	if err != nil || device.number != number || device.uuid != target.UUID {
-		return "", false // this sysfs does not describe the mapping, so its silence afterwards proves nothing
+		return false // this sysfs does not describe the mapping, so its silence afterwards proves nothing
 	}
 
 	slaves := filepath.Join(dir, "slaves")
 	beneath, err := os.ReadDir(slaves)
 	if err != nil || len(beneath) != 1 {
-		return "", false
+		return false
 	}
 	kname := beneath[0].Name()
 	slave := filepath.Join(slaves, kname) // a link to the device's directory
 	if !strings.HasPrefix(kname, dmKernelNameHead) {
 		_, err = os.Stat(slave)
-		return target.UUID, err == nil
+		return err == nil
 	}
 	below, err := readDMDevice(slave)
-	return target.UUID, err == nil && below.uuid != "" && !strings.HasPrefix(below.uuid, cryptUUIDPrefix)
+	return err == nil && below.uuid != "" && !strings.HasPrefix(below.uuid, cryptUUIDPrefix)
 }
 
 // nothingLeft reports whether sysfs proves that no device has the UUID of the mapping
