@@ -387,14 +387,13 @@ func New(opts Options) (*Provider, error) {
 		node = common.NodeID(hostname)
 	}
 
-	// Last, after every argument has been validated.
 	bootID := opts.bootID
 	if bootID == nil {
 		bootID = readBootID
 	}
 
 	// Requiring propagation over a table that cannot report it is refused at startup.
-	if opts.MountPropagation == MountPropagationShared && mountTable != nil {
+	if opts.MountPropagation == MountPropagationShared {
 		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
 			return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
 				common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
@@ -884,19 +883,11 @@ func (p *Provider) Attach(ctx context.Context, volID string, node common.NodeID)
 		return common.AttachInfo{}, err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return common.AttachInfo{}, lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return common.AttachInfo{}, err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return common.AttachInfo{}, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	wasActive := lv.active()
 	if activateErr := p.activate(ctx, volID); activateErr != nil {
@@ -1004,19 +995,11 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, _, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 	if !lv.active() {
 		return nil
 	}
@@ -1088,19 +1071,11 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	device, err := p.attachedDevice(ctx, volID, lv)
 	if err != nil {
@@ -1161,19 +1136,11 @@ func (p *Provider) Unmount(ctx context.Context, volID, target string) error {
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, _, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	device, err := p.attachedDevice(ctx, volID, lv)
 	if err != nil {
@@ -1241,19 +1208,11 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 		return fmt.Errorf("%w: newSize must be positive, got %d", common.ErrInvalidArgument, newSize)
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, _, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	extent, err := p.extentSize(ctx)
 	if err != nil {
@@ -1401,18 +1360,11 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 	}
 
 	// The origin's lock covers its snapshots.
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return "", lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, _, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return "", err
 	}
-	if _, exists := lookupLV(lvs, volID); !exists {
-		return "", fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	snapLV := volID + snapSeparator + name
 	if _, exists := lookupLV(lvs, snapLV); exists {
@@ -1532,19 +1484,11 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	// Checked before any teardown: refusing after unmounting and closing the
 	// volume would leave the caller worse off than when it asked, for an
@@ -1750,6 +1694,27 @@ func (p *Provider) currentLV(ctx context.Context, volID string) (lvInfo, bool, e
 	return lv, exists, nil
 }
 
+// lockAndFind takes the volume's lock, lists the volume group and looks the
+// volume up. On success the caller holds the lock until it calls release; on an
+// error, ErrNotFound for a missing volume included, the lock is already released.
+func (p *Provider) lockAndFind(ctx context.Context, volID string) (release func(), lvs []lvInfo, lv lvInfo, err error) {
+	release, err = p.lockVolumes(ctx, volID)
+	if err != nil {
+		return nil, nil, lvInfo{}, err
+	}
+	lvs, err = p.listLVs(ctx)
+	if err != nil {
+		release()
+		return nil, nil, lvInfo{}, err
+	}
+	lv, exists := lookupLV(lvs, volID)
+	if !exists {
+		release()
+		return nil, nil, lvInfo{}, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+	}
+	return release, lvs, lv, nil
+}
+
 // describeFSType renders what blkid found for an error message, giving the
 // no-signature answer a name rather than printing an empty string.
 func describeFSType(fsType string) string {
@@ -1769,12 +1734,10 @@ func (p *Provider) usableSize(ctx context.Context, volID string, lv lvInfo) (int
 		return usableBytes(lv.SizeBytes, offset), nil
 	}
 
-	lvs, listErr := p.listLVs(ctx)
-	if listErr != nil {
-		return 0, errors.Join(err, listErr)
-	}
-	current, exists := lookupLV(lvs, volID)
+	current, exists, listErr := p.currentLV(ctx, volID)
 	switch {
+	case listErr != nil:
+		return 0, errors.Join(err, listErr)
 	case !exists:
 		return 0, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
 	case !current.active():

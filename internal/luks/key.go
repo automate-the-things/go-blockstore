@@ -173,11 +173,28 @@ func StaticKeyProvider(scope string, stored enclave.ByteAccess) (KeyProvider, er
 // exists to provide — so the refusal has to say what to change. It is almost
 // always RLIMIT_MEMLOCK, which is small by default and easy to miss because
 // nothing else in the process needs it.
+//
+// An error that already carries the advice is returned unchanged: the built-in
+// key providers add it, and Manager adds it for every other provider.
 func LockedMemoryError(scope string, err error) error {
-	if errors.Is(err, enclave.ErrLockedMemoryUnavailable) {
-		return fmt.Errorf("%s: cannot lock memory for the LUKS passphrase, "+
-			"so it will not be held at all: raise RLIMIT_MEMLOCK for this process "+
-			"(LimitMEMLOCK= under systemd, ulimit -l in a shell): %w", scope, err)
+	var advised *advisedLockedMemoryError
+	if !errors.Is(err, enclave.ErrLockedMemoryUnavailable) || errors.As(err, &advised) {
+		return err
 	}
-	return err
+	return &advisedLockedMemoryError{scope: scope, err: err}
 }
+
+// advisedLockedMemoryError is a locked-memory refusal with the advice added. It is a
+// type so that LockedMemoryError can recognize its own result.
+type advisedLockedMemoryError struct {
+	scope string
+	err   error
+}
+
+func (e *advisedLockedMemoryError) Error() string {
+	return fmt.Sprintf("%s: cannot lock memory for the LUKS passphrase, "+
+		"so it will not be held at all: raise RLIMIT_MEMLOCK for this process "+
+		"(LimitMEMLOCK= under systemd, ulimit -l in a shell): %v", e.scope, e.err)
+}
+
+func (e *advisedLockedMemoryError) Unwrap() error { return e.err }

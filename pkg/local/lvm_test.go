@@ -305,6 +305,24 @@ func TestParseLVNumberRefusesUnrepresentableSizes(t *testing.T) {
 	}
 }
 
+// TestRecordMappingOwnerKeepsItsOwnTagAmongSeveral: the current record is not
+// deleted and added again in the lvchange that removes a stale one beside it.
+func TestRecordMappingOwnerKeepsItsOwnTagAmongSeveral(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{
+			Name: "data", SizeBytes: gib, Active: true,
+			Tags: []string{unlockedBy(thisNode, priorBoot), unlockedBy(thisNode, thisBoot)},
+		}).
+		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
+	p := newTestProvider(t, runner, withKey, onBoot(thisBoot))
+
+	if _, err := p.Attach(context.Background(), "data", "node-a"); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	assertLine(t, runner, "lvchange --deltag "+unlockedBy(thisNode, priorBoot)+
+		" --addtag "+unlockedBy(thisNode, thisBoot)+" vg0/data")
+}
+
 func TestProbeFSTypeParsesBlkidExport(t *testing.T) {
 	runner := newFakeRunner().on("blkid", func([]string, []byte) ([]byte, error) {
 		return []byte("DEVNAME=/dev/vg0/data\nUUID=6a5b\nTYPE=xfs\nUSAGE=filesystem\n"), nil
