@@ -24,12 +24,12 @@
 // file and self-registers in that file's init function, and the gated ones
 // carry a build tag named for the backend. The local provider carries NO build
 // tag — like go-objstore's local storage it is the fundamental backend, always
-// compiled — while backends pulling in kernel tooling or network libraries are
-// gated behind one. The provider files take this shape:
+// compiled — while every other backend is gated behind one. The provider files
+// take this shape:
 //
 //	factory_local.go   — no build tag; always compiled, registers "local"
 //	factory_drbd.go    — //go:build drbd; registers "drbd"
-//	factory_cephrbd.go — //go:build cephrbd; registers "cephrbd"
+//	factory_cephrbd.go — //go:build cephrbd; to register "cephrbd" (not written yet)
 //
 // A tagged file compiles only when its tag is set, which is the whole point: a
 // binary built without -tags drbd never links DRBD's dependencies and never
@@ -54,10 +54,11 @@
 // The settings map NewProvider takes is provider-specific, but its KEYS follow
 // one convention across every backend: snake_case, mirroring go-objstore
 // (access_key_id, secret_access_key, encryption_kms_path). A concept two
-// providers share is spelled the same in both — the LVM volume group is
-// volume_group in local and in drbd, never vg in one and volume_group in the
-// other — so a caller configuring either does not have to remember which
-// spelling that one wants.
+// providers share is meant to be spelled the same in both — the LVM volume
+// group is volume_group in local and in drbd, never vg in one and volume_group
+// in the other. One key does not follow this: the size of a snapshot's
+// copy-on-write area is snapshot_cow_percent in local and
+// snapshot_size_percent in drbd.
 //
 // Providers reject a key they do not recognize rather than ignoring it. A
 // mistyped setting that silently does nothing is a configuration bug that
