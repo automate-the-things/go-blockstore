@@ -18,9 +18,10 @@ pair of nodes is recorded. Try it with data you can lose first.
 
 On both nodes:
 
-- Linux with the DRBD 9 kernel module loaded (`modprobe drbd`) and the tools
+- Linux 5.6 or newer with the DRBD 9 kernel module loaded (`modprobe drbd`) and the tools
   `drbdadm` and `drbdsetup`.
-- An LVM volume group with free space.
+- An LVM volume group with free space. Its name may have only lower-case letters, digits,
+  `-` and `_`.
 - The usual filesystem tools for ext4 or XFS, and `blkid`.
 - A `drbd.conf` that includes the files in `/etc/drbd.d`.
 - An open TCP port per volume between the nodes, counted from 7789.
@@ -49,9 +50,11 @@ openssl rand -hex 32 > <install-dir>/replication.secret
 | `peer_address` | `192.0.2.2` |
 | `replication_secret_file` | `<install-dir>/replication.secret` |
 
-`node_name` must be exactly what `uname -n` prints on that node.
+`node_name` must be exactly what `uname -n` prints on that node. The other settings are
+optional; see [all settings](engineering.md#configuration).
 
-**3. Create the volume on both nodes**, with the same name and size. Set the
+**3. Create the volume on both nodes**, with the same name and size. The name has at most
+48 lower-case letters, digits, `-` or `_`; see [all rules](engineering.md#operations). Set the
 labels `drbd.minor` and `drbd.port` to the same values on both nodes. Without
 them, each node picks its own numbers, and the two may differ.
 
@@ -84,6 +87,23 @@ type.
 the volume up. If the primary node has died, you must
 [promote the other node by hand](../volume-failover/user.md#recover-when-the-active-node-has-died).
 
+### After a node restarts
+
+The library does not bring volumes up when your program starts.
+
+1. Attach each volume on the node that restarted. If both nodes restarted, attach it on both.
+   If this fails, check with `sudo lvs` that its logical volume is active. The library does
+   not activate it.
+2. Wait until both nodes report `uptodate`.
+3. If no node is primary, promote the volume on the node that was primary before, then mount
+   it there. This also opens an encrypted volume. If you use
+   [volume-failover](../volume-failover/user.md), it does the promotion. Mount on the
+   node that it made primary.
+
+If the other node does not come back, see
+[recover when the active node has died](../volume-failover/user.md#recover-when-the-active-node-has-died).
+This project has not tested a restart on real DRBD.
+
 ### Grow a volume
 
 Resize it on the secondary first, then on the primary, with the same size. The new
@@ -97,7 +117,8 @@ Unmount, demote and promote it again, then repeat the resize.
 ### Take a snapshot
 
 Take it on the primary. The snapshot stays on that node only, and it is lost with
-that node. It is not a backup.
+that node. It is not a backup. Its space for changed blocks is `snapshot_size_percent` of
+the volume, 20 by default.
 
 ### Back up a replicated volume
 
@@ -199,6 +220,10 @@ see which numbers the lost records used, so set the minor and port labels to val
 Delete its snapshots, unmount and demote it, then delete it on both nodes. Deleting
 on one node leaves the other copy in place.
 
+`wipe_on_delete` is `false` by default. The library then removes the volume without
+overwriting it. Set it to `true` on both nodes to overwrite each copy with zeros first.
+Deletes become slower, and snapshot space is not wiped.
+
 ### Encrypt a volume
 
 Do this only for new volumes. The setting applies to every volume of the provider.
@@ -232,6 +257,8 @@ Backups of `/etc/drbd.d` contain the secret. Protect them like the secret itself
 | State stays `connecting` | The peer is down or `standalone`, the port is blocked, or minor, port or secret differ | Look at the state on the peer. If it is `standalone`, see the next row. Otherwise compare the two files in `/etc/drbd.d`, then check the firewall |
 | State is `standalone` | DRBD gave up the connection, for example after split-brain | Decide which copy to keep, then reconnect with DRBD's own tools |
 | Volumes are reported as not found, but `sudo lvs` shows them | The files in `state_dir` are missing, or the setting points to another directory | Check the setting. Then see [Recover a lost state directory](#recover-a-lost-state-directory). Do not create the volumes again |
+| State is `down` | The volume is not attached on this node, for example after a restart | Attach it. See [After a node restarts](#after-a-node-restarts) |
+| Create fails with `replication secret` in the message | The secret file is missing, empty or too long, or has a character that is not allowed. It is read only when a volume is created | Correct the file, then create the volume again |
 | State is `inconsistent` right after creation | The first synchronisation has not run | If the volume is new on **both** nodes, run step 4 of the first run. If the other node already holds data in this volume, stop: do not run that step. Keep the good copy and back it up |
 | Mount fails with "not primary" | This node is the secondary | Promote it, or mount on the primary |
 | Mount fails with `the volume's LUKS container is not open on this node` | The volume is encrypted, and this node became primary without the library, for example through `drbdadm` | Promote the volume through your program, then mount it |
