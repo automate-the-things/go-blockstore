@@ -306,6 +306,16 @@ func ownMappingUUID(device, name string) (string, error) {
 	return uuid[:min(len(uuid), longest)], err
 }
 
+// requireOwnUUID is ownMappingUUID for a test that cannot go on without it.
+func requireOwnUUID(t *testing.T, device, name string) string {
+	t.Helper()
+	uuid, err := ownMappingUUID(device, name)
+	if err != nil {
+		t.Fatalf("ownMappingUUID: %v", err)
+	}
+	return uuid
+}
+
 // removeTarget removes the target whose device-mapper UUID is uuid, whatever its
 // name, and reports whether there was one. The kernel finds and removes it in one
 // call, so no other target can be removed in its place: a removal by name would
@@ -341,39 +351,20 @@ func removeTarget(uuid string) (bool, error) {
 	}
 }
 
-// closeLeftover closes the target a failed activation may have left under name,
-// if there is one, and only if its UUID says it is for the container on device:
-// anything else is not this test's. The activation can fail before it loads a
-// table, and a target without one has a UUID but no device beneath it.
-func closeLeftover(device, name string) error {
-	return closeLeftoverAfter(device, name, func() {})
-}
-
-// closeLeftoverAfter is closeLeftover with checked called between the check of the
-// UUID and the removal. A target that takes the name there is left alone too, and
-// reported.
-func closeLeftoverAfter(device, name string, checked func()) error {
+// closeLeftover closes the target that has the given UUID, if there is one. That is the
+// one an activation under name left, and nothing else is this test's. It is told by the
+// UUID alone: somebody can have renamed it, so what has the name, or that nothing has
+// it, says nothing about it. Another target under the name is reported and left alone.
+func closeLeftover(uuid, name string) error {
+	if _, err := removeTarget(uuid); err != nil {
+		return err
+	}
 	found, err := targetUUID(name)
-	if err != nil || found == "" {
-		return err
-	}
-	own, err := ownMappingUUID(device, name)
 	if err != nil {
 		return err
 	}
-	if found != own {
-		return fmt.Errorf("the target %s has the UUID %q, not %q; it is left alone", name, found, own)
-	}
-	checked()
-	if _, err = removeTarget(own); err != nil {
-		return err
-	}
-	left, err := targetUUID(name)
-	if err != nil {
-		return err
-	}
-	if left != "" {
-		return fmt.Errorf("the target %s now has the UUID %q, not %q; it is left alone", name, left, own)
+	if found != "" {
+		return fmt.Errorf("the target %s has the UUID %q, not %q; it is left alone", name, found, uuid)
 	}
 	return nil
 }
@@ -422,37 +413,37 @@ func createEmptyTarget(t *testing.T, name, uuid string) {
 // closeWithTest closes what an Open under name leaves, whether it succeeds or not,
 // when the test ends. It is called before that Open: a failed one can leave its
 // target too (dmcrypt.ErrStillLive), which would hold the volume, and the group
-// could not be removed. What it closes is the test's own: nothing has the name yet,
-// and closeLeftover closes only a mapping of the container the test formatted.
+// could not be removed. What it closes is the test's own: the UUID is that of a mapping
+// of the container the test formatted. It is read now, as the header may be unreadable
+// by then.
 func closeWithTest(t *testing.T, device, name string) {
 	t.Helper()
 	requireTarget(t, name, false)
+	uuid := requireOwnUUID(t, device, name)
 	t.Cleanup(func() {
-		if err := closeLeftover(device, name); err != nil {
+		if err := closeLeftover(uuid, name); err != nil {
 			t.Errorf("closing the mapping %s: %v", name, err)
 		}
 	})
 }
 
 // TestIntegrationCloseLeftoverKnowsItsOwnTarget: closeLeftover removes the target
-// of this container, with a table or without, and no other.
+// of this container, with a table or without, whatever its name is by then, and no other.
 func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 	container := newLoopContainer(t)
 	device, name := container.device, container.mapping
+	own := requireOwnUUID(t, device, name)
 	foreign := "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + name
+	renamed := name + "-renamed"
 
 	t.Run("no target", func(t *testing.T) {
-		if err := closeLeftover(device, name); err != nil {
+		if err := closeLeftover(own, name); err != nil {
 			t.Errorf("closeLeftover = %v, want nil", err)
 		}
 	})
 	t.Run("empty target", func(t *testing.T) {
-		uuid, err := ownMappingUUID(device, name)
-		if err != nil {
-			t.Fatalf("ownMappingUUID: %v", err)
-		}
-		createEmptyTarget(t, name, uuid)
-		if err := closeLeftover(device, name); err != nil {
+		createEmptyTarget(t, name, own)
+		if err := closeLeftover(own, name); err != nil {
 			t.Errorf("closeLeftover = %v, want nil", err)
 		}
 		requireTarget(t, name, false)
@@ -464,35 +455,41 @@ func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 		if err := (Native{}).Open(context.Background(), device, long, luksTestPassphrase(t)); err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		if err := closeLeftover(device, long); err != nil {
+		if err := closeLeftover(requireOwnUUID(t, device, long), long); err != nil {
 			t.Errorf("closeLeftover = %v, want nil", err)
 		}
 		requireTarget(t, long, false)
 	})
+	t.Run("loaded target, renamed", func(t *testing.T) {
+		closeWithTest(t, device, name)
+		if err := (Native{}).Open(context.Background(), device, name, luksTestPassphrase(t)); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		runCommand(t, "dmsetup", "rename", name, renamed)
+		requireTarget(t, name, false)
+		requireTarget(t, renamed, true)
+		if err := closeLeftover(own, name); err != nil {
+			t.Errorf("closeLeftover = %v, want nil", err)
+		}
+		requireTarget(t, renamed, false)
+	})
 	t.Run("another container's target", func(t *testing.T) {
 		createEmptyTarget(t, name, foreign)
-		if err := closeLeftover(device, name); err == nil {
-			t.Error("closeLeftover = nil, want the target reported")
+		if err := closeLeftover(own, name); err == nil || !strings.Contains(err.Error(), foreign) {
+			t.Errorf("closeLeftover = %v, want the target %s reported", err, foreign)
 		}
 		requireTarget(t, name, true)
 	})
-	t.Run("a replacement after the check", func(t *testing.T) {
-		uuid, err := ownMappingUUID(device, name)
-		if err != nil {
-			t.Fatalf("ownMappingUUID: %v", err)
+	t.Run("another container's target in place of the renamed one", func(t *testing.T) {
+		createEmptyTarget(t, name, own)
+		runCommand(t, "dmsetup", "rename", name, renamed)
+		createEmptyTarget(t, name, foreign)
+		if err := closeLeftover(own, name); err == nil || !strings.Contains(err.Error(), foreign) {
+			t.Errorf("closeLeftover = %v, want the target %s reported", err, foreign)
 		}
-		createEmptyTarget(t, name, uuid)
-		err = closeLeftoverAfter(device, name, func() {
-			if removed, removeErr := removeTarget(uuid); removeErr != nil || !removed {
-				t.Fatalf("removing the target to replace = %v, %v", removed, removeErr)
-			}
-			createEmptyTarget(t, name, foreign)
-		})
-		if err == nil || !strings.Contains(err.Error(), foreign) {
-			t.Errorf("closeLeftoverAfter = %v, want the replacement %s reported", err, foreign)
-		}
+		requireTarget(t, renamed, false)
 		if got, err := targetUUID(name); err != nil || got != foreign {
-			t.Errorf("the target %s has the UUID %q (%v), want the replacement's %s", name, got, err, foreign)
+			t.Errorf("the target %s has the UUID %q (%v), want the other container's %s", name, got, err, foreign)
 		}
 	})
 }
