@@ -1,6 +1,6 @@
 # Volume encryption: user guide
 
-> **Status: NORMATIVE** · Scope: volume-encryption · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: volume-encryption · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 This guide is for whoever configures encryption in a program that uses this library.
@@ -50,7 +50,9 @@ This guide is for whoever configures encryption in a program that uses this libr
 
 ### Encrypt existing data
 
-Turning on `encrypted` affects new volumes only. On local volumes:
+How you do this depends on the kind of volume.
+
+**Local volumes.** Turning on `encrypted` affects new volumes only.
 
 1. Stop the application and unmount the volume. Keep it stopped: anything written after the snapshot is not in the copy.
 2. Snapshot the volume.
@@ -59,7 +61,14 @@ Turning on `encrypted` affects new volumes only. On local volumes:
 5. Attach, mount and check the copy.
 6. Delete the snapshot, then the original. The original cannot be deleted while the snapshot exists.
 
-The old plaintext stays readable on disk unless `wipe_on_delete` is on, and that setting never wipes snapshot space. For replicated volumes, create a new encrypted volume and copy the files.
+The old plaintext stays readable on disk unless `wipe_on_delete` is on, and that setting never wipes snapshot space.
+
+**Replicated volumes.** The setting applies to every volume of the program. A volume that already holds an unencrypted filesystem is refused at the next promotion. Move the data of all volumes first:
+
+1. While `encrypted` is still off, copy the files of every volume to a safe place and check the copies.
+2. Delete the old volumes on both nodes.
+3. Set `encrypted` and `luks_key_file` on both nodes, and restart the program on both.
+4. Create new volumes, promote and mount them, and copy the files back.
 
 ### Grow an encrypted volume
 
@@ -144,6 +153,6 @@ read again.
 | Startup refused: encryption without a key | `encrypted` is on and `luks_key_file` is missing | Set `luks_key_file` |
 | Startup refused: key without encryption, on replicated volumes | `luks_key_file` is set and `encrypted` is not | Set `encrypted = true`, or remove the key file setting |
 | `cannot resize an encrypted volume while it is attached` | Local encrypted volumes grow only when detached | Detach, resize, attach |
-| Restore refused as an invalid argument | The key does not open the snapshot | Use the passphrase of the original volume |
-| Promotion refused because of an existing signature | The device already holds unencrypted data | Create a new encrypted volume and copy the data |
+| Restore refused as an invalid argument, on local volumes | The key does not open the snapshot | Use the passphrase of the original volume |
+| Promotion refused because of an existing signature | The device already holds unencrypted data | Follow the steps for replicated volumes in [Encrypt existing data](#encrypt-existing-data). To read the data again, turn `encrypted` off and remove `luks_key_file` on both nodes |
 | Attach or mount refused because of where the key file is, on local volumes | The key file is inside a volume or below a mount path | Move it. See [mount-guards](../mount-guards/user.md) |
