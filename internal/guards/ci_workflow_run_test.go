@@ -293,69 +293,86 @@ func runCIBody(body, dir string, env []string) (stdout, stderr string, status in
 	return out.String(), complaints.String(), cmd.ProcessState.ExitCode()
 }
 
-// testCIWiringMistakes breaks the workflow one name at a time. A mistake that
-// every scenario accepts is one the scenarios cannot see.
+// testCIWiringMistakes breaks the workflow one name at a time. Each mistake names
+// the scenario that must fail for it: that one passes on the workflow as it is,
+// so it fails for the mistake.
 func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 	t.Helper()
-	type mistake struct{ name, job, old, broken string }
+	type mistake struct{ name, job, old, broken, scenario string }
 	// ignored is a command whose exit status is lost.
-	ignored := func(name, command string) mistake {
-		return mistake{"status of " + name, "changes", command, "{ " + command + " || :; }"}
+	ignored := func(name, command, scenario string) mistake {
+		return mistake{"status of " + name, "changes", command, "{ " + command + " || :; }", scenario}
 	}
 	const (
-		scan  = "          go run ./internal/guards/cmd/guards\n"
-		prove = "          go test -count=1 ./internal/guards/\n"
+		scan     = "          go run ./internal/guards/cmd/guards\n"
+		prove    = "          go test -count=1 ./internal/guards/\n"
+		docsOnly = "docs only"
 	)
+	// scenario is the one with this name.
+	scenario := func(t *testing.T, name string) *ciScenario {
+		t.Helper()
+		i := slices.IndexFunc(scenarios, func(sc ciScenario) bool { return sc.name == name })
+		if i < 0 {
+			t.Fatalf("no scenario is called %q", name)
+		}
+		return &scenarios[i]
+	}
+	// Which of the two shows it depends on the merge base that this git takes
+	// when it is asked for one.
+	oneBase := "two merge bases, a Go file from main"
+	if sc := scenario(t, oneBase); !misreadsOneBase(t, ciPull{dir: sc.repo, base: sc.base, head: sc.head}) {
+		oneBase = "two merge bases, a Go file from the branch"
+	}
 	mistakes := []mistake{
-		{"step id", "changes", "id: classify", "id: classifyX"},
-		{"output the step writes", "changes", `echo "docs_only=$docs_only" >> `, `echo "docs_onlyX=$docs_only" >> `},
-		{"output of the job", "changes", "docs_only: ${{", "docs_onlyX: ${{"},
-		{"step the job output reads", "changes", "steps.classify.", "steps.classifyX."},
-		{"output the job output reads", "changes", "outputs.docs_only }}", "outputs.docs_onlyX }}"},
-		{"event the step reads", "changes", "EVENT: ${{", "EVENTX: ${{"},
-		{"label the step reads", "changes", "CI_FULL_LABEL: ${{", "CI_FULL_LABELX: ${{"},
-		{"label the checkout reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'"},
-		{"event the checkout reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'"},
-		{"checkout id", "changes", "id: checkout", "id: checkoutX"},
-		{"checkout fails the job", "changes", "        continue-on-error: true\n", ""},
-		{"checkout the step reads", "changes", "CHECKOUT: ${{", "CHECKOUTX: ${{"},
-		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX."},
-		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion"},
-		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`),
-		ignored("the merge base", `git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`),
-		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`),
-		ignored("the merge's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`),
-		ignored("the temporary directory", "mktemp -d"),
-		ignored("the two lists in one", `cat "$dir/branch" "$dir/merge"`),
-		{"status of reading the list", "changes", `done < "$dir/all" ||`, `done < "$dir/all" || docs_only=true ||`},
-		{"names as git quotes them, of the branch", "changes", `-z --no-renames --ignore-submodules=none "$fork" `, `--no-renames --ignore-submodules=none "$fork" `},
-		{"names as git quotes them, of the merge", "changes", `-z --no-renames --ignore-submodules=none "$BASE" `, `--no-renames --ignore-submodules=none "$BASE" `},
-		{"submodules that .gitmodules hides, of the branch", "changes", ` --ignore-submodules=none "$fork" `, ` "$fork" `},
-		{"submodules that .gitmodules hides, of the merge", "changes", ` --ignore-submodules=none "$BASE" `, ` "$BASE" `},
-		{"one of several merge bases", "changes", "git merge-base --all ", "git merge-base "},
-		{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`},
-		{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text"},
-		{"what git says of the merge printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`},
-		{"what git says of the merge base printed as it is", "changes", `--all "$BASE" "$HEAD" 2>> "$dir/stderr"`, `--all "$BASE" "$HEAD"`},
-		{"what git says of the branch printed as it is", "changes", ` > "$dir/branch" 2>> "$dir/stderr"`, ` > "$dir/branch"`},
-		{"what git says of the merge's diff printed as it is", "changes", ` > "$dir/merge" 2>> "$dir/stderr"`, ` > "$dir/merge"`},
-		{"guards not for pull requests", "lint", "      - name: Guards\n", "      - name: Guards\n        if: github.event_name != 'pull_request'\n"},
-		{"no guards", "lint", scan, "          exit 0\n"},
-		{"no scan", "lint", scan, ""},
-		{"scan in a comment", "lint", scan, "          # go run ./internal/guards/cmd/guards\n"},
-		{"scan that may fail", "lint", scan, strings.TrimSuffix(scan, "\n") + " || true\n"},
-		{"scan after a command that fails", "lint", scan, "          false && go run ./internal/guards/cmd/guards\n"},
-		{"guards that end before the scan", "lint", scan, "          exit 0\n" + scan},
-		{"no proof that the scanners fire", "lint", prove, ""},
-		{"gate accepts a job that was stopped", "ci-gate", "success)", "success|" + ciCanceled + ")"},
-		{"gate condition", "ci-gate", "if: always()", "if: success()"},
-		{"gate condition missing", "ci-gate", "    if: always()\n", ""},
-		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{"},
-		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}"},
-		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs"},
+		{"step id", "changes", "id: classify", "id: classifyX", docsOnly},
+		{"output the step writes", "changes", `echo "docs_only=$docs_only" >> `, `echo "docs_onlyX=$docs_only" >> `, docsOnly},
+		{"output of the job", "changes", "docs_only: ${{", "docs_onlyX: ${{", docsOnly},
+		{"step the job output reads", "changes", "steps.classify.", "steps.classifyX.", docsOnly},
+		{"output the job output reads", "changes", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
+		{"event the step reads", "changes", "EVENT: ${{", "EVENTX: ${{", docsOnly},
+		{"label the step reads", "changes", "CI_FULL_LABEL: ${{", "CI_FULL_LABELX: ${{", docsOnly},
+		{"label the checkout reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'", "docs only with the label ci:full"},
+		{"event the checkout reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'", docsOnly},
+		{"checkout id", "changes", "id: checkout", "id: checkoutX", docsOnly},
+		{"checkout fails the job", "changes", "        continue-on-error: true\n", "", "the checkout fails and leaves everything"},
+		{"checkout the step reads", "changes", "CHECKOUT: ${{", "CHECKOUTX: ${{", docsOnly},
+		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX.", docsOnly},
+		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion", "the checkout fails and leaves everything"},
+		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head is checked out, git cannot compute a merge"),
+		ignored("the merge base", `git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`, "git cannot tell the merge base"),
+		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`, "the diff of the branch fails"),
+		ignored("the merge's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`, "the diff of the merge fails"),
+		ignored("the temporary directory", "mktemp -d", "mktemp fails"),
+		ignored("the two lists in one", `cat "$dir/branch" "$dir/merge"`, "the lists cannot be read"),
+		{"status of reading the list", "changes", `done < "$dir/all" ||`, `done < "$dir/all" || docs_only=true ||`, "the list in one cannot be opened"},
+		{"names as git quotes them, of the branch", "changes", `-z --no-renames --ignore-submodules=none "$fork" `, `--no-renames --ignore-submodules=none "$fork" `, "fixture with an accent at the root"},
+		{"names as git quotes them, of the merge", "changes", `-z --no-renames --ignore-submodules=none "$BASE" `, `--no-renames --ignore-submodules=none "$BASE" `, docsOnly},
+		{"submodules that .gitmodules hides, of the branch", "changes", ` --ignore-submodules=none "$fork" `, ` "$fork" `, "only the branch changes a hidden submodule"},
+		{"submodules that .gitmodules hides, of the merge", "changes", ` --ignore-submodules=none "$BASE" `, ` "$BASE" `, "only the merge changes a hidden submodule"},
+		{"one of several merge bases", "changes", "git merge-base --all ", "git merge-base ", oneBase},
+		{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`, "Go file with a command in its name"},
+		{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "Go file with an older command in its name"},
+		{"what git says of the merge printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`, "the head is checked out, git cannot compute a merge"},
+		{"what git says of the merge base printed as it is", "changes", `--all "$BASE" "$HEAD" 2>> "$dir/stderr"`, `--all "$BASE" "$HEAD"`, "git cannot tell the merge base"},
+		{"what git says of the branch printed as it is", "changes", ` > "$dir/branch" 2>> "$dir/stderr"`, ` > "$dir/branch"`, "the diff of the branch fails"},
+		{"what git says of the merge's diff printed as it is", "changes", ` > "$dir/merge" 2>> "$dir/stderr"`, ` > "$dir/merge"`, "the diff of the merge fails"},
+		{"guards not for pull requests", "lint", "      - name: Guards\n", "      - name: Guards\n        if: github.event_name != 'pull_request'\n", docsOnly},
+		{"no guards", "lint", scan, "          exit 0\n", docsOnly},
+		{"no scan", "lint", scan, "", docsOnly},
+		{"scan in a comment", "lint", scan, "          # go run ./internal/guards/cmd/guards\n", docsOnly},
+		{"scan that may fail", "lint", scan, strings.TrimSuffix(scan, "\n") + " || true\n", docsOnly},
+		{"scan after a command that fails", "lint", scan, "          false && go run ./internal/guards/cmd/guards\n", docsOnly},
+		{"guards that end before the scan", "lint", scan, "          exit 0\n" + scan, docsOnly},
+		{"no proof that the scanners fire", "lint", prove, "", docsOnly},
+		{"gate accepts a job that was stopped", "ci-gate", "success)", "success|" + ciCanceled + ")", "gate: lint ends \"" + ciCanceled + "\", docs_only=false"},
+		{"gate condition", "ci-gate", "if: always()", "if: success()", docsOnly},
+		{"gate condition missing", "ci-gate", "    if: always()\n", "", docsOnly},
+		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{", docsOnly},
+		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
+		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs", docsOnly},
 	}
 	if losesNames(t) {
-		mistakes = append(mistakes, mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", ""})
+		mistakes = append(mistakes, mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", "Go file after a page with half a character"})
 	}
 	const (
 		running = "!" + ciCanceled + "() && "
@@ -363,15 +380,15 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 	)
 	for _, job := range []string{"build", "security", "test"} {
 		mistakes = append(mistakes,
-			mistake{job + " needs another job", job, "needs: changes", "needs: lint"},
-			mistake{job + " condition, job", job, "needs.changes.outputs", "needs.changesX.outputs"},
-			mistake{job + " condition, output", job, "outputs.docs_only !=", "outputs.docs_onlyX !="},
-			mistake{job + " condition, value", job, "!= 'true'", "!= 'trueX'"},
-			mistake{job + " condition without a status function", job, running, ""},
-			mistake{job + " condition holds in a run that was stopped", job, running, "always() && "},
-			mistake{job + " condition does not read the result", job, unsure, ""},
-			mistake{job + " condition reads another result", job, "!= 'success'", "== 'failure'"},
-			mistake{job + " condition missing", job, "    if: ${{ " + running + "(" + unsure + "needs.changes.outputs.docs_only != 'true') }}\n", ""},
+			mistake{job + " needs another job", job, "needs: changes", "needs: lint", docsOnly},
+			mistake{job + " condition, job", job, "needs.changes.outputs", "needs.changesX.outputs", docsOnly},
+			mistake{job + " condition, output", job, "outputs.docs_only !=", "outputs.docs_onlyX !=", docsOnly},
+			mistake{job + " condition, value", job, "!= 'true'", "!= 'trueX'", docsOnly},
+			mistake{job + " condition without a status function", job, running, "", "gate: changes ends \"failure\", docs_only=false"},
+			mistake{job + " condition holds in a run that was stopped", job, running, "always() && ", "the run is stopped, changes ends \"success\""},
+			mistake{job + " condition does not read the result", job, unsure, "", "gate: changes ends \"failure\", docs_only=true"},
+			mistake{job + " condition reads another result", job, "!= 'success'", "== 'failure'", "gate: changes skipped with docs_only"},
+			mistake{job + " condition missing", job, "    if: ${{ " + running + "(" + unsure + "needs.changes.outputs.docs_only != 'true') }}\n", "", docsOnly},
 		)
 	}
 	for _, job := range []string{"changes", "lint", "build", "security", "test"} {
@@ -381,9 +398,9 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 			other = "changes"
 		}
 		mistakes = append(mistakes,
-			mistake{"gate variable of " + job, "ci-gate", variable + ": ${{", variable + "X: ${{"},
-			mistake{"gate reads another job for " + job, "ci-gate", "needs." + job + ".result", "needs." + other + ".result"},
-			mistake{"gate reads no result of " + job, "ci-gate", "needs." + job + ".result", "needs." + job + ".resultX"},
+			mistake{"gate variable of " + job, "ci-gate", variable + ": ${{", variable + "X: ${{", docsOnly},
+			mistake{"gate reads another job for " + job, "ci-gate", "needs." + job + ".result", "needs." + other + ".result", "gate: " + job + " ends \"failure\", docs_only=true"},
+			mistake{"gate reads no result of " + job, "ci-gate", "needs." + job + ".result", "needs." + job + ".resultX", docsOnly},
 		)
 	}
 
@@ -391,12 +408,9 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			broken := replaceInCIJob(t, source, m.job, m.old, m.broken)
-			for i := range scenarios {
-				if checkCIScenario(broken, &scenarios[i], t.TempDir()) != nil {
-					return
-				}
+			if checkCIScenario(broken, scenario(t, m.scenario), t.TempDir()) == nil {
+				t.Errorf("%q passes with %q in place of %q in job %s", m.scenario, m.broken, m.old, m.job)
 			}
-			t.Errorf("no scenario fails with %q in place of %q in job %s", m.broken, m.old, m.job)
 		})
 	}
 }
@@ -601,11 +615,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 	addGo := func(r *ciRepo) { r.write("pkg/b.go", "changed\n") }
 	fromMain := newCICrissCross(t, addGo, nil, editDocs)
 	fromBranch := newCICrissCross(t, nil, addGo, editDocs)
-	misread := func(p ciPull) bool {
-		listed := (&ciRepo{t: t, dir: p.dir}).git("diff", "--name-only", p.base+"..."+p.head)
-		return !strings.Contains(listed, "pkg/b.go")
-	}
-	if misread(fromMain) == misread(fromBranch) {
+	if misreadsOneBase(t, fromMain) == misreadsOneBase(t, fromBranch) {
 		t.Fatal("git does not pick the same side of two merge bases each time")
 	}
 	unrelated := newCIHead(t, nil, nil)
@@ -1262,6 +1272,15 @@ func newCICrissCross(t *testing.T, onMain, onHead, last func(r *ciRepo)) ciPull 
 	p.head = r.git("rev-parse", "HEAD")
 	merge(p.base, p.head)
 	return p
+}
+
+// misreadsOneBase reports whether git, asked for one merge base of p, takes one
+// that leaves pkg/b.go out of the list of the branch.
+func misreadsOneBase(t *testing.T, p ciPull) bool {
+	t.Helper()
+	r := &ciRepo{t: t, dir: p.dir}
+	listed := r.git("diff", "--name-only", r.git("merge-base", p.base, p.head), p.head)
+	return !strings.Contains(listed, "pkg/b.go")
 }
 
 // computesMerges reports whether the installed git has merge-tree --write-tree,
