@@ -195,6 +195,23 @@ func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
 	}
 }
 
+// Each ethtool read opens its own socket, and any failure of the unprivileged
+// one ends in this cause, so the remedy claims neither a shared socket nor that
+// the second read was refused.
+func TestNetAdminRemedySaysWhatTheProbeDid(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityNetAdmin, Cause: CauseSyscallBlocked}).Remedy()
+	for _, wrong := range []string{"same socket", "was refused too"} {
+		if strings.Contains(remedy, wrong) {
+			t.Errorf("the remedy says %q, which the probe does not establish:\n%s", wrong, remedy)
+		}
+	}
+	for _, want := range []string{"UNPRIVILEGED read on a socket of its own failed too", "seccomp", "socket and ioctl"} {
+		if !strings.Contains(remedy, want) {
+			t.Errorf("the remedy does not say %q:\n%s", want, remedy)
+		}
+	}
+}
+
 // TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing keeps the guard from
 // handing an operator a fix for a condition it did not diagnose.
 func TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing(t *testing.T) {
