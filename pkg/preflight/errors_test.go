@@ -158,6 +158,19 @@ func TestMissingDeviceRemedyAgreesWithTheDeniedOne(t *testing.T) {
 	}
 }
 
+// TestKeyQuotaRemedySaysWhenAnEntryIsReleased pins how long an activation holds
+// its keyring entry: across the load and the resume of the mapping, not for one
+// ioctl.
+func TestKeyQuotaRemedySaysWhenAnEntryIsReleased(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityKernelKeyring, Cause: CauseResourceExhausted}).Remedy()
+	if strings.Contains(remedy, "ioctl returns") {
+		t.Errorf("the remedy ties the release to a single ioctl:\n%s", remedy)
+	}
+	if !strings.Contains(remedy, "while the mapping is loaded and resumed") {
+		t.Errorf("the remedy does not say how long an entry is held:\n%s", remedy)
+	}
+}
+
 // TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing keeps the guard from
 // handing an operator a fix for a condition it did not diagnose.
 func TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing(t *testing.T) {

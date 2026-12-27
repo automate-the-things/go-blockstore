@@ -286,7 +286,7 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityKernelKeyring, CauseKernelUnsupported}: "This kernel was built without CONFIG_KEYS, so it cannot hold a volume key at all and no runtime configuration will change that. Encrypted volumes require a kernel with keyring support; there is no fallback that puts the key in the device-mapper table, by design.",
 
-	{CapabilityKernelKeyring, CauseResourceExhausted}: "The per-user kernel key quota is full. Raise /proc/sys/kernel/keys/maxkeys and maxbytes (root_maxkeys and root_maxbytes for uid 0) on the NODE, or find what is leaking keys with `keyctl show` — this stack releases every entry it creates as soon as the activation ioctl returns.",
+	{CapabilityKernelKeyring, CauseResourceExhausted}: "The per-user kernel key quota is full. Raise /proc/sys/kernel/keys/maxkeys and maxbytes (root_maxkeys and root_maxbytes for uid 0) on the NODE, or find what is leaking keys with `keyctl show` — an activation holds its entry only while the mapping is loaded and resumed, and releases it before it returns.",
 
 	{CapabilityNetAdmin, CausePrivilegeMissing}: "DRBD's control path is generic netlink to the drbd kernel module, and the module's administrative operations require CAP_NET_ADMIN. Grant it to the STORAGE component only — docker: --cap-add NET_ADMIN; Kubernetes: securityContext.capabilities.add: [\"NET_ADMIN\"]. CAP_SYS_ADMIN does NOT confer it: they are independent bits, so a container that can already drive device-mapper and LVM will still fail the moment it brings a resource up. The workload container that receives the mounted filesystem needs neither. " + neverPrivileged,
 
