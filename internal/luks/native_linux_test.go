@@ -1584,21 +1584,37 @@ func TestTargetStatusWithoutAnAnswerIsAnError(t *testing.T) {
 }
 
 // An activation needs device-mapper too, so without an answer from it nothing is made, and
-// nothing can be left.
+// nothing can be left. The error is the one go-luks2 gives when its own look fails.
 func TestOpenActivatesNothingWhenDeviceMapperDoesNotAnswer(t *testing.T) {
-	errStatus := errors.New("device-mapper does not answer")
-	mapper := &fakeMapper{root: newSysfs(t), err: errStatus}
-	err := openMapping(context.Background(), newFastContainerFile(t), "bs-vg_vol", luksTestPassphrase(t), openSteps{
-		activate: func(context.Context, *luks2.Volume, *luks2.Key, string) (*dmcrypt.Mapping, error) {
-			t.Error("the container was activated")
-			return nil, errors.New("the activation failed")
-		},
-		release: (*containerLock).release,
-		status:  mapper.status,
-		sysfs:   mapper.root,
-	})
-	if !errors.Is(err, errStatus) || errors.Is(err, dmcrypt.ErrStillLive) {
-		t.Errorf("openMapping = %v, want device-mapper's error, and not ErrStillLive", err)
+	device := newFastContainerFile(t)
+	for name, tc := range map[string]struct {
+		err   error // device-mapper's
+		errno unix.Errno
+		kind  error
+	}{
+		"its control device is refused": {&os.PathError{Op: "open", Path: mapperControl, Err: unix.EACCES}, unix.EACCES, dmcrypt.ErrPermissionDenied},
+		"the request is not permitted":  {unix.EPERM, unix.EPERM, dmcrypt.ErrPermissionDenied},
+		"the request fails":             {unix.EIO, unix.EIO, luks2.ErrIO},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mapper := &fakeMapper{root: newSysfs(t), err: tc.err}
+			err := openMapping(context.Background(), device, "bs-vg_vol", luksTestPassphrase(t), openSteps{
+				activate: func(context.Context, *luks2.Volume, *luks2.Key, string) (*dmcrypt.Mapping, error) {
+					t.Error("the container was activated")
+					return nil, errors.New("the activation failed")
+				},
+				release: (*containerLock).release,
+				status:  mapper.status,
+				sysfs:   mapper.root,
+			})
+			var failure *dmcrypt.Error
+			if !errors.As(err, &failure) || failure.Kind != tc.kind { //nolint:errorlint // the kind itself
+				t.Errorf("openMapping = %v, want a *dmcrypt.Error of the kind %v", err, tc.kind)
+			}
+			if !errors.Is(err, tc.kind) || !errors.Is(err, tc.errno) || errors.Is(err, dmcrypt.ErrStillLive) {
+				t.Errorf("openMapping = %v, want it to match %v and %v, and not ErrStillLive", err, tc.kind, tc.errno)
+			}
+		})
 	}
 }
 
