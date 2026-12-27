@@ -443,8 +443,12 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	}
 	if has(ciOthersName) {
 		mistakes = append(mistakes,
-			mistake{"a fetch in the workspace of another user", "-c safe.directory='*' -c credential.helper=", "-c credential.helper=", ciOthersName, "dubious ownership"},
-			mistake{"a checkout in the workspace of another user", "-c safe.directory='*' checkout", "checkout", ciOthersName, "dubious ownership"})
+			// An empty value takes back what was trusted before it.
+			mistake{"a fetch in the workspace of another user", "git -c credential.helper=", "git -c safe.directory= -c credential.helper=", ciOthersName, "dubious ownership"},
+			mistake{"a checkout in the workspace of another user", "git checkout", "git -c safe.directory= checkout", ciOthersName, "dubious ownership"},
+			mistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=1 ", "GIT_CONFIG_COUNT=1; export ", ciOthersName, "dubious ownership"},
+			mistake{"a workspace that later steps do not trust", `"${GITHUB_ENV:?}"`, "/dev/null", ciOthersName, "git status in a later step"},
+			mistake{"every directory is trusted", "$(pwd -P)", "'*'", ciOthersName, "a later step trusts a repository elsewhere"})
 	}
 	for _, m := range mistakes {
 		t.Run(m.name, func(t *testing.T) {
@@ -535,6 +539,7 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 
 	var stdout, stderr string
 	var status int
+	var later []string // the environment of a step after this one
 	if err := catchWiring(func() {
 		server := c.server
 		if server == "" {
@@ -549,12 +554,20 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		if c.noToken {
 			context["github.token"] = ""
 		}
-		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir)
+		left := filepath.Join(work, "GITHUB_ENV")
+		if err := os.WriteFile(left, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+left)
 		env = append(env, c.env...)
+		later = slices.Clone(env)
 		for name, value := range ciCheckoutEnv {
 			env = append(env, name+"="+ciInterpolate(value, context))
 		}
 		stdout, stderr, status = runCIBody(ciStepShell(source, "lint", ciCheckout), workspace.dir, env)
+		for name, value := range readCIOutput(left) {
+			later = append(later, name+"="+value)
+		}
 	}); err != nil {
 		return err
 	}
@@ -585,6 +598,7 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		wrongf("the step ended with %d, want 0", status)
 	case c.fails == "":
 		wrong = append(wrong, checkCIWorkspace(workspace, c.commit)...)
+		wrong = append(wrong, checkCILater(workspace.dir, c.repo, later)...)
 	case status == 0:
 		wrongf("the step passed, and it must fail")
 	case !strings.Contains(stdout+stderr, c.fails):
@@ -624,6 +638,29 @@ func checkCIWorkspace(workspace *ciRepo, commit string) []error {
 		if !strings.HasPrefix(setting, "core.") {
 			wrong = append(wrong, fmt.Errorf("the repository has the setting %q", strings.TrimSpace(setting)))
 		}
+	}
+	return wrong
+}
+
+// checkCILater says whether git works in the workspace for a step with this
+// environment. Where the workspace belongs to another user, it must do so for that
+// one directory, and still refuse the repository elsewhere.
+func checkCILater(workspace, elsewhere string, env []string) []error {
+	status := func(dir string) (string, error) {
+		cmd := exec.Command("git", "status", "--porcelain")
+		cmd.Dir, cmd.Env = dir, env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	var wrong []error
+	if out, err := status(workspace); err != nil || out != "" {
+		wrong = append(wrong, fmt.Errorf("git status in a later step: %q, %w", out, err))
+	}
+	if !slices.Contains(env, ciOthers) {
+		return wrong
+	}
+	if out, err := status(elsewhere); err == nil || !strings.Contains(out, "dubious ownership") {
+		wrong = append(wrong, fmt.Errorf("a later step trusts a repository elsewhere: %q, %w", out, err))
 	}
 	return wrong
 }
@@ -1567,7 +1604,7 @@ func readCIOutput(file string) map[string]string {
 	for line := range strings.Lines(string(content)) {
 		name, value, found := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
 		if _, twice := values[name]; !found || twice {
-			breakf("GITHUB_OUTPUT: unexpected line %q", line)
+			breakf("%s: unexpected line %q", filepath.Base(file), line)
 		}
 		values[name] = value
 	}
