@@ -294,13 +294,16 @@ integration-test-drbd:
 # `sudo -E` preserves the variable across the privilege change; without -E the
 # environment is scrubbed and the in-test guard fails as designed.
 #
+# internal/luks adds the header lock on a real loop device. -p 1 runs the two
+# packages one after the other, because both attach this host's loop devices.
+#
 # NOT wired into `make ci` or the CI unit lane, same as the drbd suite: it needs
 # root, loop devices and device-mapper, which the shared runner does not grant.
 # It is operator-run.
 integration-test-local:
 	@echo "$(CYAN)$(BOLD)→ Running the local provider real LVM/LUKS suite...$(RESET)"
 	@echo "$(YELLOW)  DESTRUCTIVE: creates and destroys loop devices, VGs and LUKS volumes on this host$(RESET)"
-	$(GO) test $(call with_ci_tags,local_integration) -count=1 -timeout=$(TEST_TIMEOUT) -run Integration ./pkg/local/
+	$(GO) test $(call with_ci_tags,local_integration) -count=1 -p 1 -timeout=$(TEST_TIMEOUT) -run Integration ./pkg/local/ ./internal/luks/
 	@echo "$(GREEN)✓ local provider real suite complete$(RESET)"
 
 .PHONY: integration-clean-local
