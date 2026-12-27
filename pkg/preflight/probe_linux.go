@@ -524,7 +524,7 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 		", which the kernel gates on CAP_NET_ADMIN and which configures nothing"
 
 	// The driver was reached; loopback has no wake-on-LAN, so EOPNOTSUPP is success.
-	if err == nil || errors.Is(err, unix.EOPNOTSUPP) {
+	if isEthtoolReachable(err) {
 		return nil
 	}
 
@@ -566,7 +566,7 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	}
 }
 
-// isEthtoolReachable reports whether the unprivileged witness reached the driver (EOPNOTSUPP or nil).
+// isEthtoolReachable reports whether an ethtool read, privileged or not, reached the driver (EOPNOTSUPP or nil).
 func isEthtoolReachable(err error) bool {
 	return err == nil || errors.Is(err, unix.EOPNOTSUPP)
 }
