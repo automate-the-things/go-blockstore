@@ -1213,7 +1213,7 @@ func (p *Provider) reconcileFSType(name, fsType string) error {
 // allowlist, which is what makes concatenating it into a binary name safe.
 func (p *Provider) mkfs(ctx context.Context, fsType, dev string) error {
 	if _, err := p.runner.Run(ctx, "mkfs."+fsType, "-q", dev); err != nil {
-		return fmt.Errorf("creating %s filesystem on %q: %w", fsType, dev, err)
+		return &DeviceError{Op: opMakeFilesystem(fsType), Device: dev, Err: err}
 	}
 	return nil
 }
