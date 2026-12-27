@@ -46,6 +46,9 @@ var ciJobsDocs = []string{"changes", "ci-gate", "lint"}
 // ciCanceled is the result of a job that was stopped, as GitHub spells it.
 const ciCanceled = "cancelled" //nolint:misspell // the host's word: with one l the gate cases test a result no job has
 
+// ciHalfName is the scenario that needs a UTF-8 locale on the host.
+const ciHalfName = "Go file after a page with half a character"
+
 // ciScenario is one event, and what CI must do with it.
 type ciScenario struct {
 	name string
@@ -371,8 +374,10 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
 		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs", docsOnly},
 	}
-	if losesNames(t) {
-		mistakes = append(mistakes, mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", "Go file after a page with half a character"})
+	// A host without a UTF-8 locale does not have the scenario: see ciScenarios.
+	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciHalfName }) &&
+		losesNames(t, scenario(t, ciHalfName).env) {
+		mistakes = append(mistakes, mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", ciHalfName})
 	}
 	const (
 		running = "!" + ciCanceled + "() && "
@@ -521,9 +526,6 @@ func ciScenarios(t *testing.T) []ciScenario {
 		changing("Go file with a tab and a quote", false, "docs/\t\".go"),
 		changing("fixture with an accent", false, "pkg/testdata/\u00e9.md"),
 		changing("fixture with an accent at the root", false, "testdata/\u00e9.md"),
-		// git lists the page first. Its name ends in half a character, and in UTF-8
-		// bash loses the name after it: only pages would be left.
-		changing("Go file after a page with half a character", false, "docs/a.md\xc3", "docs/b.go"),
 		changing("page with half a character", true, "docs/a.md\xc3"),
 		changing("Go file with a command in its name", false, "docs/\n::error::b.go"),
 		changing("Go file with an older command in its name", false, "docs/\t##[error]b.go"),
@@ -613,6 +615,17 @@ func ciScenarios(t *testing.T) []ciScenario {
 	// file is in the list of one of them only. Whichever git picks by itself, it
 	// must read one of these two as documentation, or they prove nothing.
 	addGo := func(r *ciRepo) { r.write("pkg/b.go", "changed\n") }
+	// git lists the page first. Its name ends in half a character, and in UTF-8
+	// bash loses the name after it: only pages would be left. So the locale of the
+	// host is a UTF-8 one here, and only here.
+	if locale := ciUTF8(t); locale != "" {
+		half := changing(ciHalfName, false, "docs/a.md\xc3", "docs/b.go")
+		half.env = []string{"LC_ALL=" + locale}
+		scenarios = append(scenarios, half)
+	} else {
+		t.Logf("skipped: %q, and the mistake it catches. This host has no UTF-8 locale that bash takes without a warning", ciHalfName)
+	}
+
 	fromMain := newCICrissCross(t, addGo, nil, editDocs)
 	fromBranch := newCICrissCross(t, nil, addGo, editDocs)
 	if misreadsOneBase(t, fromMain) == misreadsOneBase(t, fromBranch) {
@@ -974,14 +987,15 @@ func readCIOutput(file string) map[string]string {
 }
 
 // ciCleanEnv is an environment that no git configuration of the machine, and no
-// repository a hook is running in, reaches. The locale is a runner's, in the
-// variable that is hardest to overrule: a step that needs another must say so.
+// repository a hook is running in, reaches. The locale is the one that every
+// host has: for any other, bash can print a warning before the step runs. Where
+// the locale of the host matters, the scenario sets it: see ciUTF8.
 func ciCleanEnv(home string) []string {
 	return []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"TMPDIR=" + home,
-		"LC_ALL=C.UTF-8",
+		"LC_ALL=C",
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CEILING_DIRECTORIES=" + home,
@@ -1226,7 +1240,9 @@ func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	// Main's commit is the newer one: git looks at the date when it has to pick one
 	// of two merge bases.
 	r := &ciRepo{t: t, dir: t.TempDir(), date: "1700000000 +0000"}
-	r.git("init", "--quiet", "--initial-branch=main")
+	// Not --initial-branch, which came with git 2.28.
+	r.git("init", "--quiet")
+	r.git("symbolic-ref", "HEAD", "refs/heads/main")
 	r.write("docs/x.md", ciPage("first"))
 	r.write("testdata/keep.txt", "keep\n")
 	r.write("pkg/a.go", "package pkg\n\n// A is long enough for git to see a rename.\nconst A = 1\n")
@@ -1302,13 +1318,39 @@ func computesMerges(t *testing.T, p ciPull) bool {
 	return false
 }
 
-// losesNames reports whether bash, in the locale of ciCleanEnv, reads past a NUL
-// that follows half a character. Without a UTF-8 locale it does not, and then
-// only checkCIStructure can see that the workflow does not set its own.
-func losesNames(t *testing.T) bool {
+// ciUTF8 is a UTF-8 locale that bash takes on this host without a warning. The
+// names differ between systems, and a small image can have none: then it is "".
+func ciUTF8(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	names := []string{"C.UTF-8", "en_US.UTF-8"}
+	list := exec.Command("locale", "-a")
+	list.Env = ciCleanEnv(home)
+	if out, err := list.Output(); err == nil { // not every host has the command
+		names = append(names, regexp.MustCompile(`(?im)^.*utf-?8.*$`).FindAllString(string(out), -1)...)
+	}
+	for _, name := range names {
+		var complaints strings.Builder
+		cmd := exec.Command("bash", "-c", `text=$'\303\251'; echo "${#text}"`)
+		cmd.Env, cmd.Stderr = append(ciCleanEnv(home), "LC_ALL="+name), &complaints
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) == "1\n" && complaints.Len() == 0 {
+			return name
+		}
+	}
+	return ""
+}
+
+// losesNames reports whether bash, in the locale of this environment, reads past
+// a NUL that follows half a character. If not, only checkCIStructure can see that
+// the workflow does not set its own locale.
+func losesNames(t *testing.T, env []string) bool {
 	t.Helper()
 	cmd := exec.Command("bash", "-c", `builtin printf 'a\303\0b\0' | while IFS= read -r -d '' name; do echo "$name"; done`)
-	cmd.Env = ciCleanEnv(t.TempDir())
+	cmd.Env = append(ciCleanEnv(t.TempDir()), env...)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
