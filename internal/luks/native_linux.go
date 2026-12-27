@@ -165,25 +165,29 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // also releases the key it was given, and fails when that does, with the mapping
 // live (#133).
 //
-// An error does not prove that no mapping is left. When an activation fails after it
-// created its target, go-luks2 removes what it finds under name if that is still
-// the target it created. An error matching dmcrypt.ErrStillLive means that the
-// removal, or the look at name before it, failed. But go-luks2 looks nowhere else: a
-// target that somebody renamed in the meantime stays, with the volume's plaintext if
-// it was already live, and the error is the activation's alone. Nothing go-luks2
-// returns identifies that target, so this package cannot find or report it either.
+// An error that matches dmcrypt.ErrStillLive means that a mapping may be left, with the
+// volume's plaintext. go-luks2 returns it when it could not remove the target of a failed
+// activation, or not look at it. But it looks only under name, and takes a name that is
+// gone for a success, so a target that somebody renamed in the meantime stays. This
+// package looks for that one in sysfs by its UUID, and reports it, or that it could not
+// look, alongside the activation's own error. It removes nothing: the error names the
+// device. A target that never got a table can be missing in sysfs, and in the error; it
+// carries no plaintext.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
 		release:  (*containerLock).release,
+		sysfs:    sysfsRoot,
 	})
 }
 
 // openSteps are the steps of Open that need device-mapper, or that cannot be
-// made to fail from outside. They are a parameter so tests can supply their own.
+// made to fail from outside, and the root of the sysfs that describes what they make.
+// They are a parameter so tests can supply their own.
 type openSteps struct {
 	activate func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
 	release  func(l *containerLock) error
+	sysfs    string
 }
 
 // openMapping is Open with its steps given.
@@ -199,7 +203,16 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		}
 		defer volumeKey.Destroy()
 
+		header, err := v.Header(ctx)
+		if err != nil {
+			return err
+		}
+		uuid := mappingUUID(header.UUID(), name)
+		before, beforeErr := dmDevices(steps.sysfs)
 		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
+			if left := leftByActivation(steps.sysfs, uuid, before, beforeErr); left != nil {
+				return errors.Join(err, left)
+			}
 			return err
 		}
 		mapped = true
@@ -213,6 +226,39 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		return nil
 	}
 	return err
+}
+
+// leftByActivation returns an error matching dmcrypt.ErrStillLive unless sysfs proves that
+// a failed activation left no device with the UUID it gives its target. before is what
+// sysfs had just before the activation, or beforeErr why that is not known.
+//
+// The header's lock is held from before the first look until after the second. It is a
+// shared one: it keeps the header, and so the UUID, from being rewritten, by programs
+// that take it. It does not exclude another activation of the same container, nor the
+// removal or a rename of any target. The kernel gives a UUID to one target at a time, so a
+// device that was there before is not this activation's, unless it was removed in between
+// and the new one has its number: those two are different directories in sysfs. A device
+// that another activation made in between is reported as well, as nothing tells it from
+// this one's.
+func leftByActivation(sysfs, uuid string, before []dmDevice, beforeErr error) error {
+	after, err := dmDevices(sysfs)
+	if err != nil {
+		return fmt.Errorf("%w: sysfs cannot be searched for a device-mapper device with the UUID %q: %w",
+			dmcrypt.ErrStillLive, uuid, err)
+	}
+	at := slices.IndexFunc(after, func(d dmDevice) bool { return d.uuid == uuid })
+	if at < 0 {
+		return nil
+	}
+	left := after[at]
+	if beforeErr != nil {
+		return fmt.Errorf("%w: the device-mapper device %s, and whether it was there before is not known: %w",
+			dmcrypt.ErrStillLive, left, beforeErr)
+	}
+	if slices.ContainsFunc(before, func(d dmDevice) bool { return d.uuid == uuid && os.SameFile(d.dir, left.dir) }) {
+		return nil
+	}
+	return fmt.Errorf("%w: the device-mapper device %s, which was not there before", dmcrypt.ErrStillLive, left)
 }
 
 // withCheckedVolume runs op on a container whose header has passed
@@ -486,6 +532,13 @@ const (
 	dmKernelNameHead = "dm-"
 )
 
+// mappingUUID returns the UUID go-luks2, like cryptsetup, gives the mapping called name of
+// the container whose header has the UUID header, cut to what the kernel stores.
+func mappingUUID(header, name string) string {
+	uuid := luks2UUIDPrefix + strings.ReplaceAll(header, "-", "") + "-" + name
+	return uuid[:min(len(uuid), longestDMUUID)]
+}
+
 // onlyLayerUnknown reports whether err is what go-luks2 returns when it has removed the
 // mapping and then failed to look for, or to remove, its integrity layer. It returns
 // this kind of error from a close in no other case. Only err itself counts: joined to
@@ -557,6 +610,28 @@ type dmDevice struct {
 	number string // <major>:<minor>
 	name   string
 	uuid   string // empty if it was made without one
+
+	// dir is its directory. The kernel makes another for a later device of the same
+	// number, and os.SameFile tells the two apart.
+	dir os.FileInfo
+}
+
+func (d dmDevice) String() string {
+	return fmt.Sprintf("%s (%s), called %q, with the UUID %q", d.kname, d.number, d.name, d.uuid)
+}
+
+// readDMDevice reads the device-mapper device whose directory in sysfs is dir, or a link
+// to that.
+func readDMDevice(dir string) (dmDevice, error) {
+	device := dmDevice{}
+	info, err := os.Stat(dir)
+	device.dir = info
+	return device, errors.Join(
+		err,
+		readAttribute(filepath.Join(dir, "dev"), &device.number),
+		readAttribute(filepath.Join(dir, "dm", "name"), &device.name),
+		readAttribute(filepath.Join(dir, "dm", "uuid"), &device.uuid),
+	)
 }
 
 // dmDevices returns every device-mapper device in sysfs. A target that never got a
@@ -574,12 +649,8 @@ func dmDevices(sysfs string) ([]dmDevice, error) {
 		if !strings.HasPrefix(entry.Name(), dmKernelNameHead) {
 			continue
 		}
-		device := dmDevice{kname: entry.Name()}
-		err := errors.Join(
-			readAttribute(filepath.Join(dir, "dev"), &device.number),
-			readAttribute(filepath.Join(dir, "dm", "name"), &device.name),
-			readAttribute(filepath.Join(dir, "dm", "uuid"), &device.uuid),
-		)
+		device, err := readDMDevice(dir)
+		device.kname = entry.Name()
 		if err == nil {
 			devices = append(devices, device)
 			continue

@@ -290,32 +290,6 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 	}
 }
 
-// ownMappingUUID returns the device-mapper UUID go-luks2, like cryptsetup, gives a
-// mapping called name over the container on device, cut to what the kernel stores.
-func ownMappingUUID(device, name string) (string, error) {
-	const longest = 128
-	var uuid string
-	err := withVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
-		header, err := v.Header(context.Background())
-		if err != nil {
-			return err
-		}
-		uuid = "CRYPT-LUKS2-" + strings.ReplaceAll(header.UUID(), "-", "") + "-" + name
-		return nil
-	})
-	return uuid[:min(len(uuid), longest)], err
-}
-
-// requireOwnUUID is ownMappingUUID for a test that cannot go on without it.
-func requireOwnUUID(t *testing.T, device, name string) string {
-	t.Helper()
-	uuid, err := ownMappingUUID(device, name)
-	if err != nil {
-		t.Fatalf("ownMappingUUID: %v", err)
-	}
-	return uuid
-}
-
 // removeTarget removes the target whose device-mapper UUID is uuid, whatever its
 // name, and reports whether there was one. The kernel finds and removes it in one
 // call, so no other target can be removed in its place: a removal by name would
