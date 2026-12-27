@@ -65,9 +65,6 @@ var errNilKey = errors.New("luks: no key enclave was given")
 var errIntegrity = fmt.Errorf("the LUKS container uses dm-integrity, which this library does not support: %w",
 	luks2.ErrUnsupported)
 
-// errNoUUID is why device-mapper cannot be asked for a target that was made without one.
-var errNoUUID = errors.New("it has no UUID to ask device-mapper for")
-
 // lentKey is the caller's key as go-luks2 gets it, which is only ever through one:
 // go-luks2 completes a *luks2.Error it returns with its own operation and path, in
 // place, and one the key returned is the caller's. The caller can return it to
@@ -578,7 +575,9 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // renamed the mapping. So after a success, and after dmcrypt.ErrNotActive, this package
 // asks device-mapper for the UUID of the device it found under name at first, and returns
 // an error matching dmcrypt.ErrStillLive when something has it, or when there is no answer.
-// A device without a UUID cannot be asked for, so its close returns that error too. The
+// This package makes no mapping without a UUID, and such a one could not be asked for, so
+// Close refuses it after the first look, with an error of the kind luks2.ErrInvalidArgument
+// that matches neither dmcrypt.ErrNotActive nor dmcrypt.ErrStillLive, and leaves it. The
 // first look is tried again while the mapping is busy, for as long as go-luks2 tries its
 // own. When it finds nothing, or fails, Close removes nothing and returns that look's
 // error: one that matches dmcrypt.ErrNotActive when there is no mapping called name.
@@ -614,6 +613,12 @@ func closeMapping(ctx context.Context, name string, steps closeSteps) error {
 	target, err := lookupWhileBusy(ctx, name, steps)
 	if err != nil {
 		return err // there is nothing to ask for afterwards, so nothing is removed
+	}
+	if target.UUID == "" {
+		// Nothing could show afterwards that it is gone: device-mapper finds nothing by an
+		// empty UUID.
+		return &dmcrypt.Error{Op: "Deactivate", Kind: luks2.ErrInvalidArgument,
+			Detail: fmt.Sprintf("the mapping %q has no UUID, so it is not one of this library's and was left as it is", name)}
 	}
 	plain := isPlain(steps.sysfs, target)
 	err = steps.deactivate(ctx, name)
@@ -652,11 +657,7 @@ func lookupWhileBusy(ctx context.Context, name string, steps closeSteps) (*dmcry
 // sysfs: a container can hide single devices there. What has the UUID can also be a new
 // mapping of the same container under the same name: the plaintext is live then too.
 func stillLive(steps closeSteps, target *dmcrypt.Mapping) error {
-	var left *unix.DmIoctl
-	err := errNoUUID // the kernel finds nothing by an empty one, whatever there is
-	if target.UUID != "" {
-		left, err = steps.status(target.UUID)
-	}
+	left, err := steps.status(target.UUID)
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: whether the device-mapper device %s with the UUID %q is still there is not known: %w",

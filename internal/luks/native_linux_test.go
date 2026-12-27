@@ -2153,18 +2153,27 @@ func TestCloseWaitsOutABusyLookup(t *testing.T) {
 	}
 }
 
-// Device-mapper finds nothing by an empty UUID, whatever it has.
-func TestCloseOfATargetWithoutAUUIDProvesNothing(t *testing.T) {
+// This package makes no mapping without a UUID, and device-mapper finds nothing by an
+// empty one, so nothing could show that it is gone after a removal.
+func TestCloseLeavesATargetWithoutAUUID(t *testing.T) {
 	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol"}
 	mapper := hostMapper{root: newSysfs(t, target)}
 	err := closeMapping(context.Background(), target.name, closeSteps{
-		sysfs:      mapper.root,
-		status:     mapper.status,
-		lookup:     mapper.lookup,
-		deactivate: func(context.Context, string) error { target.hide(t, mapper.root); return nil },
+		sysfs:  mapper.root,
+		status: mapper.status,
+		lookup: mapper.lookup,
+		deactivate: func(context.Context, string) error {
+			t.Error("the target was removed")
+			return nil
+		},
 	})
-	if !errors.Is(err, dmcrypt.ErrStillLive) {
-		t.Errorf("closeMapping = %v, want an error that matches ErrStillLive", err)
+	var refusal *dmcrypt.Error
+	if !errors.As(err, &refusal) || refusal.Kind != luks2.ErrInvalidArgument { //nolint:errorlint // the kind itself
+		t.Errorf("closeMapping = %v, want a *dmcrypt.Error of the kind ErrInvalidArgument", err)
+	}
+	if err == nil || errors.Is(err, dmcrypt.ErrNotActive) || errors.Is(err, dmcrypt.ErrStillLive) ||
+		!strings.Contains(err.Error(), `"bs-vg_vol" has no UUID`) {
+		t.Errorf("closeMapping = %v, want it to say that the mapping has no UUID, and match neither ErrNotActive nor ErrStillLive", err)
 	}
 }
 
