@@ -219,7 +219,13 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		uuid := mappingUUID(header.UUID(), name)
 		_, before, err := findTarget(steps, uuid)
 		if err != nil {
-			return err // the activation needs the same answers, and has made nothing yet
+			// The activation needs the same answers, and has made nothing yet. Its own look
+			// fails like this, with EPERM and EACCES of the kind dmcrypt.ErrPermissionDenied.
+			kind := luks2.ErrIO
+			if errors.Is(err, os.ErrPermission) {
+				kind = dmcrypt.ErrPermissionDenied
+			}
+			return &dmcrypt.Error{Op: "Activate", Kind: kind, Detail: "inspect the device-mapper target with the UUID " + uuid, Err: err}
 		}
 		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
 			if errors.Is(err, dmcrypt.ErrActive) {
