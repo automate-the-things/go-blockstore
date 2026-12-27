@@ -17,182 +17,113 @@ package luks
 import (
 	"errors"
 	"fmt"
-	"io/fs"
-	"net"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
-// devHostLacks says what a host lacks for the files of a device-mapper target in /dev to
-// go when the kernel removes the target, or nothing when it has it all. mountinfo is the
-// text of /proc/self/mountinfo, and root the directory that udev's paths are read under:
-// "/" on the host.
+// devProbe is what probeDevTidying does on a host, with a device-mapper target of its own.
+type devProbe struct {
+	// create makes the target the way go-luks2 makes its own, and returns its device
+	// number. When it fails it leaves nothing of the target.
+	create func() (uint64, error)
+	// appeared says whether the target's node and its link in /dev/mapper lead to number.
+	appeared func(number uint64) bool
+	// remove removes the target by its UUID and says whether there was one; it fails,
+	// naming them, when files of the target stay in /dev.
+	remove   func() (bool, error)
+	patience time.Duration // how long the files may take to appear
+	interval time.Duration // how often to look meanwhile
+}
+
+// probeDevTidying says whether this host gives a target its files in /dev and takes them
+// away again when the kernel removes the target, by seeing it happen to a small target of
+// its own. It removes that target whatever happens.
 //
-// That is enough because of what goes in /dev for a target: /dev/dm-<minor>, and the link
-// /dev/mapper/<name>. On devtmpfs the kernel makes the node and removes it with the target,
-// and udev with device-mapper's rules makes the link and removes it on the kernel's removal
-// event. go-luks2 makes either itself only when the link has not appeared within its wait,
-// and then only go-luks2's own removal would remove them again. A host where something
-// else covers /dev, or where udev or its rules are missing, keeps what go-luks2 makes after
-// a removal by the kernel, and a minor used again later gives those paths to an unrelated
-// device.
-//
-// udev runs when its control socket takes a connection: a socket that a dead daemon left
-// refuses one. Where systemd holds the socket, systemd takes it and starts udev for it.
-// The rules udev uses are the 10-dm.rules it finds first in its order of directories, as
-// a file of that name hides the others; they count only as a regular file with content,
-// since a link to /dev/null masks them, and an empty file has none.
-func devHostLacks(mountinfo, root string) string {
-	var lacks []string
-	if fs := devFilesystem(mountinfo); fs != "devtmpfs" {
-		lacks = append(lacks, fmt.Sprintf("/dev is not devtmpfs (it is %q), so the kernel does not remove /dev/dm-<minor>", fs))
-	}
-	if err := udevAnswers(root); err != nil {
-		lacks = append(lacks, fmt.Sprintf("udev does not answer on /run/udev/control (%v), so nothing removes /dev/mapper/<name>", err))
-	} else if lack := dmRulesLack(root); lack != "" {
-		lacks = append(lacks, lack+", so udev does not remove /dev/mapper/<name>")
-	}
-	return strings.Join(lacks, "; ")
-}
-
-// udevRulesDirs are udev's directories of rules, the first one first: a file in one hides
-// the files of the same name in those after it.
-var udevRulesDirs = []string{"/etc/udev/rules.d", "/run/udev/rules.d", "/usr/local/lib/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d"}
-
-// udevAnswers connects to udev's control socket under root, and hangs up.
-func udevAnswers(root string) error {
-	conn, err := net.Dial("unixpacket", filepath.Join(root, "run", "udev", "control"))
+// What goes in /dev for a target is /dev/dm-<minor>, and the link /dev/mapper/<name>. udev
+// with device-mapper's rules makes the link on the target's activation, and the kernel or
+// udev the node. go-luks2 makes either itself only when the link has not appeared within its
+// wait, and then only go-luks2's own removal removes them again: a host that does not make
+// them keeps what go-luks2 made after a removal by the kernel, and a minor used again later
+// gives those paths to an unrelated device. Whether the rules in force do that is not read
+// from them; the probe's target shows it.
+func probeDevTidying(p devProbe) (err error) {
+	number, err := p.create()
 	if err != nil {
-		return err
+		return fmt.Errorf("making a device-mapper target of its own: %w", err)
 	}
-	return conn.Close()
-}
-
-// dmRulesLack says what is wrong with the 10-dm.rules that udev under root uses, or
-// nothing when it is a regular file with content.
-func dmRulesLack(root string) string {
-	for _, dir := range udevRulesDirs {
-		path := filepath.Join(dir, "10-dm.rules")
-		info, err := os.Lstat(filepath.Join(root, path))
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			continue
-		case err != nil:
-			return fmt.Sprintf("the 10-dm.rules that udev uses cannot be read (%v)", err)
-		case !info.Mode().IsRegular():
-			return fmt.Sprintf("the 10-dm.rules that udev uses, %s, is not a regular file (a link to /dev/null masks it)", path)
-		case info.Size() == 0:
-			return fmt.Sprintf("the 10-dm.rules that udev uses, %s, is empty", path)
+	removed := false
+	defer func() {
+		if !removed {
+			if _, cleanup := p.remove(); cleanup != nil {
+				err = errors.Join(err, fmt.Errorf("removing the probe's target: %w", cleanup))
+			}
 		}
-		return ""
-	}
-	return "udev has no 10-dm.rules in " + strings.Join(udevRulesDirs, ", ")
-}
+	}()
 
-// devFilesystem returns the type of the filesystem mounted last on /dev in mountinfo,
-// the one a path under it reaches, or nothing.
-func devFilesystem(mountinfo string) string {
-	fs := ""
-	for line := range strings.Lines(mountinfo) {
-		fields := strings.Fields(line)
-		sep := slices.Index(fields, "-")
-		if len(fields) > 4 && fields[4] == "/dev" && sep > 4 && sep+1 < len(fields) {
-			fs = fields[sep+1]
+	for deadline := time.Now().Add(p.patience); !p.appeared(number); time.Sleep(p.interval) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("a device-mapper target made the way go-luks2 makes its own did not get both its node and its "+
+				"link in /dev/mapper within %v, so udev with device-mapper's rules does not make them here: go-luks2 would "+
+				"make them itself, and they would stay after a removal by the kernel", p.patience)
 		}
 	}
-	return fs
+
+	removed = true
+	there, err := p.remove()
+	switch {
+	case err != nil:
+		return fmt.Errorf("a device-mapper target was removed by the kernel, and its files stayed in /dev: %w", err)
+	case !there:
+		return errors.New("the probe's device-mapper target was gone before it was removed, so this host's /dev was not seen tidied")
+	}
+	return nil
 }
 
-// newUdevRoot returns a directory with udev's control socket under it, answering when
-// answers, and left by a closed listener otherwise.
-func newUdevRoot(t *testing.T, answers bool) string {
-	t.Helper()
-	root, err := os.MkdirTemp("", "udev") // short: a socket's path has at most 107 bytes
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	if err = os.MkdirAll(filepath.Join(root, "run", "udev"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: filepath.Join(root, "run", "udev", "control"), Net: "unixpacket"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener.SetUnlinkOnClose(false)
-	if answers {
-		t.Cleanup(func() { _ = listener.Close() })
-	} else if err = listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return root
-}
-
-// placeRules makes path under root: a link to /dev/null when masked, else a file with content.
-func placeRules(t *testing.T, root, path, content string, masked bool) {
-	t.Helper()
-	full := filepath.Join(root, path)
-	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if masked {
-		if err := os.Symlink("/dev/null", full); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDevHostLacks(t *testing.T) {
-	const (
-		devtmpfs = "22 1 0:5 / /dev rw,nosuid shared:2 - devtmpfs udev rw,size=8g\n"
-		tmpfsDev = "40 22 0:40 / /dev rw,nosuid - tmpfs tmpfs rw\n"
-		rootfs   = "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
-		dash     = "23 22 0:6 / /dev/pts rw - devpts devpts rw\n"
-		rules    = `SUBSYSTEM!="block", GOTO="dm_end"` + "\n"
-		etc      = "/etc/udev/rules.d/10-dm.rules"
-		usr      = "/usr/lib/udev/rules.d/10-dm.rules"
-	)
-	good := func(t *testing.T, root string) { placeRules(t, root, usr, rules, false) }
+func TestProbeDevTidying(t *testing.T) {
+	const number = 252<<8 | 7
+	errCreate := errors.New("device-mapper refused")
+	errLeft := errors.New("these files of it are left: /dev/mapper/bs-bsit1x0_probe")
 	for name, tc := range map[string]struct {
-		mountinfo string
-		dead      bool // udev's socket refuses
-		place     func(t *testing.T, root string)
-		want      string // part of the answer; "" for none
+		create  error
+		appears int   // the look at which the files are there; 0 for never
+		there   bool  // what the removal finds
+		remove  error // what the removal fails with
+		removes int   // how often the target is to be removed
+		want    string
 	}{
-		"devtmpfs, udev and its rules":     {mountinfo: rootfs + devtmpfs + dash, place: good},
-		"a socket that a dead udev left":   {mountinfo: rootfs + devtmpfs, dead: true, place: good, want: "udev does not answer"},
-		"udev without device-mapper rules": {mountinfo: rootfs + devtmpfs, want: "no 10-dm.rules"},
-		"rules masked in /etc, good in /usr/lib": {mountinfo: rootfs + devtmpfs, place: func(t *testing.T, root string) {
-			good(t, root)
-			placeRules(t, root, etc, "", true)
-		}, want: etc + ", is not a regular file"},
-		"empty rules": {mountinfo: rootfs + devtmpfs, place: func(t *testing.T, root string) {
-			placeRules(t, root, usr, "", false)
-		}, want: usr + ", is empty"},
-		"rules in /etc, before an empty file in /usr/lib": {mountinfo: rootfs + devtmpfs, place: func(t *testing.T, root string) {
-			placeRules(t, root, usr, "", false)
-			placeRules(t, root, etc, rules, false)
-		}},
-		"/dev is not devtmpfs":        {mountinfo: rootfs + tmpfsDev, place: good, want: "devtmpfs"},
-		"devtmpfs covered by a tmpfs": {mountinfo: rootfs + devtmpfs + tmpfsDev, place: good, want: "tmpfs"},
-		"no /dev mount":               {mountinfo: rootfs, place: good, want: "devtmpfs"},
-		"only /dev/pts":               {mountinfo: rootfs + dash, place: good, want: "devtmpfs"},
+		"its files come and go":            {appears: 1, there: true, removes: 1},
+		"its files come after a while":     {appears: 4, there: true, removes: 1},
+		"no target can be made":            {create: errCreate, want: errCreate.Error()},
+		"its files never come":             {there: true, removes: 1, want: "did not get both its node and its link"},
+		"its files stay after its removal": {appears: 1, there: true, remove: errLeft, removes: 1, want: errLeft.Error()},
+		"it is gone before its removal":    {appears: 1, removes: 1, want: "gone before it was removed"},
+		"it cannot be removed after its files never came": {there: true, remove: errLeft, removes: 1,
+			want: "removing the probe's target: " + errLeft.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			root := newUdevRoot(t, !tc.dead)
-			if tc.place != nil {
-				tc.place(t, root)
+			looks, removes := 0, 0
+			err := probeDevTidying(devProbe{
+				create: func() (uint64, error) { return number, tc.create },
+				appeared: func(got uint64) bool {
+					if got != number {
+						t.Errorf("the files were looked for with the number %d, want %d", got, number)
+					}
+					looks++
+					return tc.appears > 0 && looks >= tc.appears
+				},
+				remove: func() (bool, error) {
+					removes++
+					return tc.there, tc.remove
+				},
+				patience: 20 * time.Millisecond,
+				interval: time.Millisecond,
+			})
+			if removes != tc.removes {
+				t.Errorf("the target was removed %d times, want %d", removes, tc.removes)
 			}
-			got := devHostLacks(tc.mountinfo, root)
-			if (got != "") != (tc.want != "") || !strings.Contains(got, tc.want) {
-				t.Errorf("devHostLacks = %q, want an answer that says %q", got, tc.want)
+			if (err != nil) != (tc.want != "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("probeDevTidying = %v, want an error that says %q", err, tc.want)
 			}
 		})
 	}

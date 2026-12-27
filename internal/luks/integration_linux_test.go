@@ -24,11 +24,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/anatol/devmapper.go"
 	"github.com/jeremyhahn/go-enclave"
 	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
 	"github.com/jeremyhahn/go-luks2/pkg/luks2"
@@ -143,24 +145,57 @@ func newLoopContainer(t *testing.T) loopContainer {
 
 // requireDevTidiedByHost fails the test, before it creates anything, on a host where the
 // files of a target in /dev can stay after removeTarget: whatever makes them there must
-// remove them too. devHostLacks decides, from the mounts and from what is under "/": that
-// /dev is devtmpfs, that udev takes a connection on its control socket, and that the
-// 10-dm.rules udev uses, the first in its order of directories, is a regular file with
-// content.
+// remove them too. probeDevTidying decides by seeing it happen: it makes a small target of
+// its own the way go-luks2 does, with the same requests and the same udev flags (through
+// devmapper.go, which go-luks2 uses), waits for its node and its link in /dev/mapper, and
+// removes it with removeTarget, which fails when a file of it stays. The probe's name is one
+// make integration-clean-local finds when a killed run leaves it.
 //
-// A private /dev would not need this, but in a Go test it would take a mount namespace
-// for the whole process: unshare(CLONE_NEWNS) applies to one thread, the goroutines of a
-// test move between threads, and so the test would have to run again as a child process.
-// Asking the host is simpler, and mounts nothing.
+// A private /dev/mapper would not need this, but udev outside the test's mount namespace
+// would make its links on the host still, go-luks2 inside would wait for a link that never
+// comes there and make its own, and in a Go test the namespace would be the whole process's:
+// unshare(CLONE_NEWNS) applies to one thread, and the goroutines of a test move between
+// threads. The probe mounts nothing.
 func requireDevTidiedByHost(t *testing.T) {
 	t.Helper()
-	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	pid := strconv.Itoa(os.Getpid())
+	name, uuid := "bs-bsit"+pid+"x0_probe", "BSIT-PROBE-"+pid // pkg/local counts from 1
+	err := probeDevTidying(devProbe{
+		create: func() (uint64, error) {
+			if err := devmapper.Create(name, uuid); err != nil {
+				return 0, err
+			}
+			err := errors.Join(
+				devmapper.Load(name, devmapper.ReadOnlyFlag, devmapper.ZeroTable{Length: 1 << 20}),
+				devmapper.Resume(name))
+			var status *unix.DmIoctl
+			if err == nil {
+				status, err = targetStatus(mapperControl, uuid)
+			}
+			if err == nil && status == nil {
+				err = errors.New("device-mapper has no target with the UUID " + uuid + " after making it")
+			}
+			if err != nil {
+				_, removal := removeTarget(uuid, name)
+				return 0, errors.Join(err, removal)
+			}
+			return status.Dev, nil
+		},
+		appeared: func(number uint64) bool {
+			for _, path := range []string{fmt.Sprintf("/dev/dm-%d", unix.Minor(number)), mapperPath(name)} {
+				if leadsTo, err := blockDeviceNumber(path); err != nil || leadsTo != number {
+					return false
+				}
+			}
+			return true
+		},
+		remove:   func() (bool, error) { return removeTarget(uuid, name) },
+		patience: 10 * time.Second, // more than go-luks2's own wait
+		interval: 50 * time.Millisecond,
+	})
 	if err != nil {
-		t.Fatalf("reading the mounts, to see what removes a target's files in /dev: %v", err)
-	}
-	if lacks := devHostLacks(string(mountinfo), "/"); lacks != "" {
 		t.Fatalf("this host cannot run the test: the files of a removed target would stay in /dev, "+
-			"where a minor used again leads them to another device: %s", lacks)
+			"where a minor used again leads them to another device: %v", err)
 	}
 }
 
