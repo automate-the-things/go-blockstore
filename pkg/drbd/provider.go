@@ -1252,7 +1252,7 @@ func (p *Provider) Unmount(ctx context.Context, volID, target string) error {
 	}
 
 	if err := p.mounter.Unmount(ctx, target); err != nil {
-		return fmt.Errorf("unmounting %q: %w", target, err)
+		return &DeviceError{Op: opUnmount, Target: target, Err: err}
 	}
 	return nil
 }
