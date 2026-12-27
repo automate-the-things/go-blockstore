@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 
 	enclave "github.com/jeremyhahn/go-enclave"
 
@@ -70,29 +71,29 @@ func FileSecretProvider(path string) SecretProvider {
 	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		f, err := os.Open(path) // #nosec G304 -- path is operator configuration, not caller input
 		if err != nil {
-			return nil, fmt.Errorf("reading the replication secret file: %w", err)
+			return nil, &SecretError{Op: opSecretRead, Err: err}
 		}
 		defer func() { _ = f.Close() }()
 
 		info, err := f.Stat()
 		if err != nil {
-			return nil, fmt.Errorf("sizing the replication secret file: %w", err)
+			return nil, &SecretError{Op: opSecretSize, Err: err}
 		}
 		size := info.Size()
 		if size <= 0 {
-			return nil, errors.New("the replication secret file is empty")
+			return nil, &SecretError{Op: opSecretSize, Size: size, Limit: maxSecretFileBytes}
 		}
 		if size > maxSecretFileBytes {
-			return nil, fmt.Errorf("the replication secret file is %d bytes, over the %d-byte limit", size, maxSecretFileBytes)
+			return nil, &SecretError{Op: opSecretSize, Size: size, Limit: maxSecretFileBytes}
 		}
 
 		enc, err := enclave.NewMemorySized(int(size))
 		if err != nil {
-			return nil, fmt.Errorf("locking memory for the replication secret: %w", err)
+			return nil, &SecretError{Op: opSecretLock, Size: size, Err: err}
 		}
 		if err := enc.WithBytes(func(buf []byte) error {
 			if _, readErr := io.ReadFull(f, buf); readErr != nil {
-				return fmt.Errorf("reading the replication secret file: %w", readErr)
+				return &SecretError{Op: opSecretRead, Size: size, Err: readErr}
 			}
 			return nil
 		}); err != nil {
@@ -108,26 +109,38 @@ const maxSecretFileBytes = 4096
 // maxSharedSecretBytes is DRBD's limit on a shared secret.
 const maxSharedSecretBytes = 64
 
+// argSharedSecret names the secret in an ArgumentError.
+const argSharedSecret = "replication secret" // #nosec G101 -- the name of the argument, not a credential
+
 // validateSharedSecret allows printable ASCII without space, quote or backslash, within DRBD's length limit, so the secret cannot leave its quotes.
 func validateSharedSecret(secret []byte) error {
 	if len(secret) == 0 {
-		return fmt.Errorf("%w: the replication secret is empty", common.ErrInvalidArgument)
+		return &common.ArgumentError{Name: argSharedSecret, Reason: "the replication secret is empty"}
 	}
 	if len(secret) > maxSharedSecretBytes {
-		return fmt.Errorf("%w: the replication secret is %d bytes, over DRBD's %d-byte limit",
-			common.ErrInvalidArgument, len(secret), maxSharedSecretBytes)
+		return &common.ArgumentError{
+			Name: argSharedSecret,
+			Reason: "the replication secret is " + strconv.Itoa(len(secret)) + " bytes, over DRBD's " +
+				strconv.Itoa(maxSharedSecretBytes) + "-byte limit",
+		}
 	}
 	for i, b := range secret {
 		switch {
 		case b == '"' || b == '\\':
-			return fmt.Errorf("%w: the replication secret contains %q at byte %d, which would end or escape the quoted string it is written into",
-				common.ErrInvalidArgument, string(b), i)
+			return &common.ArgumentError{
+				Name: argSharedSecret,
+				Reason: fmt.Sprintf("the replication secret contains %q at byte %d, which would end or escape the quoted string it is written into",
+					string(b), i),
+			}
 		case b < 0x21 || b > 0x7e:
 			// Everything outside printable ASCII, space included. A space is
 			// legal inside the quotes but invites a secret whose leading or
 			// trailing whitespace nobody can see in a config file.
-			return fmt.Errorf("%w: the replication secret contains a byte outside printable ASCII (%#02x at byte %d); it is written into a text configuration file drbdadm parses",
-				common.ErrInvalidArgument, b, i)
+			return &common.ArgumentError{
+				Name: argSharedSecret,
+				Reason: fmt.Sprintf("the replication secret contains a byte outside printable ASCII (%#02x at byte %d); it is written into a text configuration file drbdadm parses",
+					b, i),
+			}
 		}
 	}
 	return nil
@@ -154,10 +167,10 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 
 	enc, err := p.secrets(ctx, resource)
 	if err != nil {
-		return fmt.Errorf("obtaining the replication secret for %q: %w", resource, err)
+		return &SecretError{Op: opSecretObtain, Resource: resource, Err: err}
 	}
 	if enc == nil {
-		return fmt.Errorf("the secret provider returned no secret for %q", resource)
+		return &SecretError{Op: opSecretObtain, Resource: resource}
 	}
 
 	borrowErr := enc.WithBytes(func(buf []byte) error {
@@ -166,7 +179,7 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 			return err
 		}
 		if _, writeErr := w.Write(secret); writeErr != nil {
-			return fmt.Errorf("writing the replication secret for %q: %w", resource, writeErr)
+			return &SecretError{Op: opSecretWrite, Resource: resource, Err: writeErr}
 		}
 		return nil
 	})

@@ -53,10 +53,10 @@ type Controller struct {
 // configuration that could not hold a lease safely.
 func New(provider common.ReplicatedProvider, coord common.Coordinator, cfg Config) (*Controller, error) {
 	if provider == nil {
-		return nil, fmt.Errorf("%w: a common.ReplicatedProvider is required", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "provider", Reason: "a common.ReplicatedProvider is required"}
 	}
 	if coord == nil {
-		return nil, fmt.Errorf("%w: a common.Coordinator is required", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "coord", Reason: "a common.Coordinator is required"}
 	}
 	cfg = cfg.withDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -552,15 +552,20 @@ func (c *Controller) wait(ctx context.Context, d time.Duration) bool {
 // validateVolumeID rejects separators and control characters, since the id is appended to Config.KeyPrefix.
 func validateVolumeID(volID string) error {
 	if volID == "" {
-		return fmt.Errorf("%w: volume id is empty", common.ErrInvalidArgument)
+		return &common.ArgumentError{Name: "volume id", Reason: "volume id is empty"}
 	}
 	if strings.ContainsRune(volID, '/') {
-		return fmt.Errorf("%w: volume id %q contains %q, which would place its lease key outside the configured prefix",
-			common.ErrInvalidArgument, volID, "/")
+		return &common.ArgumentError{
+			Name:   "volume id",
+			Reason: fmt.Sprintf("volume id %q contains %q, which would place its lease key outside the configured prefix", volID, "/"),
+		}
 	}
 	for _, r := range volID {
 		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: volume id %q contains the control character %U", common.ErrInvalidArgument, volID, r)
+			return &common.ArgumentError{
+				Name:   "volume id",
+				Reason: fmt.Sprintf("volume id %q contains the control character %U", volID, r),
+			}
 		}
 	}
 	return nil
