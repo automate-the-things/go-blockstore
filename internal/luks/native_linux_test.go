@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -101,7 +102,7 @@ func newFastContainerFile(t *testing.T) string {
 		t.Fatalf("creating the backing file: %v", err)
 	}
 	ctx := context.Background()
-	err := withVolume(ctx, path, func(v *luks2.Volume) error {
+	err := withVolume(ctx, path, readWrite, func(v *luks2.Volume) error {
 		return v.Format(ctx, luksTestPassphrase(t), luks2.FormatParams{
 			Cipher:     cipher + "-" + cipherMode,
 			KeySize:    keySizeBits,
@@ -359,13 +360,13 @@ func TestCheckedVolumeStaysLockedUntilTheOperationReturns(t *testing.T) {
 	for name, want := range map[string]error{"success": nil, "failure": errOp} {
 		t.Run(name, func(t *testing.T) {
 			ran := false
-			err := withCheckedVolume(context.Background(), device, func(*luks2.Volume) error {
+			err := withCheckedVolume(context.Background(), device, readOnly, func(*luks2.Volume) error {
 				ran = true
 				if tryExclusive(t, device) {
 					t.Error("a writer could lock the container between the header check and the unlock")
 				}
 				return want
-			}, luks2.WithReadOnly())
+			})
 			if !ran || !errors.Is(err, want) {
 				t.Errorf("withCheckedVolume = %v (operation ran: %v), want %v", err, ran, want)
 			}
@@ -559,12 +560,12 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 func TestOtherOperationsReportAFailedCleanup(t *testing.T) {
 	device := newFastContainerFile(t)
 	errRelease := errors.New("the release failed")
-	err := withLockedVolume(context.Background(), device, func(l *containerLock) error {
+	err := withLockedVolume(context.Background(), device, readOnly, func(l *containerLock) error {
 		return errors.Join(errRelease, l.release())
 	}, func(v *luks2.Volume) error {
 		closeBehindItsOwner(t, device, v.Path())
 		return nil
-	}, luks2.WithReadOnly())
+	})
 	for _, want := range []error{errRelease, unix.EBADF} {
 		if !errors.Is(err, want) {
 			t.Errorf("withLockedVolume = %v, want it to match %v", err, want)
@@ -605,69 +606,174 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 		}
 	}
 
-	// The failures no test host can produce, joined and nested, and more than
-	// one of a type.
+	// The failures no test host can produce, joined and nested, and more than one
+	// of a type. The error is to be the one go-luks2 would have made for device.
 	t.Run("every type in the tree", func(t *testing.T) {
-		const other = "/dev/other"
+		tree := func(path, descriptor string) error {
+			read := &os.PathError{Op: "read", Path: path, Err: unix.EIO}
+			first := &luks2.Error{
+				Path: path, Kind: luks2.ErrIO, Detail: "could not lock " + path,
+				Err: &luks2.FIPSMigrationError{Device: path, Err: &dmcrypt.KeyringError{Op: "add", Kind: dmcrypt.ErrKeyringFailed, Err: read}},
+			}
+			second := &luks2.Error{
+				Path: path, Kind: luks2.ErrIO, Detail: "/dev/other",
+				Err: &luks2.LockTimeoutError{Path: path, Err: unix.EWOULDBLOCK},
+			}
+			foreign := &luks2.Error{
+				Path: "/dev/other", Kind: luks2.ErrIO, Detail: "beside " + descriptor + "1",
+				Err: &luks2.FIPSImportRequiredError{Device: path},
+			}
+			return errors.Join(first, fmt.Errorf("wrapped: %w", errors.Join(second, foreign)))
+		}
 		var descriptor string
-		var fields map[string]*string
-		var tree func() error
-		err := withCheckedVolume(context.Background(), device, func(v *luks2.Volume) error {
+		var original error
+		err := withCheckedVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
 			descriptor = v.Path()
-			read := &os.PathError{Op: "read", Path: descriptor, Err: unix.EIO}
-			fips := &luks2.FIPSImportRequiredError{Device: descriptor}
-			migration := &luks2.FIPSMigrationError{Device: descriptor, Err: read}
-			timeout := &luks2.LockTimeoutError{Path: descriptor, Err: unix.EWOULDBLOCK}
-			first := &luks2.Error{Path: descriptor, Kind: luks2.ErrIO, Detail: "could not lock " + descriptor, Err: migration}
-			second := &luks2.Error{Path: descriptor, Kind: luks2.ErrIO, Detail: other, Err: timeout}
-			foreign := &luks2.Error{Path: other, Kind: luks2.ErrIO, Detail: "beside " + descriptor + "1", Err: fips}
-			fields = map[string]*string{
-				"PathError.Path":                 &read.Path,
-				"FIPSImportRequiredError.Device": &fips.Device,
-				"FIPSMigrationError.Device":      &migration.Device,
-				"LockTimeoutError.Path":          &timeout.Path,
-				"the first Error.Path":           &first.Path,
-				"the second Error.Path":          &second.Path,
-				"another device's Error.Path":    &foreign.Path,
-				"the first Error.Detail":         &first.Detail,
-				"the second Error.Detail":        &second.Detail,
-				"another descriptor's Detail":    &foreign.Detail,
-			}
-			tree = func() error {
-				return errors.Join(first, fmt.Errorf("wrapped: %w", errors.Join(second, foreign)))
-			}
-			return tree()
-		}, luks2.WithReadOnly())
+			original = tree(descriptor, descriptor)
+			return original
+		})
 
-		want := map[string]string{
-			"another device's Error.Path": other,
-			"the first Error.Detail":      "could not lock " + device,
-			"the second Error.Detail":     other,
-			"another descriptor's Detail": "beside " + descriptor + "1",
+		want := tree(device, descriptor)
+		if got, wanted := pathsIn(err), pathsIn(want); !slices.Equal(got, wanted) || len(got) != 7 {
+			t.Errorf("the errors name\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wanted, "\n"))
 		}
-		for name, field := range fields {
-			wanted, ok := want[name]
-			if !ok {
-				wanted = device
-			}
-			if *field != wanted {
-				t.Errorf("%s = %q, want %q", name, *field, wanted)
-			}
-		}
-		var fips *luks2.FIPSImportRequiredError
-		if !errors.As(err, &fips) || fips.Device != device {
-			t.Errorf("withCheckedVolume = %v, want a FIPSImportRequiredError for %s", err, device)
-		}
-		for _, wanted := range []error{luks2.ErrIO, unix.EIO, unix.EWOULDBLOCK} {
-			if !errors.Is(err, wanted) {
-				t.Errorf("withCheckedVolume = %v, want it to match %v", err, wanted)
-			}
-		}
-		// fmt.Errorf's wrapper keeps the text it was made with. Made again from
-		// the corrected fields, the tree has the text a caller is to see.
-		if got, wanted := err.Error(), device+": "+tree().Error(); got != wanted {
+		if got, wanted := err.Error(), device+": "+want.Error(); got != wanted {
 			t.Errorf("the message is\n%s\nwant\n%s", got, wanted)
 		}
+		if got, wanted := pathsIn(original), pathsIn(tree(descriptor, descriptor)); !slices.Equal(got, wanted) {
+			t.Errorf("the original errors now name\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wanted, "\n"))
+		}
+
+		var read *os.PathError
+		var timeout *luks2.LockTimeoutError
+		var fips *luks2.FIPSImportRequiredError
+		var migration *luks2.FIPSMigrationError
+		var keyring *dmcrypt.KeyringError
+		for name, found := range map[string]bool{
+			"PathError":               errors.As(err, &read) && read.Path == device,
+			"LockTimeoutError":        errors.As(err, &timeout) && timeout.Path == device,
+			"FIPSImportRequiredError": errors.As(err, &fips) && fips.Device == device,
+			"FIPSMigrationError":      errors.As(err, &migration) && migration.Device == device,
+			"KeyringError":            errors.As(err, &keyring),
+		} {
+			if !found {
+				t.Errorf("errors.As finds no *%s for %s in %v", name, device, err)
+			}
+		}
+		for _, wanted := range []error{
+			original, luks2.ErrIO, luks2.ErrFIPSMigration, luks2.ErrFIPSImportRequired, luks2.ErrLockContended,
+			unix.EIO, os.ErrDeadlineExceeded, unix.EWOULDBLOCK,
+		} {
+			if got, want := errors.Is(err, wanted), errors.Is(original, wanted); got != want {
+				t.Errorf("errors.Is(err, %v) = %v, want %v", wanted, got, want)
+			}
+		}
+	})
+}
+
+// pathsIn lists the type of every error under err that has a field for a path,
+// with that field, in the order errors.As visits them.
+func pathsIn(err error) []string {
+	node := err
+	if translated, ok := err.(*deviceError); ok { //nolint:errorlint // every error is visited
+		node = translated.renamed
+	}
+	var paths []string
+	switch e := node.(type) { //nolint:errorlint // see above
+	case *luks2.Error:
+		paths = append(paths, fmt.Sprintf("%T %s %s", e, e.Path, e.Detail))
+	case *luks2.FIPSImportRequiredError:
+		paths = append(paths, fmt.Sprintf("%T %s", e, e.Device))
+	case *luks2.FIPSMigrationError:
+		paths = append(paths, fmt.Sprintf("%T %s", e, e.Device))
+	case *luks2.LockTimeoutError:
+		paths = append(paths, fmt.Sprintf("%T %s", e, e.Path))
+	case *os.PathError:
+		paths = append(paths, fmt.Sprintf("%T %s", e, e.Path))
+	}
+	switch e := err.(type) { //nolint:errorlint // see above
+	case interface{ Unwrap() error }:
+		paths = append(paths, pathsIn(e.Unwrap())...)
+	case interface{ Unwrap() []error }:
+		for _, wrapped := range e.Unwrap() {
+			paths = append(paths, pathsIn(wrapped)...)
+		}
+	}
+	return paths
+}
+
+// failingKey returns err when its contents are about to be used.
+type failingKey struct {
+	enclave.ByteAccess
+	err error
+}
+
+func (k failingKey) WithBytes(func([]byte) error) error { return k.err }
+
+// TestNativeLeavesTheKeysErrorAlone: an error the key returned is its owner's,
+// who can return it again, and to another operation at the same time. It is
+// given the operation's own descriptor to name, the one path that is translated.
+func TestNativeLeavesTheKeysErrorAlone(t *testing.T) {
+	// fail runs an operation whose key returns cached once ready has returned.
+	fail := func(device string, cached error, ready func(descriptor string)) error {
+		return openMapping(context.Background(), device, "unused", luksTestPassphrase(t), openSteps{
+			activate: func(ctx context.Context, v *luks2.Volume, _ *luks2.Key, _ string) (*dmcrypt.Mapping, error) {
+				ready(v.Path())
+				_, err := v.Unlock(ctx, failingKey{luksTestPassphrase(t), cached})
+				return nil, err
+			},
+			release: (*containerLock).release,
+		})
+	}
+	requireDevice := func(t *testing.T, err error, cached *os.PathError, device string) {
+		t.Helper()
+		if !errors.Is(err, cached) || !errors.Is(err, unix.EIO) {
+			t.Errorf("the operation = %v, want it to match the key's error and EIO", err)
+		}
+		var got *os.PathError
+		if !errors.As(err, &got) || got.Path != device {
+			t.Errorf("the operation = %v with the *os.PathError %v, want one for %s", err, got, device)
+		}
+	}
+
+	t.Run("one operation", func(t *testing.T) {
+		device := newFastContainerFile(t)
+		cached := &os.PathError{Op: "read", Err: unix.EIO}
+		var before os.PathError
+		err := fail(device, cached, func(descriptor string) {
+			cached.Path = descriptor
+			before = *cached
+		})
+		if *cached != before {
+			t.Errorf("the key's error is now %v, want %v", cached, &before)
+		}
+		requireDevice(t, err, cached, device)
+	})
+	t.Run("two operations at a time", func(t *testing.T) {
+		cached := &os.PathError{Op: "read", Err: unix.EIO}
+		var before os.PathError
+		named, both := make(chan struct{}), make(chan struct{})
+		first, second := newFastContainerFile(t), newFastContainerFile(t)
+		results := make(chan error, 1)
+		go func() {
+			results <- fail(second, cached, func(string) {
+				<-named
+				close(both)
+			})
+		}()
+		err := fail(first, cached, func(descriptor string) {
+			cached.Path = descriptor
+			before = *cached
+			close(named)
+			<-both
+		})
+		if other := <-results; !errors.Is(other, cached) {
+			t.Errorf("the second operation = %v, want it to match the key's error", other)
+		}
+		if *cached != before {
+			t.Errorf("the key's error is now %v, want %v", cached, &before)
+		}
+		requireDevice(t, err, cached, first)
 	})
 }
 
@@ -737,19 +843,19 @@ func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
 		"empty path":     {device: "", want: luks2.ErrInvalidArgument},
 	} {
 		t.Run(name, func(t *testing.T) {
-			requireGoLUKS2sRefusal(t, tc.device, tc.want)
+			requireGoLUKS2sRefusal(t, tc.device, tc.want, readOnly, readWrite)
 			requireNoDescriptors(t, dir)
 		})
 	}
 	t.Run("no descriptor to spare", func(t *testing.T) {
 		allowDescriptors(t, 0)
-		requireGoLUKS2sRefusal(t, image, luks2.ErrIO)
+		requireGoLUKS2sRefusal(t, image, luks2.ErrIO, readOnly, readWrite)
 	})
 	// One is enough for luks2.Open. This package finds the device with it and
 	// needs another to read it.
 	t.Run("one descriptor to spare", func(t *testing.T) {
 		allowDescriptors(t, 1)
-		_, _, err := openNode(image)
+		_, _, err := openNode(image, readOnly)
 		requireRefusal(t, "openNode", err, &luks2.Error{
 			Op: "Open", Path: image, Kind: luks2.ErrIO, Detail: "could not open the volume",
 		})
@@ -783,7 +889,7 @@ func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
 		if _, err := os.Stat(hidden); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("stat %s = %v, want it refused, or this test shows nothing", hidden, err)
 		}
-		requireGoLUKS2sRefusal(t, hidden, luks2.ErrInvalidArgument)
+		requireGoLUKS2sRefusal(t, hidden, luks2.ErrInvalidArgument, readOnly, readWrite)
 	})
 	t.Run("file denies reading", func(t *testing.T) {
 		loseFileCapabilities(t)
@@ -793,16 +899,45 @@ func TestNativeRefusesADeviceAsGoLUKS2Does(t *testing.T) {
 		if _, err := os.ReadFile(image); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("reading %s = %v, want it refused, or this test shows nothing", image, err)
 		}
-		requireGoLUKS2sRefusal(t, image, luks2.ErrPermissionDenied)
+		requireGoLUKS2sRefusal(t, image, luks2.ErrPermissionDenied, readOnly, readWrite)
+	})
+	t.Run("file denies writing", func(t *testing.T) {
+		if err := os.Chmod(image, 0o444); err != nil { // #nosec G302 -- see above
+			t.Fatalf("Chmod: %v", err)
+		}
+		loseFileCapabilities(t)
+		requireGoLUKS2sRefusal(t, image, luks2.ErrPermissionDenied, readWrite)
+	})
+	// No test host has a read-only file system or a busy device to offer.
+	t.Run("kinds of a failed open", func(t *testing.T) {
+		for errno, want := range map[unix.Errno]error{
+			unix.EACCES: luks2.ErrPermissionDenied,
+			unix.EPERM:  luks2.ErrPermissionDenied,
+			unix.EBUSY:  luks2.ErrDeviceInUse,
+			unix.EROFS:  luks2.ErrIO,
+			unix.ENXIO:  luks2.ErrIO,
+		} {
+			if got := openFailureKind(&os.PathError{Op: "open", Path: image, Err: errno}); !errors.Is(got, want) {
+				t.Errorf("openFailureKind(%v) = %v, want %v", errno, got, want)
+			}
+		}
 	})
 }
 
-// requireGoLUKS2sRefusal checks that luks2.Open refuses device with want, and
-// that this package's refusals have its type, Kind, Op, Path and errno.
-func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
+// requireGoLUKS2sRefusal checks that luks2.Open refuses device with want in each
+// of modes, and that this package's refusals have its type, Kind, Op, Path and
+// errno.
+func requireGoLUKS2sRefusal(t *testing.T, device string, want error, modes ...access) {
+	t.Helper()
+	for _, mode := range modes {
+		requireGoLUKS2sRefusalIn(t, mode, device, want)
+	}
+}
+
+func requireGoLUKS2sRefusalIn(t *testing.T, mode access, device string, want error) {
 	t.Helper()
 	ctx := context.Background()
-	_, theirs := luks2.Open(ctx, device, luks2.WithReadOnly())
+	_, theirs := luks2.Open(ctx, device, mode.options()...)
 	var expected *luks2.Error
 	if !errors.As(theirs, &expected) || !errors.Is(expected.Kind, want) {
 		t.Fatalf("luks2.Open = %v, want a *luks2.Error of kind %v", theirs, want)
@@ -810,10 +945,11 @@ func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
 	var errno unix.Errno
 	hasErrno := errors.As(theirs, &errno)
 
-	_, _, nodeErr := openNode(device)
-	refusals := map[string]error{"openNode": nodeErr}
-	for op, run := range keyOperations(device) {
-		refusals[op] = run(ctx, luksTestPassphrase(t))
+	_, _, nodeErr := openNode(device, mode)
+	op := map[access]string{readOnly: "TestKey", readWrite: "Open"}[mode]
+	refusals := map[string]error{
+		"openNode": nodeErr,
+		op:         keyOperations(device)[op](ctx, luksTestPassphrase(t)),
 	}
 	for op, err := range refusals {
 		if got, wanted := reflect.TypeOf(err), reflect.TypeOf(theirs); got != wanted {
@@ -837,6 +973,47 @@ func requireGoLUKS2sRefusal(t *testing.T, device string, want error) {
 			t.Errorf("%s = %v, want it to name only %q", op, err, device)
 		}
 	}
+}
+
+// TestNativeOpenRefusesAReadOnlyImageAtOnce: Open writes, so an image it may not
+// write is refused before anybody's lock is waited for. TestKey only reads it.
+func TestNativeOpenRefusesAReadOnlyImageAtOnce(t *testing.T) {
+	image := newFastContainerFile(t)
+	writer, err := os.OpenFile(image, os.O_RDWR, 0) // before the mode forbids it
+	if err != nil {
+		t.Fatalf("opening the image file: %v", err)
+	}
+	defer func() { _ = writer.Close() }()
+	dir := filepath.Dir(image)
+	if err := errors.Join(
+		os.Chmod(filepath.Dir(dir), 0o711), // #nosec G302 -- for the user loseFileCapabilities becomes
+		os.Chmod(dir, 0o711),               // #nosec G302 -- see above
+		os.Chmod(image, 0o444),             // #nosec G302 -- see above
+	); err != nil {
+		t.Fatalf("setting the modes: %v", err)
+	}
+	loseFileCapabilities(t)
+	if f, err := os.OpenFile(image, os.O_RDWR, 0); !errors.Is(err, os.ErrPermission) {
+		_ = f.Close()
+		t.Fatalf("opening %s for writing = %v, want it refused, or this test shows nothing", image, err)
+	}
+
+	if err := (Native{}).TestKey(context.Background(), image, luksTestPassphrase(t)); err != nil {
+		t.Errorf("TestKey = %v, want nil", err)
+	}
+
+	if held, err := tryFlock(writer, unix.LOCK_EX); err != nil || !held {
+		t.Fatalf("taking the writer's lock = %v, %v", held, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = (Native{}).Open(waitingContext{ctx, func() {
+		t.Error("Open waits for the lock of an image it may not write")
+		cancel()
+	}}, image, "unused", luksTestPassphrase(t))
+	requireRefusal(t, "Open", err, &luks2.Error{
+		Op: "Open", Path: image, Kind: luks2.ErrPermissionDenied, Detail: "could not open the volume",
+	})
 }
 
 // loseFileCapabilities makes the kernel apply file modes to this test even when

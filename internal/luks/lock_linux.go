@@ -64,13 +64,31 @@ type containerLock struct {
 	file *lockFile
 }
 
-// lockContainer opens device and takes both locks on what it opened. lockDir is
-// a parameter so tests can supply their own.
-func lockContainer(ctx context.Context, device, lockDir string, wait time.Duration) (*containerLock, error) {
+// access is what an operation does with its container. This package's descriptor
+// and go-luks2's volume both take their mode from it, so that a container the
+// operation may not write is refused before its locks are waited for.
+type access int
+
+const (
+	readOnly  access = unix.O_RDONLY
+	readWrite access = unix.O_RDWR
+)
+
+// options are the luks2.Open options that open a volume for a.
+func (a access) options() []luks2.Option {
+	if a == readOnly {
+		return []luks2.Option{luks2.WithReadOnly()}
+	}
+	return nil
+}
+
+// lockContainer opens device for mode and takes both locks on what it opened.
+// lockDir is a parameter so tests can supply their own.
+func lockContainer(ctx context.Context, device string, mode access, lockDir string, wait time.Duration) (*containerLock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &luks2.Error{Op: "Open", Path: device, Kind: err}
 	}
-	node, rdev, err := openNode(device)
+	node, rdev, err := openNode(device, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +103,7 @@ func lockContainer(ctx context.Context, device, lockDir string, wait time.Durati
 // noDevice is the device number openNode reports for an image file.
 const noDevice = 0
 
-// openNode opens device and returns its device number, or noDevice for an image
+// openNode opens device for mode and returns its device number, or noDevice for an image
 // file. Anything else is refused.
 //
 // The path is resolved once, by an O_PATH open: that needs what a stat needs, and
@@ -93,9 +111,9 @@ const noDevice = 0
 // descriptor, so no later change of the path can matter.
 //
 // It runs before luks2.Open, and a caller is to see the errors luks2.Open gives,
-// so a failure to find the device and a failure to read it have the Op, Path and
-// Kind of luks2.Open's stat and of its open.
-func openNode(device string) (*os.File, uint64, error) {
+// so a failure to find the device and a failure to open it for mode have the Op,
+// Path and Kind of luks2.Open's stat and of its open.
+func openNode(device string, mode access) (*os.File, uint64, error) {
 	refuse := func(kind error, detail string, err error) (*os.File, uint64, error) {
 		return nil, noDevice, &luks2.Error{Op: "Open", Path: device, Kind: kind, Detail: detail, Err: err}
 	}
@@ -127,23 +145,32 @@ func openNode(device string) (*os.File, uint64, error) {
 		return refuse(luks2.ErrInvalidArgument, "device path is neither a regular file nor a block device", nil)
 	}
 
-	node, err := reopen(found)
-	switch {
-	case errors.Is(err, os.ErrPermission):
-		return refuse(luks2.ErrPermissionDenied, "could not open the volume", err)
-	case errors.Is(err, unix.EBUSY):
-		return refuse(luks2.ErrDeviceInUse, "could not open the volume", err)
-	case err != nil:
-		return refuse(luks2.ErrIO, "could not open the volume", err)
+	node, err := reopen(found, mode)
+	if err != nil {
+		return refuse(openFailureKind(err), "could not open the volume", err)
 	}
 	return node, rdev, nil
 }
 
-// reopen opens for reading what the O_PATH descriptor found is on, under the same
+// openFailureKind is the Kind luks2.Open gives a device it found and could not
+// open. A read-only file system or device is not a missing permission to it: EROFS
+// is luks2.ErrIO.
+func openFailureKind(err error) error {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return luks2.ErrPermissionDenied
+	case errors.Is(err, unix.EBUSY):
+		return luks2.ErrDeviceInUse
+	default:
+		return luks2.ErrIO
+	}
+}
+
+// reopen opens for mode what the O_PATH descriptor found is on, under the same
 // name. It goes through /proc, which must be mounted.
-func reopen(found *os.File) (*os.File, error) {
+func reopen(found *os.File, mode access) (*os.File, error) {
 	for {
-		fd, err := unix.Open(descriptorPath(found), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		fd, err := unix.Open(descriptorPath(found), int(mode)|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
