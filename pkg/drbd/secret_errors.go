@@ -15,7 +15,10 @@
 
 package drbd
 
-import "strconv"
+import (
+	"errors"
+	"strconv"
+)
 
 // The values of SecretError.Op. Error writes them in front of the cause, and
 // words a failure that has no cause from the other fields.
@@ -75,3 +78,51 @@ func (e *SecretError) refusal() string {
 }
 
 func (e *SecretError) Unwrap() error { return e.Err }
+
+// The values of UnlockError.Remedy.
+const (
+	remedyNotUnlocked = "promote the volume on this node to unlock it"
+
+	remedyMappingStale = "unmount the volume, Demote it, and Promote it to reopen the mapping over the device " +
+		"as it is now, then repeat the Resize; from a mounted volume the filesystem grows online"
+)
+
+// UnlockError reports an encrypted volume that cannot be used through its
+// plaintext mapping on this node: the mapping is not open, or it is smaller
+// than the device it decrypts.
+type UnlockError struct {
+	// Volume is the volume's name.
+	Volume string
+
+	// Mapping is the path of the plaintext mapping.
+	Mapping string
+
+	// Device is the DRBD device that holds the LUKS container.
+	Device string
+
+	// MappingBytes is the size of the mapping. Zero when it is not open.
+	MappingBytes int64
+
+	// DeviceBytes is the size of the data the container on Device now holds,
+	// without its LUKS2 header. Zero when the mapping is not open.
+	DeviceBytes int64
+
+	// Remedy is what an operator can do about it, in full. The message has at
+	// most a short form of it.
+	Remedy string
+
+	// Err is ErrNotUnlocked or ErrMappingStale.
+	Err error
+}
+
+func (e *UnlockError) Error() string {
+	volume := "volume " + strconv.Quote(e.Volume)
+	if errors.Is(e.Err, ErrMappingStale) {
+		return "drbd: " + volume + " needs Demote and Promote before Resize: mapping " + e.Mapping + " is " +
+			strconv.FormatInt(e.MappingBytes, 10) + " bytes, its device holds " +
+			strconv.FormatInt(e.DeviceBytes, 10)
+	}
+	return volume + ": promote it on this node to unlock it: " + e.Err.Error()
+}
+
+func (e *UnlockError) Unwrap() error { return e.Err }

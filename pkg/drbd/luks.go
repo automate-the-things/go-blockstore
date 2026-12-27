@@ -18,7 +18,7 @@ package drbd
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strconv"
 
 	"github.com/jeremyhahn/go-enclave"
 
@@ -152,7 +152,13 @@ func (p *Provider) requireContainerOpen(ctx context.Context, meta *resourceMeta)
 		return err
 	}
 	if !open {
-		return fmt.Errorf("volume %q: promote it on this node to unlock it: %w", meta.Name, ErrNotUnlocked)
+		return &UnlockError{
+			Volume:  meta.Name,
+			Mapping: p.fsDevice(meta),
+			Device:  devicePath(meta.Minor),
+			Remedy:  remedyNotUnlocked,
+			Err:     ErrNotUnlocked,
+		}
 	}
 	return nil
 }
@@ -167,11 +173,15 @@ func (p *Provider) requireFreshMapping(ctx context.Context, meta *resourceMeta) 
 	if !size.Stale() {
 		return nil
 	}
-	return fmt.Errorf("volume %q: its plaintext mapping %s is %d bytes but the container on %s now holds %d — "+
-		"the mapping was sized when Promote opened it and cannot be grown in place. "+
-		"Unmount it, Demote, and Promote to reopen it over the device as it is now, then repeat the Resize "+
-		"(from a mounted volume it grows online): %w",
-		meta.Name, p.fsDevice(meta), size.MappingBytes, dev, size.DataBytes, ErrMappingStale)
+	return &UnlockError{
+		Volume:       meta.Name,
+		Mapping:      p.fsDevice(meta),
+		Device:       dev,
+		MappingBytes: size.MappingBytes,
+		DeviceBytes:  size.DataBytes,
+		Remedy:       remedyMappingStale,
+		Err:          ErrMappingStale,
+	}
 }
 
 // openContainer unlocks the LUKS container over the DRBD device from Promote, formatting only a device blkid reports empty.
@@ -205,9 +215,11 @@ func (p *Provider) openContainer(ctx context.Context, meta *resourceMeta) error 
 		// The container is there: this node is taking over a volume its peer
 		// formatted, or its own after a demote.
 	default:
-		return fmt.Errorf("%w: volume %q is configured encrypted but %s carries %s; "+
-			"this provider will not format a container over it",
-			common.ErrInvalidArgument, meta.Name, dev, describeSignature(found))
+		return &common.ArgumentError{
+			Name: "volume",
+			Reason: "volume " + strconv.Quote(meta.Name) + " is configured encrypted but " + dev + " carries " +
+				describeSignature(found) + "; this provider will not format a container over it",
+		}
 	}
 
 	return p.crypt.Open(ctx, meta.Name, dev)
