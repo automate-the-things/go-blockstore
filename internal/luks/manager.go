@@ -315,7 +315,7 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 
 	info, exists, err := m.backend.Mapping(ctx, name)
 	if err != nil {
-		return MappingInfo{}, false, fmt.Errorf("%s: checking %s: %w", m.errScope, name, err)
+		return MappingInfo{}, false, &ManagerError{Scope: m.errScope, Op: opCheckMapping, Device: name, Err: err}
 	}
 	if !exists {
 		return MappingInfo{}, false, nil
@@ -323,12 +323,12 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 
 	want, err := m.backend.Identity(ctx, backing)
 	if err != nil {
-		return MappingInfo{}, false, fmt.Errorf("%s: identifying %s: %w", m.errScope, backing, err)
+		return MappingInfo{}, false, &ManagerError{Scope: m.errScope, Op: opIdentify, Device: backing, Err: err}
 	}
 	if info.BackingID != want {
-		return MappingInfo{}, false, fmt.Errorf("%s: the device-mapper name %q is in use by a mapping over %s, "+
-			"not over this volume's %s; close it or rename it before operating on this volume",
-			m.errScope, name, info.Backing, backing)
+		return MappingInfo{}, false, &MappingError{
+			Scope: m.errScope, Problem: problemOwner, Name: name, Device: backing, Holder: info.Backing,
+		}
 	}
 	return info, true, nil
 }
