@@ -2038,10 +2038,15 @@ func (p *Provider) requireLocalNode(node common.NodeID) error {
 	case p.cfg.NodeName:
 		return nil
 	case p.cfg.PeerNode:
-		return fmt.Errorf("%w: this provider drives the local node %q; %q is served by its own provider",
-			common.ErrUnsupported, p.cfg.NodeName, node)
+		return &VolumeError{
+			Op:     opSelectNode,
+			Reason: fmt.Sprintf("this provider drives the local node %q; %q is served by its own provider", p.cfg.NodeName, node),
+			Kind:   common.ErrUnsupported,
+		}
 	default:
-		return fmt.Errorf("%w: node %q is not part of this volume's resource (its hosts are %q and %q)",
-			common.ErrInvalidArgument, node, p.cfg.NodeName, p.cfg.PeerNode)
+		return &common.ArgumentError{
+			Name:   "node",
+			Reason: fmt.Sprintf("node %q is not part of this volume's resource (its hosts are %q and %q)", node, p.cfg.NodeName, p.cfg.PeerNode),
+		}
 	}
 }
