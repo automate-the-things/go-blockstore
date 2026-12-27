@@ -583,8 +583,9 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // renamed the mapping. So after a success, and after dmcrypt.ErrNotActive, this package
 // asks device-mapper for the UUID of the device it found under name at first, and returns
 // an error matching dmcrypt.ErrStillLive when something has it, or when there is no answer.
-// A device without a UUID cannot be asked for, so its close returns that error too. When
-// the first look finds nothing, or fails, Close removes nothing and returns that look's
+// A device without a UUID cannot be asked for, so its close returns that error too. The
+// first look is tried again while the mapping is busy, for as long as go-luks2 tries its
+// own. When it finds nothing, or fails, Close removes nothing and returns that look's
 // error: one that matches dmcrypt.ErrNotActive when there is no mapping called name.
 //
 // The removal itself is by name too, in go-luks2. So when another mapping takes the name
@@ -597,6 +598,7 @@ func (Native) Close(ctx context.Context, name string) error {
 		deactivate: dmcrypt.Deactivate,
 		status:     liveStatus,
 		sysfs:      sysfsRoot,
+		busy:       3 * time.Second, // as long as dmcrypt.Deactivate waits
 	})
 }
 
@@ -608,11 +610,13 @@ type closeSteps struct {
 	deactivate func(ctx context.Context, name string) error
 	status     func(uuid string) (*unix.DmIoctl, error)
 	sysfs      string
+	// busy is how long the first lookup is tried again while the mapping is held.
+	busy time.Duration
 }
 
 // closeMapping is Close with its steps given.
 func closeMapping(ctx context.Context, name string, steps closeSteps) error {
-	target, err := steps.lookup(ctx, name)
+	target, err := lookupWhileBusy(ctx, name, steps)
 	if err != nil {
 		return err // there is nothing to ask for afterwards, so nothing is removed
 	}
@@ -627,6 +631,25 @@ func closeMapping(ctx context.Context, name string, steps closeSteps) error {
 		return nil
 	}
 	return err
+}
+
+// lookupWhileBusy is the lookup, tried again while the mapping is held, as
+// dmcrypt.Deactivate tries its own before it removes anything. It stops when ctx ends,
+// and returns the last lookup's error when the time is up.
+func lookupWhileBusy(ctx context.Context, name string, steps closeSteps) (*dmcrypt.Mapping, error) {
+	deadline := time.Now().Add(steps.busy)
+	for delay := 20 * time.Millisecond; ; delay *= 2 {
+		target, err := steps.lookup(ctx, name)
+		remaining := time.Until(deadline)
+		if !errors.Is(err, unix.EBUSY) || remaining <= 0 {
+			return target, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-time.After(min(delay, remaining)):
+		}
+	}
 }
 
 // stillLive returns an error matching dmcrypt.ErrStillLive unless device-mapper answers
