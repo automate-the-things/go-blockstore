@@ -387,7 +387,6 @@ func New(opts Options) (*Provider, error) {
 		node = common.NodeID(hostname)
 	}
 
-	// Last, after every argument has been validated.
 	bootID := opts.bootID
 	if bootID == nil {
 		bootID = readBootID
