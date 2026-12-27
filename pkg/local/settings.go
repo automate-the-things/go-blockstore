@@ -21,6 +21,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // Settings keys accepted by NewFromSettings.
@@ -153,10 +154,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	}
 
 	if raw, ok := settings[SettingPreflight]; ok && raw != "" {
-		mode, known := preflightModeNames[raw]
+		mode, known := preflight.ParseMode(raw)
 		if !known {
 			return nil, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflightModeSpellings(), ", "))
+				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", "))
 		}
 		opts.Preflight = mode
 	}
