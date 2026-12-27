@@ -316,6 +316,23 @@ func TestListMetaFailsClosedOnAnUnreadableRecord(t *testing.T) {
 	}
 }
 
+// TestListMetaWithoutAStateDirectory: a missing state directory holds no records, and is not an error.
+func TestListMetaWithoutAStateDirectory(t *testing.T) {
+	p, _ := newTestProvider(t)
+	p.cfg.StateDir = filepath.Join(t.TempDir(), "absent")
+
+	metas, err := p.listMeta()
+	if err != nil {
+		t.Fatalf("listMeta: %v", err)
+	}
+	if metas == nil {
+		t.Fatal("listMeta = nil, want an empty slice")
+	}
+	if len(metas) != 0 {
+		t.Fatalf("listMeta = %v, want none", metas)
+	}
+}
+
 // TestRecordsFromAnotherVolumeGroupAreRefused covers the state directory that
 // outlives the configuration that wrote it — reused after volume_group changed,
 // or copied between deployments.
