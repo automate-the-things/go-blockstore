@@ -410,21 +410,23 @@ func requireTarget(t *testing.T, name string, want bool) {
 // that fails before it loads one leaves, and removes it with the test.
 func createEmptyTarget(t *testing.T, name, uuid string) {
 	t.Helper()
-	t.Cleanup(func() {
+	runCommand(t, "dmsetup", "create", name, "--uuid", uuid, "--notable")
+	t.Cleanup(func() { // only now: a target that kept this one from being created is not the test's
 		if _, err := removeTarget(uuid); err != nil {
 			t.Error(err)
 		}
 	})
-	runCommand(t, "dmsetup", "create", name, "--uuid", uuid, "--notable")
 	requireTarget(t, name, true)
 }
 
 // closeWithTest closes what an Open under name leaves, whether it succeeds or not,
 // when the test ends. It is called before that Open: a failed one can leave its
 // target too (dmcrypt.ErrStillLive), which would hold the volume, and the group
-// could not be removed.
+// could not be removed. What it closes is the test's own: nothing has the name yet,
+// and closeLeftover closes only a mapping of the container the test formatted.
 func closeWithTest(t *testing.T, device, name string) {
 	t.Helper()
+	requireTarget(t, name, false)
 	t.Cleanup(func() {
 		if err := closeLeftover(device, name); err != nil {
 			t.Errorf("closing the mapping %s: %v", name, err)
