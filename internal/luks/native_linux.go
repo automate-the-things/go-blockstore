@@ -160,12 +160,18 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // growing a container a matter of growing the logical volume and re-opening —
 // see each provider's resize path.
 //
-// The mapping decides the result. An error means this call left none, except that
-// one matching dmcrypt.ErrStillLive means go-luks2 could not confirm it removed
-// what a failed activation created. Nil means the mapping exists, even when
-// giving up the header's lock or closing the container failed afterwards. That
-// holds for this method alone: Manager.Open also releases the key it was given,
-// and fails when that does, with the mapping live (#133).
+// Nil means the mapping exists, even when giving up the header's lock or closing
+// the container failed afterwards. That holds for this method alone: Manager.Open
+// also releases the key it was given, and fails when that does, with the mapping
+// live (#133).
+//
+// An error does not prove that no mapping is left. When an activation fails after it
+// created its target, go-luks2 removes what it finds under name if that is still
+// the target it created. An error matching dmcrypt.ErrStillLive means that the
+// removal, or the look at name before it, failed. But go-luks2 looks nowhere else: a
+// target that somebody renamed in the meantime stays, with the volume's plaintext if
+// it was already live, and the error is the activation's alone. Nothing go-luks2
+// returns identifies that target, so this package cannot find or report it either.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
