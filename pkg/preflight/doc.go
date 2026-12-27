@@ -56,10 +56,16 @@
 //   - /dev/mapper/control, passed in as a device.
 //   - the specific block device, and nothing else under /dev.
 //
-// NEVER --privileged. It grants every capability, disables the seccomp profile
-// and the LSM confinement wholesale, and exposes every host device — so it
-// replaces a bounded grant with an unbounded one, and it is not the fix for any
-// failure this package reports.
+// NEVER --privileged, with one exception. It grants every capability, disables
+// the seccomp profile and the LSM confinement wholesale, and exposes every host
+// device — so it replaces a bounded grant with an unbounded one, and it is not
+// the fix for a missing capability, a blocked syscall or an LSM denial.
+//
+// The exception is mount propagation in Kubernetes: mountPropagation:
+// Bidirectional is accepted only on a container with privileged: true, so a
+// storage component that hands its mount over that way has to set it. It
+// applies to that container alone. The workload that consumes the mount needs
+// only HostToContainer, and Docker needs a shared bind mount instead.
 //
 // # The three mechanisms are independent, and that is the trap
 //
