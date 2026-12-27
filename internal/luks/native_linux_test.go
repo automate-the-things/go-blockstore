@@ -985,7 +985,7 @@ func TestNativeOpenRefusesAReadOnlyImageAtOnce(t *testing.T) {
 	}
 	defer func() { _ = writer.Close() }()
 	dir := filepath.Dir(image)
-	if err := errors.Join(
+	if err = errors.Join(
 		os.Chmod(filepath.Dir(dir), 0o711), // #nosec G302 -- for the user loseFileCapabilities becomes
 		os.Chmod(dir, 0o711),               // #nosec G302 -- see above
 		os.Chmod(image, 0o444),             // #nosec G302 -- see above
@@ -993,17 +993,17 @@ func TestNativeOpenRefusesAReadOnlyImageAtOnce(t *testing.T) {
 		t.Fatalf("setting the modes: %v", err)
 	}
 	loseFileCapabilities(t)
-	if f, err := os.OpenFile(image, os.O_RDWR, 0); !errors.Is(err, os.ErrPermission) {
+	if f, openErr := os.OpenFile(image, os.O_RDWR, 0); !errors.Is(openErr, os.ErrPermission) {
 		_ = f.Close()
-		t.Fatalf("opening %s for writing = %v, want it refused, or this test shows nothing", image, err)
+		t.Fatalf("opening %s for writing = %v, want it refused, or this test shows nothing", image, openErr)
 	}
 
-	if err := (Native{}).TestKey(context.Background(), image, luksTestPassphrase(t)); err != nil {
+	if err = (Native{}).TestKey(context.Background(), image, luksTestPassphrase(t)); err != nil {
 		t.Errorf("TestKey = %v, want nil", err)
 	}
 
-	if held, err := tryFlock(writer, unix.LOCK_EX); err != nil || !held {
-		t.Fatalf("taking the writer's lock = %v, %v", held, err)
+	if held, lockErr := tryFlock(writer, unix.LOCK_EX); lockErr != nil || !held {
+		t.Fatalf("taking the writer's lock = %v, %v", held, lockErr)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

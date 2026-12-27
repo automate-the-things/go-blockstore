@@ -365,7 +365,7 @@ func closeLeftoverAfter(device, name string, checked func()) error {
 		return fmt.Errorf("the target %s has the UUID %q, not %q; it is left alone", name, found, own)
 	}
 	checked()
-	if _, err := removeTarget(own); err != nil {
+	if _, err = removeTarget(own); err != nil {
 		return err
 	}
 	left, err := targetUUID(name)
@@ -481,8 +481,8 @@ func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 		}
 		createEmptyTarget(t, name, uuid)
 		err = closeLeftoverAfter(device, name, func() {
-			if removed, err := removeTarget(uuid); err != nil || !removed {
-				t.Fatalf("removing the target to replace = %v, %v", removed, err)
+			if removed, removeErr := removeTarget(uuid); removeErr != nil || !removed {
+				t.Fatalf("removing the target to replace = %v, %v", removed, removeErr)
 			}
 			createEmptyTarget(t, name, foreign)
 		})

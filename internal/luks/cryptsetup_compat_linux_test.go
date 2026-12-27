@@ -72,9 +72,9 @@ func TestIntegrationCryptsetupWaitsForTheHeaderLock(t *testing.T) {
 		label    = "written-by-cryptsetup"
 		patience = 20 * time.Second // for each of the two waits below
 	)
-	binary, err := exec.LookPath("cryptsetup")
-	if err != nil {
-		t.Fatalf("this suite was selected on a host without cryptsetup: %v", err)
+	binary, lookErr := exec.LookPath("cryptsetup")
+	if lookErr != nil {
+		t.Fatalf("this suite was selected on a host without cryptsetup: %v", lookErr)
 	}
 	device := newLoopContainer(t).device
 	var stat unix.Stat_t
@@ -90,7 +90,7 @@ func TestIntegrationCryptsetupWaitsForTheHeaderLock(t *testing.T) {
 	exited := make(chan struct{})
 	var exitErr error // and output, once exited is closed
 
-	err = withCheckedVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
+	err := withCheckedVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
 		if err := writer.Start(); err != nil {
 			return fmt.Errorf("starting cryptsetup: %w", err)
 		}
@@ -116,7 +116,7 @@ func TestIntegrationCryptsetupWaitsForTheHeaderLock(t *testing.T) {
 			}
 			select {
 			case <-exited:
-				return fmt.Errorf("cryptsetup did not wait for the header's lock: it ended with %v\n%s", exitErr, &output)
+				return fmt.Errorf("cryptsetup did not wait for the header's lock: it ended with %v\n%s", writer.ProcessState, &output)
 			case <-time.After(10 * time.Millisecond):
 			}
 		}
@@ -154,11 +154,14 @@ func TestIntegrationCryptsetupWaitsForTheHeaderLock(t *testing.T) {
 		t.Fatalf("cryptsetup, after the release: %v\n%s", exitErr, &output)
 	}
 	err = withVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
-		header, err := v.Header(context.Background())
-		if err == nil && header.Label() != label {
-			err = fmt.Errorf("the header's label is %q, want %q", header.Label(), label)
+		header, headerErr := v.Header(context.Background())
+		if headerErr != nil {
+			return headerErr
 		}
-		return err
+		if got := header.Label(); got != label {
+			return fmt.Errorf("the header's label is %q, want %q", got, label)
+		}
+		return nil
 	})
 	if err != nil {
 		t.Errorf("after cryptsetup wrote the header: %v", err)
