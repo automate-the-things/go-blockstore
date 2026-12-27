@@ -753,7 +753,12 @@ security: security-go trivy
 # a signal death as 128+N, so an OOM kill leaves 137 — indistinguishable from a
 # real finding when the log holds none, which is how a phantom CVE hunt starts
 # (measured on go-quicbaas). Fail-closed either way; this only says which.
-security-go: gosec vuln
+#
+# The scanners are recipe lines, not prerequisites: each loads the whole module,
+# and under `make -j` prerequisites would run both at once.
+security-go:
+	@$(MAKE) --no-print-directory gosec
+	@$(MAKE) --no-print-directory vuln
 	@echo "$(CYAN)  go mod verify...$(RESET)"
 	@$(GOMOD) verify
 	@echo "$(GREEN)✓ Module integrity verified$(RESET)"
