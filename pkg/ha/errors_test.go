@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
 // causeError is a cause that errors.As can look for.
@@ -27,7 +30,8 @@ func checkErrorCase(t *testing.T, tc errorCase, cause error) {
 	}
 	for _, target := range []error{
 		ErrAlreadyManaged, ErrNotManaged, ErrNotPromotable, ErrNotServiceable,
-		ErrLeaseTooShort, ErrRenewFailed, ErrFenced, ErrRoleNotYielded, cause,
+		ErrLeaseTooShort, ErrRenewFailed, ErrFenced, ErrRoleNotYielded,
+		common.ErrInvalidArgument, cause,
 	} {
 		if got, want := errors.Is(tc.got, target), errors.Is(tc.want, target); got != want {
 			t.Errorf("errors.Is(%v) = %v, want %v", target, got, want)
@@ -122,6 +126,84 @@ func TestRetryErrorMatchesWrappedForm(t *testing.T) {
 			}
 			if retry.Attempts < 1 {
 				t.Errorf("Attempts = %d, want at least 1", retry.Attempts)
+			}
+		})
+	}
+}
+
+func TestArgumentErrorsMatchWrappedForm(t *testing.T) {
+	newErr := func(provider common.ReplicatedProvider, coord common.Coordinator) error {
+		_, err := New(provider, coord, Config{NodeID: testNode})
+		return err
+	}
+	validate := func(mutate func(*Config)) error {
+		cfg := Config{NodeID: testNode}.withDefaults()
+		mutate(&cfg)
+		return cfg.Validate()
+	}
+	invalid := common.ErrInvalidArgument
+
+	for _, tc := range []struct {
+		errorCase
+		argument string
+	}{
+		{errorCase{
+			"no provider",
+			newErr(nil, newFakeCoordinator()),
+			fmt.Errorf("%w: a common.ReplicatedProvider is required", invalid),
+		}, "provider"},
+		{errorCase{
+			"no coordinator",
+			newErr(newFakeProvider(common.ReplStateUpToDate, common.ReplRoleSecondary), nil),
+			fmt.Errorf("%w: a common.Coordinator is required", invalid),
+		}, "coord"},
+		{errorCase{
+			"no node id",
+			validate(func(c *Config) { c.NodeID = "" }),
+			fmt.Errorf("%w: NodeID is required", invalid),
+		}, "NodeID"},
+		{errorCase{
+			"lease TTL too short",
+			validate(func(c *Config) { c.LeaseTTL = time.Millisecond }),
+			fmt.Errorf("%w: LeaseTTL 1ms is below the Coordinator's one-second lease granularity", invalid),
+		}, "LeaseTTL"},
+		{errorCase{
+			"renew interval too long",
+			validate(func(c *Config) { c.RenewInterval = 10 * time.Second }),
+			fmt.Errorf("%w: RenewInterval 10s leaves no room to retry before LeaseTTL 15s: need RenewInterval*3 <= LeaseTTL", invalid),
+		}, "RenewInterval"},
+		{errorCase{
+			"promote guard too long",
+			validate(func(c *Config) { c.PromoteGuard = 15 * time.Second }),
+			fmt.Errorf("%w: PromoteGuard 15s is not less than LeaseTTL 15s, so no promotion could ever be initiated", invalid),
+		}, "PromoteGuard"},
+		{errorCase{
+			"empty volume id",
+			validateVolumeID(""),
+			fmt.Errorf("%w: volume id is empty", invalid),
+		}, "volume id"},
+		{errorCase{
+			"volume id with a separator",
+			validateVolumeID("a/b"),
+			fmt.Errorf("%w: volume id %q contains %q, which would place its lease key outside the configured prefix", invalid, "a/b", "/"),
+		}, "volume id"},
+		{errorCase{
+			"volume id with a control character",
+			validateVolumeID("a\nb"),
+			fmt.Errorf("%w: volume id %q contains the control character U+000A", invalid, "a\nb"),
+		}, "volume id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got == nil {
+				t.Fatal("no error was returned")
+			}
+			checkErrorCase(t, tc.errorCase, &causeError{code: 7})
+			var argErr *common.ArgumentError
+			if !errors.As(fmt.Errorf("outer: %w", tc.got), &argErr) {
+				t.Fatalf("errors.As(%T) found no *common.ArgumentError", tc.got)
+			}
+			if argErr.Name != tc.argument {
+				t.Errorf("Name = %q, want %q", argErr.Name, tc.argument)
 			}
 		})
 	}
