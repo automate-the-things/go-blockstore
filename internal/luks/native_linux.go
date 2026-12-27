@@ -177,10 +177,17 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // package asks device-mapper for that one by its UUID, and reports it, or that there was
 // no answer, alongside the activation's own error. A target that never got a table is
 // reported too: it carries no plaintext, but it keeps its UUID from the next Open. This
-// package removes nothing: the error names the device. After dmcrypt.ErrActive it does
-// not ask: this call made no target. It asks before the activation as well. A target that
-// has the UUID then is refused with dmcrypt.ErrActive, as the activation would refuse it,
-// and without an answer it activates nothing and returns why.
+// package removes nothing: the error names the device. It asks before the activation as
+// well. A target that has the UUID then is refused with dmcrypt.ErrActive, as the
+// activation would refuse it, and without an answer it activates nothing and returns why.
+//
+// The device that such an error names can be another caller's healthy mapping: another
+// Open of the same container and name can succeed between the look before this activation
+// and the one after its failure. So it must not be closed on this error alone. A failure
+// that is known to have come before this call could make a target is returned as it is
+// (madeNothing): dmcrypt.ErrActive, a context that was done before the activation, and a
+// header that go-luks2 could not read for it. Of its other failures go-luks2 does not say
+// whether it had made its target.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
@@ -237,16 +244,19 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		if there != nil {
 			// The activation would refuse it too, by the kernel's EBUSY at the latest. Refused
 			// here, nothing with the UUID was there before any activation that runs, so what
-			// has it after one that fails was left by that one.
+			// has it after one that fails was left by that one, or made by another meanwhile.
 			return &dmcrypt.Error{Op: "Activate", Kind: dmcrypt.ErrActive,
 				Detail: fmt.Sprintf("the device-mapper UUID %q is already in use, by %s", uuid, describe(there))}
 		}
+		if done := ctx.Err(); done != nil {
+			// The activation's first check too, but its error does not tell this check from
+			// a later one.
+			return &dmcrypt.Error{Op: "Activate", Kind: done}
+		}
 		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
-			if errors.Is(err, dmcrypt.ErrActive) {
-				// The name or the UUID was in use, and this call has not created the
-				// target: go-luks2 says so of its look before the creation and of the
-				// creation itself, and of nothing later. What is there is healthy, or
-				// was left before: two opens can hold the header's shared lock at once.
+			if madeNothing(err) {
+				// What is there is healthy, or was left before: two opens can hold the
+				// header's shared lock at once.
 				return err
 			}
 			if left := leftByActivation(steps, uuid); left != nil {
@@ -267,6 +277,26 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 	return err
 }
 
+// madeNothing reports whether err, which dmcrypt.Activate returned, shows that the
+// activation failed before it could create a target.
+//
+//   - dmcrypt.ErrActive: the name or the UUID was in use. go-luks2 says so of its look
+//     before the creation and of the creation itself, and of nothing later.
+//   - An Op of Volume.Header or Volume.Target: the entry point that failed. The activation
+//     calls these two for the UUID and the table of its target, so before it creates it,
+//     and uses the volume for nothing later. Op must be that of err itself: once there is a
+//     target, what fails comes joined with the result of the rollback.
+//
+// Every other failure is of the activation's own steps, before the creation or after it,
+// and go-luks2 does not say which.
+func madeNothing(err error) bool {
+	if errors.Is(err, dmcrypt.ErrActive) {
+		return true
+	}
+	failure, ok := err.(*luks2.Error) //nolint:errorlint // err itself, see above
+	return ok && (failure.Op == "Volume.Header" || failure.Op == "Volume.Target")
+}
+
 // leftByActivation returns an error matching dmcrypt.ErrStillLive unless device-mapper
 // says that a failed activation left no target with the UUID it gives its own. openMapping
 // activates only when no target had the UUID just before, so one that has it now came
@@ -276,19 +306,23 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 // shared one: it keeps the header, and so the UUID, from being rewritten, by programs
 // that take it. It does not exclude another activation of the same container, nor the
 // removal or a rename of any target. A target that another activation made in between is
-// reported as well, as nothing tells it from this one's.
+// reported as well, as nothing tells it from this one's: it can be another caller's healthy
+// mapping, so the error says that it must not be closed on this alone.
 func leftByActivation(steps openSteps, uuid string) error {
 	left, err := steps.status(uuid)
 	switch {
 	case err != nil:
-		return fmt.Errorf("%w: whether there is a device-mapper device with the UUID %q is not known: %w",
-			dmcrypt.ErrStillLive, uuid, err)
+		return fmt.Errorf("%w: whether there is a device-mapper device with the UUID %q is not known, and one that is there %s: %w",
+			dmcrypt.ErrStillLive, uuid, mayBeAnothers, err)
 	case left == nil:
 		return nil
 	}
-	return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, which was not there before",
-		dmcrypt.ErrStillLive, describe(left), uuid)
+	return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, which was not there before; it %s",
+		dmcrypt.ErrStillLive, describe(left), uuid, mayBeAnothers)
 }
+
+// mayBeAnothers says of a device what leftByActivation cannot rule out.
+const mayBeAnothers = "can be another caller's mapping, opened at the same time, and must not be closed on this error alone"
 
 // describe names a target for an operator.
 func describe(target *unix.DmIoctl) string {
