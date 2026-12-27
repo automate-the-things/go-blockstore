@@ -1375,7 +1375,12 @@ type fakeBlock struct {
 
 // path returns the path of one of the device's files.
 func (b fakeBlock) path(root string, file ...string) string {
-	return filepath.Join(append([]string{root, "class", "block", b.kname}, file...)...)
+	return filepath.Join(append([]string{root, "devices", b.kname}, file...)...)
+}
+
+// links returns the links that lead to the device's directory, as the kernel has them.
+func (b fakeBlock) links(root string) []string {
+	return []string{filepath.Join(root, "class", "block", b.kname), filepath.Join(root, "dev", "block", b.dev)}
 }
 
 func (b fakeBlock) write(t *testing.T, root string) {
@@ -1384,8 +1389,12 @@ func (b fakeBlock) write(t *testing.T, root string) {
 	if b.name != "" {
 		files["dm/name"], files["dm/uuid"] = b.name, b.uuid
 	}
+	links := map[string]string{}
+	for _, link := range b.links(root) {
+		links[link] = b.path(root)
+	}
 	for _, slave := range b.slaves {
-		files["slaves/"+slave] = ""
+		links[b.path(root, "slaves", slave)] = fakeBlock{kname: slave}.path(root)
 	}
 	if err := os.MkdirAll(b.path(root, "slaves"), 0o700); err != nil {
 		t.Fatal(err)
@@ -1396,12 +1405,22 @@ func (b fakeBlock) write(t *testing.T, root string) {
 			t.Fatal(err)
 		}
 	}
+	for link, to := range links {
+		if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(to, link); err != nil && !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+	}
 }
 
 func (b fakeBlock) remove(t *testing.T, root string) {
 	t.Helper()
-	if err := os.RemoveAll(b.path(root)); err != nil {
-		t.Fatal(err)
+	for _, path := range append(b.links(root), b.path(root)) {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1627,7 +1646,13 @@ func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
 	}{
 		"no error":                            {plain(fails(nil)), true},
 		"a plain mapping of a logical volume": {plain(nil), true},
-		"a plain mapping of a disk":           {plain(starts(disk, with(target, func(b *fakeBlock) { b.slaves = []string{"sda"} }))), true},
+		"beside a device that is unreadable before": {plain(func(w *world) {
+			other := fakeBlock{kname: "dm-5", dev: "252:5", name: "other", uuid: "LVM-def"}
+			w.blocks = []fakeBlock{disk, lv, target, other}
+			w.before = func(t *testing.T, root string) { unreadable(t, other.path(root, "dm", "uuid")) }
+			w.remove = func(t *testing.T, root string) { target.remove(t, root); other.remove(t, root) }
+		}), true},
+		"a plain mapping of a disk": {plain(starts(disk, with(target, func(b *fakeBlock) { b.slaves = []string{"sda"} }))), true},
 		"beside another container's integrity layer": {plain(starts(disk, lv, target,
 			with(layer, func(b *fakeBlock) { b.name, b.uuid = "other_dif", "CRYPT-SUBDEV-"+header+"-other_dif" }))), true},
 
@@ -1725,6 +1750,63 @@ func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
 			}
 			if !tc.closed && err != tc.err { //nolint:errorlint // the error is to be the same one
 				t.Errorf("closeMapping = %v, want %v as it is", err, tc.err)
+			}
+		})
+	}
+}
+
+// A host can have many mappings. Before a removal, only the target and what is beneath it
+// are read, and nothing more after one that succeeded.
+func TestCloseSearchesSysfsOnlyForWhatIsLeft(t *testing.T) {
+	disk := fakeBlock{kname: "sda", dev: "8:0"}
+	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-0-bs-vg_vol", slaves: []string{"sda"}}
+	other := fakeBlock{kname: "dm-2", dev: "252:2", name: "other", uuid: "LVM-abc"}
+	for name, tc := range map[string]struct {
+		err      error
+		searches bool
+	}{
+		"removed":                          {nil, false},
+		"removed, but a layer may be left": {&dmcrypt.Error{Kind: dmcrypt.ErrStillLive}, true},
+		"held":                             {&dmcrypt.Error{Kind: dmcrypt.ErrBusy}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := newSysfs(t, disk, target, other)
+			watch, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+			if err != nil {
+				t.Fatalf("watching the directory of all devices: %v", err)
+			}
+			defer func() { _ = unix.Close(watch) }()
+			if _, err = unix.InotifyAddWatch(watch, filepath.Join(root, "class", "block"), unix.IN_OPEN); err != nil {
+				t.Fatalf("watching the directory of all devices: %v", err)
+			}
+			searched := func() bool {
+				n, readErr := unix.Read(watch, make([]byte, 4096))
+				if readErr != nil && !errors.Is(readErr, unix.EAGAIN) {
+					t.Fatalf("reading the watch: %v", readErr)
+				}
+				return n > 0
+			}
+
+			err = closeMapping(context.Background(), target.name, closeSteps{
+				sysfs: root,
+				lookup: func(_ context.Context, name string) (*dmcrypt.Mapping, error) {
+					return &dmcrypt.Mapping{Name: name, UUID: target.uuid, Major: 252, Minor: 1}, nil
+				},
+				deactivate: func(context.Context, string) error {
+					if searched() {
+						t.Error("all devices were listed before the removal")
+					}
+					if !errors.Is(tc.err, dmcrypt.ErrBusy) {
+						target.remove(t, root)
+					}
+					return tc.err
+				},
+			})
+			if got := searched(); got != tc.searches {
+				t.Errorf("all devices were listed after the removal: %v, want %v", got, tc.searches)
+			}
+			if held := errors.Is(tc.err, dmcrypt.ErrBusy); (err != nil) != held {
+				t.Errorf("closeMapping = %v, want an error: %v", err, held)
 			}
 		})
 	}
