@@ -1515,10 +1515,10 @@ func computesMerges(t *testing.T, p ciPull) bool {
 	return false
 }
 
-// ciWeaker says that this host shows less than the tests can show. The caller
-// checks what there is to see here, and that is enough on a desk. In CI it is a
-// failure, or the full check could end there and nobody would know. Both hosts
-// of the workflow set CI.
+// ciWeaker says that this host shows less than the tests can show, for want of a
+// newer tool. The caller checks what there is to see here, and that is enough on a
+// desk. In CI it is a failure, or the full check could end there and nobody would
+// know. Both hosts of the workflow set CI.
 func ciWeaker(t *testing.T, what, remedy string) {
 	t.Helper()
 	if os.Getenv("CI") == "true" {
@@ -1555,8 +1555,9 @@ func ciUTF8(t *testing.T) string {
 }
 
 // losesNames reports whether bash, in the locale of this environment, reads past
-// a NUL that follows half a character. If not, only checkCIStructure can see that
-// the workflow does not set its own locale, and the scenario must pass without it.
+// a NUL that follows half a character. Older ones do. One that does not is right,
+// and no fault of the host, in CI as on a desk: the scenario must then pass without
+// the locale of the workflow, and checkCIStructure still demands that locale.
 func losesNames(t *testing.T, env []string) bool {
 	t.Helper()
 	cmd := exec.Command("bash", "-c", `builtin printf 'a\303\0b\0' | while IFS= read -r -d '' name; do echo "$name"; done`)
@@ -1565,11 +1566,7 @@ func losesNames(t *testing.T, env []string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loses := !strings.HasSuffix(string(out), "\nb\n")
-	if !loses {
-		ciWeaker(t, "this bash keeps every name, so nothing shows why the workflow sets LC_ALL", "use a bash that loses one, such as 5.2, or drop this check if no bash does any more")
-	}
-	return loses
+	return !strings.HasSuffix(string(out), "\nb\n")
 }
 
 // ciPage is a page long enough that git follows it through a rename.
