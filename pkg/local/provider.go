@@ -1557,7 +1557,7 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	return nil
 }
 
-// wipe zero-fills the LV (not the mapping) with blkdiscard --zeroout; snapshot CoW extents are out of reach. A failure undoes its activation.
+// wipe zero-fills the whole LV (not the mapping) through blockDevices.ZeroOut; snapshot CoW extents are out of reach. A failure undoes its activation.
 func (p *Provider) wipe(ctx context.Context, volID string, wasActive bool) error {
 	if err := p.activate(ctx, volID); err != nil {
 		return err
