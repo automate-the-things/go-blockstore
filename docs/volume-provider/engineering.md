@@ -24,17 +24,19 @@ Defined at `pkg/common/provider.go:33`. Every method takes a `context.Context` f
 
 | Method | Contract |
 |---|---|
-| `Provision(VolumeSpec) (Volume, error)` | Creates a volume of at least `SizeBytes` usable bytes |
+| `Provision(VolumeSpec) (Volume, error)` | Creates a volume of at least `SizeBytes` usable bytes. Returns `ErrAlreadyExists` for a name in use and `ErrSnapshotNotFound` when `SourceSnapshotID` names no snapshot. Pass the returned `Volume.ID` to the other methods |
 | `Attach(volID, NodeID) (AttachInfo, error)` | Exposes the block device. See [Nodes](#nodes) for the node argument |
 | `Detach(volID, NodeID) error` | Removes the block device. Takes the same node argument as `Attach` |
-| `Mount(volID, target, MountOptions) error` | Returns `ErrNotAttached` when the volume is not attached, and `ErrNotPrimary` on a replicated secondary |
+| `Mount(volID, target, MountOptions) error` | Returns `ErrNotAttached` when the volume is not attached, and `ErrNotPrimary` on a replicated secondary. Returns `ErrInvalidArgument` when `MountOptions.FSType` is empty and the provider knows no filesystem type for the volume |
 | `Unmount(volID, target) error` | A target that is not mounted is not an error |
 | `Resize(volID, newSize) error` | See [Resize](#resize) |
-| `Snapshot(volID, name) (SnapshotID, error)` | A replicated volume must be primary on this node. If not, returns `ErrNotPrimary` |
-| `ListSnapshots(volID) ([]SnapshotInfo, error)` | No snapshots gives an empty slice and a nil error |
-| `DeleteSnapshot(SnapshotID) error` | Removes one snapshot |
+| `Snapshot(volID, name) (SnapshotID, error)` | Returns `ErrAlreadyExists` when the volume has a snapshot of that name. A replicated volume must be primary on this node. If not, returns `ErrNotPrimary` |
+| `ListSnapshots(volID) ([]SnapshotInfo, error)` | No snapshots gives an empty slice and a nil error. Do not rely on the order |
+| `DeleteSnapshot(SnapshotID) error` | Removes one snapshot. Returns `ErrSnapshotNotFound` when it does not exist. Volumes restored from it are not affected |
 | `Delete(volID) error` | Returns `ErrHasSnapshots` while snapshots exist |
 | `Status(volID) (VolumeStatus, error)` | Reports state, usable size, attached nodes and replication state |
+
+Every method that takes a volume ID returns `ErrNotFound` when the volume does not exist.
 
 #### Nodes
 
@@ -51,11 +53,11 @@ Defined at `pkg/common/types.go:131`.
 
 | Field | Meaning |
 |---|---|
-| `Name` | Volume name. Each provider sets its own allowlist |
-| `SizeBytes` | Usable bytes. Provider overhead is added on top |
+| `Name` | Volume name. Each provider sets its own allowlist. Both providers return it as `Volume.ID` |
+| `SizeBytes` | Usable bytes. Provider overhead is added on top. Zero or less returns `ErrInvalidArgument` |
 | `StorageClass` | Provider-specific class. Neither provider has any; a value returns `ErrUnsupported` |
 | `Replicas` | `0` means the provider's natural count: 1 for local, 2 for a replicated pair. Negative returns `ErrInvalidArgument`. A count the provider cannot serve returns `ErrUnsupported` |
-| `FSType` | Filesystem to create: `ext4` or `xfs`, and for `local` also `ext2` or `ext3`. Empty leaves a raw device. The `drbd` provider creates it at the first read-write mount |
+| `FSType` | Filesystem to create: `ext4` or `xfs`, and for `local` also `ext2` or `ext3`. Any other type returns `ErrInvalidArgument`. Empty leaves a raw device. The `drbd` provider creates it at the first read-write mount |
 | `SourceSnapshotID` | Restores the new volume from this snapshot. `FSType` must then be empty, or the call returns `ErrInvalidArgument` |
 | `Labels` | Caller metadata. The `drbd` provider reads `drbd.minor` and `drbd.port`, which must be given together, and refuses other `drbd.` labels. The local provider ignores labels |
 
@@ -70,7 +72,7 @@ Defined at `pkg/common/types.go:131`.
 | `ReplConnState` | `pkg/common/types.go:67` | `unknown`, `standalone`, `connecting`, `sync-source`, `sync-target`, `uptodate`, `inconsistent`, `down` |
 | `Volume` | `pkg/common/types.go:192` | `ID`, `Spec` |
 | `VolumeStatus` | `pkg/common/types.go:201` | `ID`, `State`, `SizeBytes`, `AttachedNodes`, `Replication` |
-| `SnapshotInfo` | `pkg/common/types.go:234` | `ID`, `VolumeID`, `Name`, `CreatedAt`, `SizeBytes` |
+| `SnapshotInfo` | `pkg/common/types.go:234` | `ID`, `VolumeID`, `Name`, `CreatedAt`, `SizeBytes`. `SizeBytes` is the space the snapshot occupies, not the size of the volume |
 | `AttachInfo` | `pkg/common/types.go:256` | `DevicePath`, `Node` |
 | `MountOptions` | `pkg/common/types.go:265` | `ReadOnly`, `FSType`, `Flags` |
 | `ReplState` | `pkg/common/types.go:281` | `Conn`, `Role`, `Peer` |
@@ -88,31 +90,33 @@ Defined at `pkg/common/coordinator.go:39` and `:107`. Implement them over the co
 
 | Method | Contract |
 |---|---|
-| `AcquireLease(key, ttl)` | Does not wait. A held lease returns `ErrLeaseHeld`. The TTL is rounded up to whole seconds, with a floor of one second |
-| `CompareAndSwap(key, expect, set)` | A nil `expect` means create only. A mismatch returns `false` and a nil error |
-| `Get(key)` | An absent key returns nil and a nil error. An empty value returns a non-nil, zero-length slice |
-| `Put(key, value)` | Writes unconditionally |
-| `Delete(key)` | Deleting an absent key succeeds |
-| `Watch(prefix)` | The channel closes when the context ends or the backend stops. Errors come only from the call itself |
-| `Lease.Renew` | Extends the lease for another TTL. Returns an error once the lease has expired or been released |
-| `Lease.Release` | Deletes the lease key and closes `Done`. Safe to repeat after it succeeds. A failed release leaves `Done` open |
-| `Lease.Done` | Closes when the lease is over |
-| `Lease.Key` | The lease key |
+| `AcquireLease(key, ttl) (Lease, error)` | Does not wait. A held lease returns `ErrLeaseHeld`; wrap the backend's own error with it. The TTL is rounded up to whole seconds, with a floor of one second |
+| `CompareAndSwap(key, expect, set) (bool, error)` | A nil `expect` means create only. Any other `expect`, including an empty slice, needs an existing key with that value. A mismatch returns `false` and a nil error |
+| `Get(key) ([]byte, error)` | An absent key returns nil and a nil error. An empty value returns a non-nil, zero-length slice |
+| `Put(key, value) error` | Writes unconditionally |
+| `Delete(key) error` | Deleting an absent key succeeds |
+| `Watch(prefix) (<-chan Event, error)` | Delivers every change to keys under the prefix. The channel closes when the context ends or the backend stops the watch. If the context has not ended, call `Watch` again. Errors come only from the call itself |
+| `Lease.Renew() error` | Extends the lease for another TTL. Returns an error once the lease has expired or been released |
+| `Lease.Release() error` | Deletes the lease key and closes `Done`. Safe to repeat after it succeeds. A failed release leaves `Done` open and the lease may still be held, so call it again |
+| `Lease.Done() <-chan struct{}` | Closes when the lease expires or is released |
+| `Lease.Key() string` | The lease key |
 
-An implementation without consensus may reject `AcquireLease` and `Watch`.
+`AcquireLease` creates the lease key. The key is deleted when the lease is released or expires.
+
+An implementation without consensus may reject `AcquireLease` and `Watch` with an error of its own.
 
 ### Liveness
 
-`LivenessOracle` (`pkg/common/liveness.go:94`) has one method, `AttachmentLiveness(ctx, volID) (Liveness, error)`. It answers whether the owner of an attachment is still there. The answer is `LivenessHeld` or `LivenessReleased`. Call it through `LivenessOf` (`pkg/common/liveness.go:111`), which returns `ErrLivenessIndeterminate` for a nil oracle, a failed call or an undefined value. An unknown answer therefore never reads as released. The local provider takes an oracle in its [options](../local-volumes/engineering.md#options).
+`LivenessOracle` (`pkg/common/liveness.go:94`) has one method, `AttachmentLiveness(ctx, volID) (Liveness, error)`. It answers whether the owner of an attachment is still there. The answer, of type `Liveness`, is `LivenessHeld` or `LivenessReleased`; `Liveness.Valid()` reports whether a value is one of the two. An implementation that cannot tell returns an error, never `LivenessReleased`. Call it through `LivenessOf(ctx, oracle, volID) (Liveness, error)` (`pkg/common/liveness.go:111`), which returns `ErrLivenessIndeterminate` for a nil oracle, a failed call or an undefined value. An unknown answer therefore never reads as released. The local provider takes an oracle in its [options](../local-volumes/engineering.md#options).
 
 ### Registry
 
 | Function | Behaviour |
 |---|---|
-| `RegisterProvider(name, creator)` | Panics on a nil creator or a duplicate name (`pkg/factory/factory.go:41`) |
-| `NewProvider(name, settings)` | Returns `ErrProviderNotRegistered` for an unknown name. Otherwise returns what the creator returns, including its configuration and preflight errors (`pkg/factory/factory.go:55`) |
-| `ListProviders()` | Names in no fixed order. Sort them before printing |
-| `IsRegistered(name)` | Reports whether a name is registered |
+| `RegisterProvider(name, creator)` | Adds a `ProviderCreator` under a name. Panics on a nil creator or a duplicate name (`pkg/factory/factory.go:41`) |
+| `NewProvider(name, settings) (common.VolumeProvider, error)` | Returns `ErrProviderNotRegistered` for an unknown name. Otherwise returns what the creator returns, including its configuration and preflight errors (`pkg/factory/factory.go:55`) |
+| `ListProviders() []string` | Names in no fixed order. Sort them before printing |
+| `IsRegistered(name) bool` | Reports whether a name is registered |
 
 The registry is safe for concurrent use. The constant `ProviderNameDRBD` holds the name `drbd` and exists only with the `drbd` build tag. The `local` name has no constant.
 
@@ -151,7 +155,7 @@ Match with `errors.Is`. Providers wrap these with detail. Each provider also exp
 
 `ErrLivenessIndeterminate` is in `pkg/common/liveness.go:68`. The rest are in `pkg/common/errors.go`.
 
-In the `drbd` provider, a malformed volume ID passed to any method except `Provision` matches both `ErrNotFound` and `ErrInvalidArgument`.
+In the `drbd` provider, a malformed volume ID passed to any method except `Provision` matches both `ErrNotFound` and `ErrInvalidArgument`. In the `local` provider it matches only `ErrInvalidArgument`.
 
 ## Configuration
 
@@ -169,8 +173,8 @@ In the `drbd` provider, a malformed volume ID passed to any method except `Provi
 ### Add a provider
 
 1. Implement `VolumeProvider`, and `ReplicatedProvider` if it replicates.
-2. Write a constructor of type `factory.ProviderCreator`: `func(settings map[string]string) (common.VolumeProvider, error)`. It rejects unknown keys.
-3. Add a file to `pkg/factory` that calls `RegisterProvider` from `init`. Gate it with a build tag if it needs extra tooling. `pkg/factory/factory_drbd.go` is the model.
+2. Write a constructor of type `factory.ProviderCreator`: `func(settings map[string]string) (common.VolumeProvider, error)`. It rejects unknown keys. When it fails, it returns a literal `nil` provider: a nil pointer of your own type would not compare equal to `nil`.
+3. Add a file to `pkg/factory` that calls `RegisterProvider` from `init`. Gate it with a build tag if it needs extra tooling. `pkg/factory/factory_drbd.go` is the model. A provider outside this repository calls `factory.RegisterProvider` from its own package, and the program imports that package.
 
 ## Persistence
 
