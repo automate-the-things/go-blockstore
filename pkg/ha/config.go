@@ -204,20 +204,28 @@ func (c Config) withDefaults() Config {
 // value, because these are settings someone typed and someone has to correct.
 func (c Config) Validate() error {
 	if c.NodeID == "" {
-		return fmt.Errorf("%w: NodeID is required", common.ErrInvalidArgument)
+		return &common.ArgumentError{Name: "NodeID", Reason: "NodeID is required"}
 	}
 	if c.LeaseTTL < time.Second {
-		return fmt.Errorf("%w: LeaseTTL %s is below the Coordinator's one-second lease granularity",
-			common.ErrInvalidArgument, c.LeaseTTL)
+		return &common.ArgumentError{
+			Name:   "LeaseTTL",
+			Reason: fmt.Sprintf("LeaseTTL %s is below the Coordinator's one-second lease granularity", c.LeaseTTL),
+		}
 	}
 	// A division, because RenewInterval*3 can overflow.
 	if c.RenewInterval > c.LeaseTTL/3 {
-		return fmt.Errorf("%w: RenewInterval %s leaves no room to retry before LeaseTTL %s: need RenewInterval*3 <= LeaseTTL",
-			common.ErrInvalidArgument, c.RenewInterval, c.LeaseTTL)
+		return &common.ArgumentError{
+			Name: "RenewInterval",
+			Reason: fmt.Sprintf("RenewInterval %s leaves no room to retry before LeaseTTL %s: need RenewInterval*3 <= LeaseTTL",
+				c.RenewInterval, c.LeaseTTL),
+		}
 	}
 	if c.PromoteGuard >= c.LeaseTTL {
-		return fmt.Errorf("%w: PromoteGuard %s is not less than LeaseTTL %s, so no promotion could ever be initiated",
-			common.ErrInvalidArgument, c.PromoteGuard, c.LeaseTTL)
+		return &common.ArgumentError{
+			Name: "PromoteGuard",
+			Reason: fmt.Sprintf("PromoteGuard %s is not less than LeaseTTL %s, so no promotion could ever be initiated",
+				c.PromoteGuard, c.LeaseTTL),
+		}
 	}
 	return nil
 }

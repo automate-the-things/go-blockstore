@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
@@ -147,7 +148,10 @@ func (r execRunner) Run(ctx context.Context, name string, args ...string) ([]byt
 	if _, ok := allow[name]; !ok {
 		return nil, &CommandError{
 			Cmd: name, Args: args, ExitCode: -1,
-			Err: fmt.Errorf("%w: %q is not a program this provider runs", common.ErrInvalidArgument, name),
+			Err: &common.ArgumentError{
+				Name:   "command",
+				Reason: strconv.Quote(name) + " is not a program this provider runs",
+			},
 		}
 	}
 

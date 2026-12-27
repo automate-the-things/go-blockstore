@@ -131,7 +131,7 @@ func (execRunner) Run(ctx context.Context, stdin []byte, name string, args ...st
 				Stdout: strings.TrimSpace(stdout.String()),
 			}
 		}
-		return stdout.Bytes(), fmt.Errorf("go-blockstore/local: running %s: %w", name, err)
+		return stdout.Bytes(), &RunError{Op: opRun, Program: name, Err: err}
 	}
 	return stdout.Bytes(), nil
 }
@@ -144,7 +144,7 @@ func runCommand(cmd *exec.Cmd, stdin []byte) error {
 
 	pipe, err := cmd.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("go-blockstore/local: opening stdin for %s: %w", cmd.Path, err)
+		return &RunError{Op: opOpenStdin, Program: cmd.Path, Err: err}
 	}
 	if err := cmd.Start(); err != nil {
 		_ = pipe.Close()
