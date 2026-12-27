@@ -216,7 +216,7 @@ jobs:
             inside && /^## / { exit }
             inside { print }
           ' CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
+          if ! grep -q '[^[:space:]]' release-notes.md; then
             echo "FAIL: extracted an empty section for ${VERSION} from CHANGELOG.md"
             exit 1
           fi
