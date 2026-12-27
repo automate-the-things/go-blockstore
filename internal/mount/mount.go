@@ -44,7 +44,8 @@ type Mounter interface {
 	Unmount(ctx context.Context, target string) error
 }
 
-// System returns the real Mounter: it pins a target to a descriptor and then
-// operates on the descriptor. Off Linux it refuses, because a target cannot be
-// pinned there.
+// System returns the real Mounter: it pins a directory to a descriptor and
+// addresses the operation through it, the target itself for a mount and the
+// target's parent for an unmount. Off Linux it refuses, because a target cannot
+// be pinned there.
 func System() Mounter { return systemMounter{} }

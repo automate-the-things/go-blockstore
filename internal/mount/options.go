@@ -20,10 +20,8 @@ import "strings"
 // mount(2) takes the generic options as bits in its flags argument and the
 // filesystem-specific ones as a comma-separated data string, and getting the
 // split wrong is silent: a security option like nosuid handed over as data is
-// simply not applied. Classifying every option here rather than at the call site
-// makes an unclassified one impossible — the allowlist and the classification
-// are the same table, so a token cannot be permitted without saying where it
-// goes.
+// simply not applied. The table that classifies the options is also the one
+// Lookup answers from, so Lookup permits no token without saying where it goes.
 type Option struct {
 	// Flag is the MS_* bit this option sets, or 0 for a data option and for the
 	// options that name a kernel default and therefore set nothing.
@@ -116,10 +114,10 @@ func Arguments(readOnly bool, flags []string) (uintptr, string) {
 }
 
 // Lookup reports how an option reaches the kernel, and whether it is permitted
-// at all. A provider may accept a subset of these — it validates with Lookup
-// and refuses what it does not want — but never a superset: an option outside
-// the table has no classification, and applying one unclassified is how a
-// security option like nosuid gets passed as data and quietly not applied.
+// at all. A provider may accept a subset of these, by refusing some that Lookup
+// permits or by keeping a list of its own, but never a superset: an option
+// outside the table has no classification, and Arguments drops it, so a security
+// option like nosuid would quietly not be applied.
 func Lookup(name string) (Option, bool) {
 	option, ok := flagTable[name]
 	return option, ok
