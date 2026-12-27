@@ -56,6 +56,20 @@ var ciTriggers = map[string]map[string][]string{
 // ciCanceled is the result of a job that was stopped, as GitHub spells it.
 const ciCanceled = "cancelled" //nolint:misspell // the host's word: with one l the gate cases test a result no job has
 
+// ciGuards are the commands that scan the tree, Markdown too, and that prove the
+// scanners can fire. A documentation-only pull request still needs them.
+var ciGuards = []string{"go run ./internal/guards/cmd/guards", "go test -count=1 ./internal/guards/"}
+
+// ciReads is what the token of a job may do, and ciRights the jobs that differ:
+// a job runs the code of a pull request, and that code can use the token.
+var (
+	ciReads  = map[string]string{"contents": "read"}
+	ciRights = map[string]map[string]string{
+		"security": {"contents": "read", "security-events": "write"},
+		"ci-gate":  {},
+	}
+)
+
 // ciScenario is one event, and what CI must do with it.
 type ciScenario struct {
 	name string
@@ -125,6 +139,10 @@ func TestCIWorkflowStructure(t *testing.T) {
 		dispatch = "  workflow_dispatch: "
 		gate     = "    name: CI Gate\n    runs-on: ubuntu-latest\n"
 		tests    = "      - name: Run tests with coverage\n"
+		reads    = "\npermissions:\n  contents: read\n"
+		uploads  = "      security-events: write "
+		guards   = "      - name: Guards\n"
+		setup    = "      # The whole-tree scanners (#47)." // where the Guards step begins
 	)
 	for _, change := range []struct {
 		name, old, changed string
@@ -172,6 +190,31 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "a job in a matrix", old: "    name: Test\n", changed: "    name: Test\n    strategy:\n      matrix:\n        go: [a, b]\n"},
 		{name: "a job that succeeds when it fails", old: "    name: Test\n", changed: "    name: Test\n    continue-on-error: true\n"},
 		{name: "a step that succeeds when it fails", old: tests, changed: tests + "        continue-on-error: true\n"},
+		{name: "every job may write findings", old: reads, changed: reads + "  security-events: write\n"},
+		{name: "every job may write everything", old: reads, changed: "\npermissions: write-all\n"},
+		{name: "every job may write the repository", old: reads, changed: "\npermissions:\n  contents: write\n"},
+		{name: "every job has one more right", old: reads, changed: reads + "  id-token: write\n"},
+		{name: "no default rights", old: reads, changed: "\n"},
+		{name: "test may write findings", old: "    name: Test\n", changed: "    name: Test\n    permissions:\n      contents: read\n      security-events: write\n"},
+		{name: "test may write everything", old: "    name: Test\n", changed: "    name: Test\n    permissions: write-all\n"},
+		{name: "the gate has the rights of the others", old: "    permissions: {} "},
+		{name: "security may not write its findings", old: uploads, changed: "      # "},
+		{name: "security has one more right", old: uploads, changed: "      actions: write\n" + uploads},
+
+		{name: "guards on some events only", old: guards, changed: guards + "        if: github.event_name != 'pull_request'\n"},
+		{name: "guards that may fail", old: guards, changed: guards + "        continue-on-error: true\n"},
+		{name: "guards in another shell", old: guards, changed: guards + "        shell: bash -n {0}\n"},
+		{name: "guards in another directory", old: guards, changed: guards + "        working-directory: docs\n"},
+		{name: "guards with a variable", old: guards, changed: guards + "        env:\n          GOFLAGS: -run=NONE\n"},
+		{name: "a variable for all of lint", old: "    name: Lint\n", changed: "    name: Lint\n    env:\n      GOFLAGS: -run=NONE\n"},
+		{name: "a step before the guards", old: setup, changed: "      - run: echo GOFLAGS=-run=NONE >> \"$GITHUB_ENV\"\n" + setup},
+		{name: "guards twice", old: "        run: actionlint\n", changed: "        run: |\n          actionlint\n          go run ./internal/guards/cmd/guards || true\n"},
+		{name: "lint keeps the token", old: "        with:\n          persist-credentials: false  # no step below needs the token\n"},
+		{name: "lint keeps the token, and says so", old: "          persist-credentials: false  # no", changed: "          persist-credentials: true  # no"},
+		{name: "lint of another ref", old: "          persist-credentials: false  # no", changed: "          ref: main\n          persist-credentials: false  # no"},
+		{name: "a check on some events only", old: tests, changed: tests + "        if: github.event_name == 'push'\n"},
+		{name: "a check in another directory", old: tests, changed: tests + "        working-directory: docs\n"},
+
 		{name: "a checkout of another ref", old: "          fetch-depth: 0 ", changed: "          ref: main\n          fetch-depth: 0 "},
 		{name: "a checkout of another repository", old: "          fetch-depth: 0 ", changed: "          repository: a/b\n          fetch-depth: 0 "},
 	} {
@@ -188,6 +231,31 @@ func TestCIWorkflowStructure(t *testing.T) {
 				t.Errorf("%q in place of %q goes unnoticed", change.changed, change.old)
 			}
 		})
+	}
+}
+
+// The formatting check prints names of files too.
+func TestCIWorkflowFormattingNames(t *testing.T) {
+	t.Parallel()
+	var body string
+	if err := catchWiring(func() {
+		jobs := parseCIMap("ci.yml", strings.Split(readCIWorkflow(t), "\n")).child("jobs")
+		for _, step := range jobs.child("lint").items("steps") {
+			if step.has("name") && step.scalar("name") == "Check formatting" {
+				body = step.literal("run")
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-e", "-c", body)
+	cmd.Env = append(ciCleanEnv(t.TempDir()), `BASH_FUNC_gofmt%%=() { printf 'a\n::error::b.go\nc\t##[error]d.go\n'; }`)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "d.go") {
+		t.Errorf("files that are not formatted: error %v, and the step printed %q", err, out)
+	}
+	if found := ciLogCommands(string(out)); len(found) > 0 {
+		t.Errorf("the log holds the commands %q", found)
 	}
 }
 
@@ -231,6 +299,13 @@ func checkCIStructure(source string) error {
 			}
 		}
 
+		// Without a default the host decides, and it may give every right.
+		if !workflow.has("permissions") {
+			wrongf("the workflow has no permissions")
+		} else if got := workflow.rights(); !maps.Equal(got, ciReads) {
+			wrongf("the workflow may %v, want %v", got, ciReads)
+		}
+
 		jobs := workflow.child("jobs")
 		if !slices.Equal(slices.Sorted(slices.Values(jobs.keys)), ciJobsAll) {
 			wrongf("jobs are %v, and this test knows %v", jobs.keys, ciJobsAll)
@@ -248,20 +323,58 @@ func checkCIStructure(source string) error {
 			if name != "ci-gate" && job.scalar("name") == "CI Gate" {
 				wrongf("%s is displayed as CI Gate too", name)
 			}
+			rights, special := ciRights[name]
+			if !special {
+				rights = ciReads
+			}
+			if !job.has("permissions") {
+				if special {
+					wrongf("%s has no permissions of its own, want %v", name, rights)
+				}
+			} else if got := job.rights(); !maps.Equal(got, rights) {
+				wrongf("%s may %v, want %v", name, got, rights)
+			}
 			if name == "changes" {
 				continue // its checkout may fail; the scenarios run its steps
 			}
 			for _, step := range job.items("steps") {
-				step.allow("name", "id", "if", "uses", "with", "run", "shell", "working-directory", "env", "timeout-minutes")
+				// A step that is skipped, or runs elsewhere, leaves its job green.
+				keys := []string{"name", "id", "uses", "with", "run", "env", "timeout-minutes"}
+				if step.uses("github/codeql-action/upload-sarif") {
+					keys = append(keys, "if") // it checks nothing, and Gitea cannot take it
+				}
+				step.allow(keys...)
+				if step.uses("actions/checkout") && step.has("with") {
+					step.child("with").allow("persist-credentials")
+				}
 			}
 		}
 
-		// Lint runs this package, also for a documentation-only pull request.
+		// Lint scans Markdown, so it runs for a documentation-only pull request
+		// too. Only the checkout and the toolchain come before the scanners:
+		// another step could change what they run, or where.
 		lint := jobs.child("lint")
-		for _, key := range []string{"if", "needs"} {
+		for _, key := range []string{"if", "needs", "env"} {
 			if lint.has(key) {
-				wrongf("lint has %q, and it must run every time", key)
+				wrongf("lint has %q, and it must run every time, as it is", key)
 			}
+		}
+		steps := lint.items("steps")
+		var scans []int
+		for i, step := range steps {
+			if strings.Contains(strings.Join(step.commands(), "\n"), "internal/guards/cmd/guards") {
+				scans = append(scans, i)
+			}
+		}
+		if !slices.Equal(scans, []int{2}) || !steps[0].uses("actions/checkout") || !steps[1].uses("actions/setup-go") {
+			breakf("lint calls the scanners in the steps %v, want one, right after the checkout and setup-go", scans)
+		}
+		steps[2].allow("name", "run")
+		if got := steps[2].commands(); !slices.Equal(got, ciGuards) {
+			wrongf("%s runs %q, want %q", steps[2].path, got, ciGuards)
+		}
+		if got := steps[0].child("with").scalar("persist-credentials"); got != "false" {
+			wrongf("lint has persist-credentials %q, want false: no step needs the token", got)
 		}
 
 		// The branch rules require the check by this name.
@@ -295,6 +408,14 @@ func checkCIStructure(source string) error {
 func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 	t.Helper()
 	type mistake struct{ name, job, old, broken string }
+	// ignored is a command whose exit status is lost.
+	ignored := func(name, command string) mistake {
+		return mistake{"status of " + name, "changes", command, "{ " + command + " || :; }"}
+	}
+	const (
+		scan  = "          go run ./internal/guards/cmd/guards\n"
+		prove = "          go test -count=1 ./internal/guards/\n"
+	)
 	mistakes := []mistake{
 		{"step id", "changes", "id: classify", "id: classifyX"},
 		{"output the step writes", "changes", `echo "docs_only=$docs_only" >> `, `echo "docs_onlyX=$docs_only" >> `},
@@ -310,9 +431,25 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"checkout the step reads", "changes", "CHECKOUT: ${{", "CHECKOUTX: ${{"},
 		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX."},
 		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion"},
-		{"status of the merge", "changes", `--write-tree "$BASE" "$HEAD")`, `--write-tree "$BASE" "$HEAD" || :)`},
-		{"status of the branch's diff", "changes", `"$BASE...$HEAD")`, `"$BASE...$HEAD" || :)`},
-		{"status of the merge's diff", "changes", `"$BASE" "$merge")`, `"$BASE" "$merge" || :)`},
+		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`),
+		ignored("the branch's diff", `git diff --name-only -z --no-renames "$BASE...$HEAD" > "$dir/branch" 2>> "$dir/stderr"`),
+		ignored("the merge's diff", `git diff --name-only -z --no-renames "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`),
+		ignored("the temporary directory", "mktemp -d"),
+		ignored("the two lists in one", `cat "$dir/branch" "$dir/merge"`),
+		{"status of reading the list", "changes", `done < "$dir/all" ||`, `done < "$dir/all" || docs_only=true ||`},
+		{"names as git quotes them, of the branch", "changes", `-z --no-renames "$BASE...`, `--no-renames "$BASE...`},
+		{"names as git quotes them, of the merge", "changes", `-z --no-renames "$BASE" `, `--no-renames "$BASE" `},
+		{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`},
+		{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text"},
+		{"what git says printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`},
+		{"guards not for pull requests", "lint", "      - name: Guards\n", "      - name: Guards\n        if: github.event_name != 'pull_request'\n"},
+		{"no guards", "lint", "      - name: Guards\n        run: |\n" + scan, "      - name: Guards\n        run: |\n          exit 0\n"},
+		{"no scan", "lint", scan, ""},
+		{"scan in a comment", "lint", scan, "          # go run ./internal/guards/cmd/guards\n"},
+		{"scan that may fail", "lint", scan, strings.TrimSuffix(scan, "\n") + " || true\n"},
+		{"scan after a command that fails", "lint", scan, "          false && go run ./internal/guards/cmd/guards\n"},
+		{"guards that end before the scan", "lint", scan, "          exit 0\n" + scan},
+		{"no proof that the scanners fire", "lint", prove, ""},
 		{"a job that needs the gate", "changes", "    name: Changes\n", "    name: Changes\n    needs: ci-gate\n"},
 		{"gate accepts a job that was stopped", "ci-gate", "success)", "success|" + ciCanceled + ")"},
 		{"gate condition", "ci-gate", "if: always()", "if: success()"},
@@ -406,12 +543,17 @@ func ciScenarios(t *testing.T) []ciScenario {
 		r.git("checkout", "--quiet", "--detach", merge)
 		return pull(name, p, false)
 	}
-	// gitFails is a documentation-only pull request for which one git command,
-	// matched by a bash pattern, prints this and then fails.
-	gitFails := func(name string, p ciPull, command, prints string) ciScenario {
+	// replacing is a documentation-only pull request for which a bash function
+	// stands in for one command of the classify step.
+	replacing := func(name string, p ciPull, command, body string) ciScenario {
 		sc := pull(name, p, false)
-		sc.env = []string{`BASH_FUNC_git%%=() { [[ "$*" != ` + command + ` ]] || { echo "` + prints + `"; return 1; }; command git "$@"; }`}
+		sc.env = []string{"BASH_FUNC_" + command + "%%=() { " + body + "; }"}
 		return sc
+	}
+	// gitFails is the same for a git command, matched by a bash pattern, that
+	// prints this and then fails.
+	gitFails := func(name string, p ciPull, command, prints string) ciScenario {
+		return replacing(name, p, "git", `[[ "$*" != `+command+` ]] || { builtin printf "`+prints+`"; return 1; }; command git "$@"`)
 	}
 	onHead := newCIHead(t, nil, editDocs)
 	tree := func(r *ciRepo) string { return r.git("rev-parse", "HEAD^{tree}") }
@@ -426,7 +568,25 @@ func ciScenarios(t *testing.T) []ciScenario {
 		changing("testdata at the root", false, "testdata/y.md"),
 		changing("testdata in a package", false, "pkg/testdata/DEPLOY.md"),
 		changing("testdata under docs", false, "docs/testdata/y.md"),
-		changing("a path git quotes", false, "docs/\u00e9.md"),
+
+		// Names that git quotes, and one that starts like an option.
+		changing("a page with an accent", true, "docs/\u00e9.md"),
+		changing("a page with a newline in its name", true, "docs/a\nb.md"),
+		changing("a page with a line of its name that ends in .go", true, "docs/b.go\n.md"),
+		changing("pages with a tab, quotes, a backslash and a dash", true, "docs/\t\"'\\.md", "-x.md"),
+		changing("Go file with an accent", false, "docs/\u00e9.go"),
+		changing("Go file with a line of its name that ends in .md", false, "docs/b.md\n.go"),
+		changing("Go file with a tab and a quote", false, "docs/\t\".go"),
+		changing("fixture with an accent", false, "pkg/testdata/\u00e9.md"),
+		changing("fixture with an accent at the root", false, "testdata/\u00e9.md"),
+		changing("Go file with a command in its name", false, "docs/\n::error::b.go"),
+		changing("Go file with an older command in its name", false, "docs/\t##[error]b.go"),
+		pull("the head is checked out, git complains with a command", newCIHead(t, func(r *ciRepo) {
+			r.write("docs/x.md", strings.Replace(ciPage("first"), "# Page", "# Title", 1))
+		}, func(r *ciRepo) {
+			editDocs(r)
+			r.write("docs/.gitattributes", "*.md ::error::a\n*.md ##[error]b\n")
+		}), computesMerges(t, onHead)),
 		pull("Go file renamed to Markdown", newCIPull(t, nil, func(r *ciRepo) {
 			r.git("mv", "pkg/a.go", "pkg/a.md")
 		}), false),
@@ -469,8 +629,16 @@ func ciScenarios(t *testing.T) []ciScenario {
 			r.write("docs/x.md", ciPage("edited on main"))
 		}, editDocs), false),
 		gitFails("the head is checked out, git cannot compute a merge", onHead, `"merge-tree "*`, "$HEAD"),
-		gitFails("the diff of the branch fails", docs, `"diff "*"..."*`, "docs/x.md"),
-		gitFails("the diff of the merge fails", docs, `"diff "*" $BASE "*`, "docs/x.md"),
+		gitFails("the diff of the branch fails", docs, `"diff "*"..."*`, `docs/x.md\0`),
+		gitFails("the diff of the merge fails", docs, `"diff "*" $BASE "*`, `docs/x.md\0`),
+
+		// The lists of files: `dir` is the step's own variable.
+		replacing("mktemp fails", docs, "mktemp", `command mktemp "$@"; return 1`),
+		replacing("the lists cannot be written", docs, "mktemp", "echo /dev/null"),
+		replacing("the list in one cannot be written", docs, "mktemp", `local d; d=$(command mktemp -d); mkdir "$d/all"; echo "$d"`),
+		replacing("the lists cannot be read", docs, "cat", `builtin printf 'docs/x.md\0'; return 1`),
+		replacing("the list in one cannot be opened", docs, "printf", `builtin printf "$@"; rm "${dir:?}/all"`),
+		replacing("the list in one cannot be read to its end", docs, "printf", `builtin printf "$@"; rm "${dir:?}/all"; mkdir "$dir/all"`),
 		checkedOut("a commit on the head is checked out", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.head)
 		}),
@@ -572,6 +740,14 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 	if !slices.Equal(run.ran, sc.wantRan) {
 		wrong = append(wrong, fmt.Errorf("jobs that ran: %v, want %v", run.ran, sc.wantRan))
 	}
+	if lint := slices.Contains(sc.wantRan, "lint"); run.scanned != lint {
+		wrong = append(wrong, fmt.Errorf("lint reached the scanners: %t, want %t", run.scanned, lint))
+	}
+	for _, command := range ciLogCommands(run.log) {
+		if !strings.HasPrefix(command, "::warning::") {
+			wrong = append(wrong, fmt.Errorf("the log holds the command %q", command))
+		}
+	}
 	if run.gate != sc.wantGate {
 		wrong = append(wrong, fmt.Errorf("CI Gate: %s, want %s", run.gate, sc.wantGate))
 	}
@@ -614,13 +790,15 @@ func catchWiring(f func()) (err error) {
 type ciRun struct {
 	checkout bool     // the changes job checked out the repository
 	ran      []string // the jobs whose condition held, sorted
+	scanned  bool     // lint reached the step that runs ciGuards
 	docsOnly string   // the output of the changes job
 	gate     string   // the result of CI Gate
 	log      string   // what the simulated steps printed
 }
 
 // simulateCI walks the jobs in file order. It runs the steps of `changes` and
-// `ci-gate`; any other job succeeds when its condition holds.
+// `ci-gate`; any other job succeeds when its condition holds. Of lint it also
+// tells whether the scanners ran.
 func simulateCI(source string, sc *ciScenario, work string) ciRun {
 	var run ciRun
 	results := map[string]string{}
@@ -646,6 +824,11 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 			if name == "changes" || name == "ci-gate" {
 				job.allow("name", "runs-on", "permissions", "outputs", "steps", "needs", "if")
 				results[name] = runCISteps(job, context, sc, work, &run)
+			}
+			if name == "lint" {
+				run.scanned = slices.ContainsFunc(job.items("steps"), func(step *ciMap) bool {
+					return slices.Equal(step.commands(), ciGuards) && ciCondition(step, context, true)
+				})
 			}
 		}
 		if name == "changes" {
@@ -795,6 +978,18 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 	return result
 }
 
+// ciLogCommand is what the host takes for a command in a log: a line that starts
+// with `::` after white space, and `##[` anywhere in a line.
+var ciLogCommand = regexp.MustCompile(`(?m)^\s*::.*$|##\[.*$`)
+
+func ciLogCommands(log string) []string {
+	found := ciLogCommand.FindAllString(log, -1)
+	for i := range found {
+		found[i] = strings.TrimSpace(found[i])
+	}
+	return found
+}
+
 // readCIOutput reads the name=value lines a step wrote to GITHUB_OUTPUT.
 func readCIOutput(file string) map[string]string {
 	content, err := os.ReadFile(file)
@@ -818,6 +1013,7 @@ func ciCleanEnv(home string) []string {
 	return []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
+		"TMPDIR=" + home,
 		"LC_ALL=C",
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_CONFIG_NOSYSTEM=1",
@@ -1190,6 +1386,37 @@ func (m *ciMap) literal(key string) string {
 		breakf("%s: %q is empty", m.path, key)
 	}
 	return text.String()
+}
+
+// uses says that a step runs this action, at any version.
+func (m *ciMap) uses(action string) bool {
+	return m.has("uses") && strings.HasPrefix(m.scalar("uses"), action+"@")
+}
+
+// commands are the lines of a step's shell without its comments; none for an
+// action.
+func (m *ciMap) commands() []string {
+	if !m.has("run") {
+		return nil
+	}
+	if m.value("run").inline != "|" {
+		return []string{m.scalar("run")}
+	}
+	lines := strings.Split(m.literal("run"), "\n")
+	return slices.DeleteFunc(lines, ciIgnored)
+}
+
+// rights are the permissions of a job or of the workflow, by scope.
+func (m *ciMap) rights() map[string]string {
+	rights := map[string]string{}
+	if m.value("permissions").inline == "{}" {
+		return rights
+	}
+	scopes := m.child("permissions")
+	for _, scope := range scopes.keys {
+		rights[scope] = scopes.scalar(scope)
+	}
+	return rights
 }
 
 func readCIWorkflow(t *testing.T) string {
