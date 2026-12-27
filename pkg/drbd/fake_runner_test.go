@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	enclave "github.com/jeremyhahn/go-enclave"
 
@@ -46,6 +47,8 @@ type fakeRunner struct {
 	mu        sync.Mutex
 	responses map[string]*fakeResponse
 	calls     []fakeCall
+	// signals are closed the first time their command runs; see ranSignal.
+	signals map[string]chan struct{}
 
 	// The kernel mount table this provider sees: device path to the paths it
 	// is mounted at, and the error to report instead of an answer.
@@ -170,6 +173,41 @@ func (r *fakeResponse) then(hook func()) *fakeResponse {
 	return r
 }
 
+// ranSignal returns a channel that is closed the next time this exact command
+// runs, once the call is in the log. Ask for it before starting whatever might
+// run the command: a run that has already happened is not reported.
+func (f *fakeRunner) ranSignal(name string, args ...string) <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := runnerKey(name, args...)
+	if ran, waiting := f.signals[key]; waiting {
+		return ran
+	}
+	if f.signals == nil {
+		f.signals = make(map[string]chan struct{})
+	}
+	ran := make(chan struct{})
+	f.signals[key] = ran
+	return ran
+}
+
+// lockedOutWindow is how long a test watches for something the provider's lock
+// must hold off. Without the lock it happens as soon as its goroutine is
+// scheduled, far inside this window.
+const lockedOutWindow = 200 * time.Millisecond
+
+// firedWithin reports whether the signal fires before the window closes.
+func firedWithin(signal <-chan struct{}, window time.Duration) bool {
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	select {
+	case <-signal:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -178,7 +216,12 @@ func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]by
 	f.mu.Lock()
 	call := fakeCall{Name: name, Args: append([]string(nil), args...)}
 	f.calls = append(f.calls, call)
-	r, ok := f.responses[runnerKey(name, args...)]
+	key := runnerKey(name, args...)
+	if ran, waiting := f.signals[key]; waiting {
+		close(ran)
+		delete(f.signals, key)
+	}
+	r, ok := f.responses[key]
 	if ok {
 		r.count++
 	}
