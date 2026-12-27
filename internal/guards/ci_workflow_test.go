@@ -61,11 +61,15 @@ type ciScenario struct {
 }
 
 func TestCIWorkflowJobs(t *testing.T) {
+	t.Parallel()
 	source := readCIWorkflow(t)
 	scenarios := ciScenarios(t)
+	// In parallel: a run only reads its repository and writes to its own directory.
 	t.Run("an event runs the jobs it needs", func(t *testing.T) {
+		t.Parallel()
 		for i := range scenarios {
 			t.Run(scenarios[i].name, func(t *testing.T) {
+				t.Parallel()
 				if err := checkCIScenario(source, &scenarios[i], t.TempDir()); err != nil {
 					t.Error(err)
 				}
@@ -73,6 +77,7 @@ func TestCIWorkflowJobs(t *testing.T) {
 		}
 	})
 	t.Run("a mistake in the wiring fails", func(t *testing.T) {
+		t.Parallel()
 		testCIWiringMistakes(t, source, scenarios)
 	})
 }
@@ -173,6 +178,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 
 	for _, m := range mistakes {
 		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
 			broken := replaceInCIJob(t, source, m.job, m.old, m.broken)
 			for i := range scenarios {
 				if checkCIScenario(broken, &scenarios[i], t.TempDir()) != nil {
