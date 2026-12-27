@@ -1593,6 +1593,35 @@ func TestTargetStatusWithoutAnAnswerIsAnError(t *testing.T) {
 	}
 }
 
+// A status needs only to read the control device, as go-luks2's own requests do (the pinned
+// devmapper.go opens it with os.Open), so a host that lets it be read and not written still
+// gets an answer. A directory is refused for writing to every user, root too, and a file
+// without write permission is refused to all but root, which ignores file modes. Either gets
+// as far as the ioctl, which neither knows: ENOTTY.
+func TestTargetStatusOnlyReadsTheControlDevice(t *testing.T) {
+	readOnly := filepath.Join(t.TempDir(), "control")
+	if err := os.WriteFile(readOnly, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		control string
+		forRoot bool // whether the case proves anything when run as root
+	}{
+		"a directory":                     {t.TempDir(), true},
+		"a file without write permission": {readOnly, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !tc.forRoot && os.Geteuid() == 0 {
+				t.Skip("root ignores file modes, so this case would pass however the file is opened")
+			}
+			status, err := targetStatus(tc.control, "CRYPT-LUKS2-0-none")
+			if status != nil || !errors.Is(err, unix.ENOTTY) {
+				t.Errorf("targetStatus = %v, %v, want the ioctl's ENOTTY", status, err)
+			}
+		})
+	}
+}
+
 // An activation needs device-mapper too, so without an answer from it nothing is made, and
 // nothing can be left. The error is the one go-luks2 gives when its own look fails.
 func TestOpenActivatesNothingWhenDeviceMapperDoesNotAnswer(t *testing.T) {
