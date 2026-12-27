@@ -1,6 +1,6 @@
 # Volume failover: architecture
 
-> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Problem
@@ -60,9 +60,10 @@ The controller never attaches, mounts, unmounts or forces.
 ## Data flow
 
 1. The controller requests the lease. When it holds it, it reads the replication state.
-2. If the copy is `uptodate`, it promotes the volume.
+2. If this node is not primary yet and the copy is `uptodate`, it promotes the volume.
 3. It announces the volume as primary. The Observer mounts and starts the workload.
-4. It renews the lease, by default every third of its lifetime.
+4. It renews the lease, by default every third of its lifetime. After each renewal it reads
+   the replication state again. If the copy must no longer be used, it withdraws the announcement.
 5. When the lease ends, it first announces that the volume is no longer primary.
    Then it tries once to demote the node, and competes again.
 
