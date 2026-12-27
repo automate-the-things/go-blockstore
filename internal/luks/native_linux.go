@@ -24,7 +24,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -80,7 +82,7 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 	if key == nil {
 		return errNilKey
 	}
-	return withVolume(ctx, device, func(v *luks2.Volume) error {
+	return withVolume(ctx, device, readWrite, func(v *luks2.Volume) error {
 		return v.Format(ctx, key, luks2.FormatParams{
 			Cipher:     cipher + "-" + cipherMode,
 			KeySize:    keySizeBits,
@@ -95,11 +97,11 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 	})
 }
 
-// withVolume pins the device for one operation and releases the pin when it
+// withVolume pins the device, opened for mode, for one operation and releases the pin when it
 // returns or panics. A failure to release is reported alongside the operation's
 // own error rather than instead of it.
-func withVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) (err error) {
-	v, err := luks2.Open(ctx, device, opts...)
+func withVolume(ctx context.Context, device string, mode access, op func(v *luks2.Volume) error) (err error) {
+	v, err := luks2.Open(ctx, device, mode.options()...)
 	if err != nil {
 		return err
 	}
@@ -145,7 +147,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		return errNilKey
 	}
 	mapped := false
-	err := withLockedVolume(ctx, device, steps.release, func(v *luks2.Volume) error {
+	err := withLockedVolume(ctx, device, readWrite, steps.release, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
@@ -171,15 +173,15 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 // withCheckedVolume runs op on a container whose header has passed
 // refuseIntegrity, and keeps that header from being rewritten until op has
 // returned: go-luks2 reads it again for every call op makes.
-func withCheckedVolume(ctx context.Context, device string, op func(v *luks2.Volume) error, opts ...luks2.Option) error {
-	return withLockedVolume(ctx, device, (*containerLock).release, op, opts...)
+func withCheckedVolume(ctx context.Context, device string, mode access, op func(v *luks2.Volume) error) error {
+	return withLockedVolume(ctx, device, mode, (*containerLock).release, op)
 }
 
 // withLockedVolume is withCheckedVolume with the lock's release given. The lock
 // is released and the volume closed even when op panics, as it does when the
 // caller's key does; the panic goes on to the caller.
-func withLockedVolume(ctx context.Context, device string, release func(*containerLock) error, op func(v *luks2.Volume) error, opts ...luks2.Option) (err error) {
-	lock, err := lockContainer(ctx, device, cryptsetupLockDir, lockWait)
+func withLockedVolume(ctx context.Context, device string, mode access, release func(*containerLock) error, op func(v *luks2.Volume) error) (err error) {
+	lock, err := lockContainer(ctx, device, mode, cryptsetupLockDir, lockWait)
 	if err != nil {
 		return err
 	}
@@ -189,70 +191,153 @@ func withLockedVolume(ctx context.Context, device string, release func(*containe
 		}
 	}()
 
-	err = withVolume(ctx, lock.path(), func(v *luks2.Volume) error {
+	err = withVolume(ctx, lock.path(), mode, func(v *luks2.Volume) error {
 		if refusal := refuseIntegrity(ctx, v); refusal != nil {
 			return refusal
 		}
 		return op(v)
-	}, opts...)
+	})
 	if err != nil {
-		renameDevice(err, lock.path(), device)
-		err = &deviceError{err: err, message: device + ": " + renameIn(err.Error(), lock.path(), device)}
+		err = fmt.Errorf("%s: %w", device, newRenamer(lock.path(), device).rename(err))
 	}
 	return err
 }
 
-// deviceError is err under the caller's device path. It has a message of its own
-// because an error such as fmt.Errorf's keeps the text it was made with, whatever
-// renameDevice does to the fields of the errors beneath it.
+// deviceError stands for original, an error that names the descriptor go-luks2 was
+// given, and names the caller's device instead. original can belong to someone
+// else, such as the key it came from, who may be returning it to another operation
+// at this moment: it is read and never written.
 type deviceError struct {
-	err     error
+	original error
+	// renamed is a copy of original with the device's path in its fields, or
+	// original itself when it is of a type whose fields cannot name a descriptor.
+	renamed error
+	// wrapped are the errors under renamed, each under the device's path too.
+	wrapped []error
 	message string
 }
 
 func (e *deviceError) Error() string { return e.message }
 
-func (e *deviceError) Unwrap() error { return e.err }
+func (e *deviceError) Unwrap() []error { return e.wrapped }
 
-// renameIn returns text with device wherever it names descriptor. The boundary
-// keeps descriptor 7 from matching in descriptor 71.
-func renameIn(text, descriptor, device string) string {
-	return regexp.MustCompile(regexp.QuoteMeta(descriptor)+`\b`).ReplaceAllLiteralString(text, device)
+// Is matches what errors.Is matches on original itself.
+func (e *deviceError) Is(target error) bool {
+	if reflect.TypeOf(target).Comparable() && e.original == target { //nolint:errorlint // errors.Is calls this for each error of the tree
+		return true
+	}
+	matcher, ok := e.original.(interface{ Is(target error) bool }) //nolint:errorlint // see above
+	return ok && matcher.Is(target)
 }
 
-// renameDevice puts the caller's device path wherever err, or an error it wraps,
-// names the descriptor go-luks2 was given instead. That descriptor is closed by
-// the time a caller reads the error. No other path is touched.
-func renameDevice(err error, descriptor, device string) {
-	rename := func(path *string) {
-		if *path == descriptor {
-			*path = device
-		}
+// As finds what errors.As finds on original itself, and gives the copy of it.
+func (e *deviceError) As(target any) bool {
+	wanted := reflect.ValueOf(target).Elem()
+	if renamed := reflect.ValueOf(e.renamed); renamed.Type().AssignableTo(wanted.Type()) {
+		wanted.Set(renamed)
+		return true
 	}
-	switch e := err.(type) { //nolint:errorlint // every error in the tree is visited below
+	converter, ok := e.renamed.(interface{ As(target any) bool }) //nolint:errorlint // errors.As calls this for each error of the tree
+	return ok && converter.As(target)
+}
+
+// renamer translates errors from the path of a descriptor, which is closed by the
+// time a caller reads them, to the path of the caller's device.
+type renamer struct {
+	descriptor, device string
+	pattern            *regexp.Regexp
+}
+
+func newRenamer(descriptor, device string) renamer {
+	// The boundary keeps descriptor 7 from matching in descriptor 71.
+	return renamer{descriptor, device, regexp.MustCompile(regexp.QuoteMeta(descriptor) + `\b`)}
+}
+
+// text returns text with the device wherever it names the descriptor.
+func (r renamer) text(text string) string {
+	return r.pattern.ReplaceAllLiteralString(text, r.device)
+}
+
+// path returns the device for the descriptor, and any other path unchanged.
+func (r renamer) path(path string) string {
+	if path == r.descriptor {
+		return r.device
+	}
+	return path
+}
+
+// rename returns err under the device's path: err itself when nothing in it names
+// the descriptor, and otherwise a *deviceError.
+func (r renamer) rename(err error) error {
+	_, renamed := r.translate(err)
+	return renamed
+}
+
+// translate is rename, and reports whether the result is another error than err.
+func (r renamer) translate(err error) (bool, error) {
+	if err == nil {
+		return false, nil
+	}
+	t := &deviceError{original: err, renamed: err, message: r.text(err.Error())}
+	changed := t.message != err.Error()
+	path := func(field *string) {
+		was := *field
+		*field = r.path(was)
+		changed = changed || *field != was
+	}
+	cause := func(field *error) {
+		isNew, renamed := r.translate(*field)
+		*field = renamed
+		changed = changed || isNew
+	}
+
+	// Every field written below is a copy's.
+	copied := true
+	switch e := err.(type) { //nolint:errorlint // every error in the tree is visited
 	case *luks2.Error:
-		rename(&e.Path)
-		// Written only on a match: the error could be a variable others read.
-		if strings.Contains(e.Detail, descriptor) {
-			e.Detail = renameIn(e.Detail, descriptor, device)
-		}
+		c := *e
+		path(&c.Path)
+		c.Detail = r.text(c.Detail)
+		cause(&c.Err)
+		t.renamed = &c
 	case *luks2.FIPSImportRequiredError:
-		rename(&e.Device)
+		c := *e
+		path(&c.Device)
+		t.renamed = &c
 	case *luks2.FIPSMigrationError:
-		rename(&e.Device)
+		c := *e
+		path(&c.Device)
+		cause(&c.Err)
+		t.renamed = &c
 	case *luks2.LockTimeoutError:
-		rename(&e.Path)
+		c := *e
+		path(&c.Path)
+		cause(&c.Err)
+		t.renamed = &c
 	case *os.PathError:
-		rename(&e.Path)
+		c := *e
+		path(&c.Path)
+		cause(&c.Err)
+		t.renamed = &c
+	default:
+		copied = false
 	}
-	switch e := err.(type) { //nolint:errorlint // this is the walk itself
+
+	switch e := t.renamed.(type) { //nolint:errorlint // this is the walk itself
 	case interface{ Unwrap() error }:
-		renameDevice(e.Unwrap(), descriptor, device)
+		t.wrapped = []error{e.Unwrap()}
 	case interface{ Unwrap() []error }:
-		for _, wrapped := range e.Unwrap() {
-			renameDevice(wrapped, descriptor, device)
+		t.wrapped = slices.Clone(e.Unwrap()) // it can be the error's own slice
+	}
+	if !copied { // or what it wraps has been translated above
+		for i := range t.wrapped {
+			cause(&t.wrapped[i])
 		}
 	}
+	if !changed {
+		return false, err
+	}
+	return true, t
 }
 
 // refuseIntegrity returns errIntegrity when any segment of the volume's header
@@ -299,14 +384,14 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 	if key == nil {
 		return errNilKey
 	}
-	return withCheckedVolume(ctx, device, func(v *luks2.Volume) error {
+	return withCheckedVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
 		}
 		volumeKey.Destroy()
 		return nil
-	}, luks2.WithReadOnly())
+	})
 }
 
 // DataOffset reports where a container's data starts — the space its header
@@ -331,7 +416,7 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 // of neither the old layout nor the new one.
 func (Native) DataOffset(ctx context.Context, device string) (int64, error) {
 	var offset int64
-	err := withVolume(ctx, device, func(v *luks2.Volume) error {
+	err := withVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
 		header, err := v.Header(ctx)
 		if err != nil {
 			return err
@@ -348,7 +433,7 @@ func (Native) DataOffset(ctx context.Context, device string) (int64, error) {
 			return fmt.Errorf("the LUKS header reports data offset %d, which leaves no room for a header", offset)
 		}
 		return nil
-	}, luks2.WithReadOnly())
+	})
 	if err != nil {
 		return 0, err
 	}
