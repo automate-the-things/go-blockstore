@@ -355,6 +355,46 @@ func TestDeviceMapperWitness(t *testing.T) {
 	}
 }
 
+// TestMountProbeDetailHoldsForEveryInconclusiveWitness covers each way the
+// device-mapper witness ends without an answer. The control node opens in most
+// of them, so the finding must not state that it was unreachable.
+func TestMountProbeDetailHoldsForEveryInconclusiveWitness(t *testing.T) {
+	cases := map[string]struct {
+		openErr    error
+		versionErr error
+		closeErr   error
+	}{
+		"the control node does not open":      {openErr: unix.ENOENT},
+		"the ioctl is filtered":               {versionErr: unix.EPERM},
+		"the ioctl fails for another reason":  {versionErr: unix.ENOTTY},
+		"the descriptor does not close clean": {closeErr: unix.EBADF},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyMount(unix.EPERM, func() capabilityWitness {
+				return deviceMapperWitness(deviceMapperSteps{
+					open:    func(string) (int, error) { return 7, tc.openErr },
+					version: func(int) error { return tc.versionErr },
+					close:   func(int) error { return tc.closeErr },
+				})
+			})
+			if got == nil {
+				t.Fatal("classifyMount(EPERM) reported a pass")
+			}
+			if got.Cause != CausePrivilegeOrPolicy {
+				t.Fatalf("Cause = %q, want %q", got.Cause, CausePrivilegeOrPolicy)
+			}
+			if !strings.Contains(got.Probe, "was inconclusive") {
+				t.Errorf("the finding does not say the check was inconclusive: %q", got.Probe)
+			}
+			if strings.Contains(got.Probe, "is not reachable") {
+				t.Errorf("the finding states the control node is unreachable, which the witness did not establish: %q", got.Probe)
+			}
+		})
+	}
+}
+
 // TestClassifyKeyring maps go-luks2's sentinels onto this package's causes and
 // keeps an unrecognized keyring condition from being guessed at.
 func TestClassifyKeyring(t *testing.T) {

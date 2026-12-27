@@ -355,7 +355,7 @@ var mountEPERMCauses = map[capabilityWitness]Cause{
 var mountEPERMProbeDetail = map[capabilityWitness]string{
 	witnessHeld:    ", and the kernel then confirmed CAP_SYS_ADMIN IS held by accepting a device-mapper ioctl gated on it",
 	witnessNotHeld: ", and the kernel then refused a device-mapper ioctl gated on the same capability",
-	witnessUnknown: ", and CAP_SYS_ADMIN could not be witnessed either way because the device-mapper control node is not reachable from here",
+	witnessUnknown: ", and CAP_SYS_ADMIN could not be witnessed either way because the device-mapper check that would show it was inconclusive (the control node may not open here, for example)",
 }
 
 const deviceMapperOpenProbe = "opening the device-mapper control node " + DeviceMapperControl +
