@@ -351,6 +351,13 @@ const ciUsedName = "a workspace used before"
 // ciStuckName is the scenario of a file that cannot be removed.
 const ciStuckName = "find names files with a command and fails"
 
+// ciLongName is the scenario of a file that cannot be written, ciLongFile its name:
+// no file system here takes one of more than 255 bytes, not even from root.
+const (
+	ciLongName = "a file whose name is too long"
+	ciLongFile = "f ##[error]g\n::error::h"
+)
+
 // ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
 type ciCheckoutCase struct {
 	name   string
@@ -389,6 +396,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		})
 	}
 
+	const checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
 	for _, m := range []struct{ name, old, broken, scenario, says string }{
@@ -396,6 +404,8 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
 		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
 		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
+		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
+		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
 	} {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -418,6 +428,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	r := &ciRepo{t: t, dir: p.dir}
 	commit := r.git("rev-parse", "HEAD")
 	r.git("tag", "v1", commit) // which the step leaves where it is
+	long := r.commitTree(r.tree(ciLongFile + strings.Repeat("h", 256)))
 	return []ciCheckoutCase{
 		{name: "a good run", repo: p.dir, commit: commit},
 		{name: ciUsedName, repo: p.dir, commit: commit, used: func(workspace *ciRepo) {
@@ -435,6 +446,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		// A stand-in, because root can remove every file.
 		{name: ciStuckName, repo: p.dir, commit: commit, fails: strings.TrimSpace(ciPrinted), env: []string{"SAYS=" + ciPrinted,
 			`BASH_FUNC_find%%=() { builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 1; }`}},
+		{name: ciLongName, repo: p.dir, commit: long, fails: ciLongFile},
 	}
 }
 
@@ -1997,6 +2009,19 @@ func (r *ciRepo) hash(kind, text string) string {
 		r.t.Fatal(err)
 	}
 	return r.git("hash-object", "-t", kind, "-w", file)
+}
+
+// tree is a tree with one file of this name, which need not fit on a disk.
+func (r *ciRepo) tree(name string) string {
+	r.t.Helper()
+	cmd := exec.Command("git", "mktree", "-z")
+	cmd.Dir, cmd.Env = r.dir, ciCleanEnv(filepath.Dir(r.dir))
+	cmd.Stdin = strings.NewReader("100644 blob " + r.hash("blob", "changed\n") + "\t" + name + "\x00")
+	out, err := cmd.Output()
+	if err != nil {
+		r.t.Fatalf("git mktree: %v", err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func (r *ciRepo) git(args ...string) string {
