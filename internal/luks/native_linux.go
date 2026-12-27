@@ -409,16 +409,22 @@ func withLockedVolume(ctx context.Context, device string, mode access, release f
 }
 
 // deviceError stands for original, an error that names the descriptor go-luks2 was
-// given, and names the caller's device instead. original can belong to someone
-// else, such as the key it came from, who may be returning it to another operation
-// at this moment: it is read and never written.
+// given, and names the caller's device instead, as far as this: its message does,
+// and so does every error that errors.As finds in it of a type translate knows, the
+// types of go-luks2 and of package os that carry a path or a cause. An error of any
+// other type, such as a *url.Error around an *os.PathError, is given back as its
+// owner made it, with its fields unchanged, and so naming the descriptor where it
+// did; what it wraps is reached through Unwrap as well, translated. original can
+// belong to someone else, such as the key it came from, who may be returning it to
+// another operation at this moment: it is read and never written.
 type deviceError struct {
 	original error
-	// renamed is a copy of original with the device's path in its fields, or
-	// original itself when it is of a type whose exported fields hold neither a path
-	// nor a cause.
+	// renamed is a copy of original with the device's path in its fields when it is
+	// of a type translate knows, and otherwise original itself.
 	renamed error
-	// wrapped are the errors under renamed, each under the device's path too.
+	// wrapped are the errors under renamed, each translated too. Under an error of a
+	// type translate does not know, they are what its Unwrap gives, translated, and
+	// not what its own fields hold.
 	wrapped []error
 	message string
 }
@@ -436,7 +442,8 @@ func (e *deviceError) Is(target error) bool {
 	return ok && matcher.Is(target)
 }
 
-// As finds what errors.As finds on original itself, and gives the copy of it.
+// As finds what errors.As finds on original itself, and gives the copy of it, or
+// original itself when translate does not know its type.
 func (e *deviceError) As(target any) bool {
 	wanted := reflect.ValueOf(target).Elem()
 	if renamed := reflect.ValueOf(e.renamed); renamed.Type().AssignableTo(wanted.Type()) {
@@ -473,7 +480,7 @@ func (r renamer) path(path string) string {
 }
 
 // rename returns err under the device's path: err itself when nothing in it names
-// the descriptor, and otherwise a *deviceError.
+// the descriptor, and otherwise a *deviceError, which says how far that goes.
 func (r renamer) rename(err error) error {
 	_, renamed := r.translate(err)
 	return renamed
