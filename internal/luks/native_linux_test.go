@@ -534,7 +534,8 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 					}
 					return errors.Join(tc.release, releaseErr)
 				},
-				sysfs: newSysfs(t),
+				status: (&fakeMapper{}).status,
+				sysfs:  newSysfs(t),
 			})
 
 			if (err == nil) != (len(tc.want) == 0) {
@@ -835,6 +836,7 @@ func TestNativeLeavesTheKeysErrorAlone(t *testing.T) {
 				return nil, err
 			},
 			release: (*containerLock).release,
+			status:  (&fakeMapper{}).status,
 			sysfs:   newSysfs(t),
 		})
 	}
@@ -1457,44 +1459,110 @@ func requireOwnUUID(t *testing.T, device, name string) string {
 	return uuid[:min(len(uuid), longest)]
 }
 
+// fakeMapper is a device-mapper with the given targets, and the sysfs at root, which has
+// those with a table.
+type fakeMapper struct {
+	root    string
+	targets []fakeTarget
+	err     error // what every question is answered with, when not nil
+}
+
+type fakeTarget struct {
+	fakeBlock
+	tableless bool
+}
+
+// has makes targets the ones there are.
+func (m *fakeMapper) has(t *testing.T, targets ...fakeTarget) {
+	t.Helper()
+	m.targets = targets
+	for _, target := range targets {
+		if !target.tableless {
+			target.write(t, m.root)
+		}
+	}
+}
+
+func (m *fakeMapper) status(uuid string) (*unix.DmIoctl, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	for _, target := range m.targets {
+		if target.uuid != uuid {
+			continue
+		}
+		var major, minor uint32
+		if _, err := fmt.Sscanf(target.dev, "%d:%d", &major, &minor); err != nil {
+			return nil, err
+		}
+		status := &unix.DmIoctl{Dev: unix.Mkdev(major, minor)}
+		if !target.tableless {
+			status.Flags = unix.DM_ACTIVE_PRESENT_FLAG
+		}
+		copy(status.Name[:], target.name)
+		copy(status.Uuid[:], target.uuid)
+		return status, nil
+	}
+	return nil, nil
+}
+
+// Only the kernel's own answer says that there is no such target.
+func TestTargetStatusWithoutAnAnswerIsAnError(t *testing.T) {
+	for name, control := range map[string]string{
+		"no control device":        filepath.Join(t.TempDir(), "control"),
+		"no device-mapper request": os.DevNull,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if status, err := targetStatus(control, "CRYPT-LUKS2-0-none"); status != nil || err == nil {
+				t.Errorf("targetStatus = %v, %v, want only an error", status, err)
+			}
+		})
+	}
+}
+
 // go-luks2 rolls a failed activation back by the target's name, and takes a name that
 // is gone for a success. The target can have another name by then, and be live.
 func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 	device := newFastContainerFile(t)
 	errActivate := errors.New("the activation failed")
 	errActive := &dmcrypt.Error{Op: "Activate", Kind: dmcrypt.ErrActive}
+	errStatus := errors.New("device-mapper does not answer")
 	const mapping = "bs-vg_vol"
 	long := strings.Repeat("x", dmcrypt.MaxNameLength) // its UUID is cut
-	own := fakeBlock{kname: "dm-1", dev: "252:1", name: mapping, uuid: requireOwnUUID(t, device, mapping)}
-	renamed := own
-	renamed.name = "renamed"
-	cut := renamed
-	cut.uuid = requireOwnUUID(t, device, long)
-	foreign := own
-	foreign.uuid = "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + mapping
+	own := fakeTarget{fakeBlock: fakeBlock{kname: "dm-1", dev: "252:1", name: mapping, uuid: requireOwnUUID(t, device, mapping)}}
+	with := func(change func(*fakeTarget)) fakeTarget {
+		changed := own
+		change(&changed)
+		return changed
+	}
+	renamed := with(func(b *fakeTarget) { b.name = "renamed" })
+	cut := with(func(b *fakeTarget) { b.name, b.uuid = "renamed", requireOwnUUID(t, device, long) })
+	foreign := with(func(b *fakeTarget) { b.uuid = "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + mapping })
+	tableless := with(func(b *fakeTarget) { b.tableless = true })
+	elsewhere := with(func(b *fakeTarget) { b.tableless, b.kname, b.dev = true, "dm-2", "252:2" })
 
-	// blind makes root unreadable as a sysfs, and sighted makes it one again.
-	blind := func(t *testing.T, root string) {
-		t.Helper()
-		if err := os.RemoveAll(filepath.Join(root, "class")); err != nil {
-			t.Fatal(err)
+	appears := func(targets ...fakeTarget) func(*testing.T, *fakeMapper) {
+		return func(t *testing.T, m *fakeMapper) { m.has(t, targets...) }
+	}
+	// replaced leaves the directory of the first where it is not in sysfs, so that the
+	// second is not the same one.
+	replaced := func(by fakeTarget) func(*testing.T, *fakeMapper) {
+		return func(t *testing.T, m *fakeMapper) {
+			if err := os.Rename(own.path(m.root), filepath.Join(m.root, "gone")); err != nil {
+				t.Fatal(err)
+			}
+			m.has(t, by)
 		}
 	}
-	sighted := func(t *testing.T, root string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Join(root, "class", "block"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	appears := func(b fakeBlock) func(*testing.T, string) {
-		return func(t *testing.T, root string) { b.write(t, root) }
+	answers := func(err error, targets ...fakeTarget) func(*testing.T, *fakeMapper) {
+		return func(t *testing.T, m *fakeMapper) { m.err = err; m.has(t, targets...) }
 	}
 
 	for name, tc := range map[string]struct {
 		mapping   string // what it is opened as, when not mapping
-		before    []fakeBlock
-		blind     bool // sysfs is unreadable before the activation
-		activate  func(t *testing.T, root string)
+		before    []fakeTarget
+		beforeErr error // what device-mapper answers before the activation
+		activate  func(t *testing.T, m *fakeMapper)
 		err       error // what the activation returns, when not errActivate
 		succeeds  bool
 		stillLive []string // what the error says of the target; none if it is the activation's alone
@@ -1504,45 +1572,39 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 		"renamed, with a UUID that is cut": {
 			mapping: long, activate: appears(cut), stillLive: []string{"dm-1", `"renamed"`, cut.uuid}},
 		"under its own name": {activate: appears(own), stillLive: []string{"dm-1", own.uuid}},
-		"in place of one that was there before": {before: []fakeBlock{own}, stillLive: []string{"dm-1", `"renamed"`},
-			activate: func(t *testing.T, root string) {
-				// The first is still there, so that the second is not the same directory.
-				if err := os.Rename(own.path(root), filepath.Join(root, "gone")); err != nil {
-					t.Fatal(err)
-				}
-				renamed.write(t, root)
-			}},
-		"sysfs unreadable":            {blind: true, stillLive: []string{own.uuid}},
-		"sysfs unreadable afterwards": {activate: blind, stillLive: []string{own.uuid}},
-		"sysfs unreadable before, and there is one": {
-			blind: true, stillLive: []string{"dm-1", own.uuid},
-			activate: func(t *testing.T, root string) { sighted(t, root); own.write(t, root) }},
-		"a UUID unreadable afterwards": {
-			before: []fakeBlock{foreign}, stillLive: []string{own.uuid},
-			activate: func(t *testing.T, root string) {
-				if err := os.Remove(foreign.path(root, "dm", "uuid")); err != nil {
-					t.Fatal(err)
-				}
-			}},
+		"without a table, so not in sysfs": {
+			activate: appears(tableless), stillLive: []string{"dm-1", "252:1", own.uuid}},
+		"in place of one that was there before": {before: []fakeTarget{own},
+			activate: replaced(renamed), stillLive: []string{"dm-1", `"renamed"`}},
+		"without a table, in place of one that was there before": {before: []fakeTarget{own},
+			activate: replaced(tableless), stillLive: []string{"dm-1", own.uuid}},
+		"without a table, in place of another without one": {before: []fakeTarget{tableless},
+			activate: appears(elsewhere), stillLive: []string{"dm-2", own.uuid}},
+		"device-mapper does not answer": {
+			beforeErr: errStatus, stillLive: []string{own.uuid, errStatus.Error()}},
+		"device-mapper does not answer afterwards": {
+			activate: answers(errStatus), stillLive: []string{own.uuid, errStatus.Error()}},
+		"device-mapper did not answer before, and there is one": {beforeErr: errStatus,
+			activate: answers(nil, own), stillLive: []string{"dm-1", own.uuid, errStatus.Error()}},
 
-		"a clean rollback":                           {},
-		"sysfs unreadable before, and there is none": {blind: true, activate: sighted},
-		"a mapping that was there before":            {before: []fakeBlock{own}},
-		"one that was there before, renamed since":   {before: []fakeBlock{own}, activate: appears(renamed)},
-		"another container's mapping":                {activate: appears(foreign)},
-		"another open of the container was first":    {activate: appears(own), err: errActive},
-		"success":                        {activate: appears(own), succeeds: true},
-		"success, with sysfs unreadable": {blind: true, succeeds: true},
+		"a clean rollback": {},
+		"device-mapper did not answer before, and there is none": {beforeErr: errStatus, activate: answers(nil)},
+		"a mapping that was there before":                        {before: []fakeTarget{own}},
+		"one that was there before, renamed since":               {before: []fakeTarget{own}, activate: appears(renamed)},
+		"one without a table that was there before":              {before: []fakeTarget{tableless}},
+		"another container's mapping":                            {activate: appears(foreign)},
+		"another open of the container was first":                {activate: appears(own), err: errActive},
+		"another open was first, and has no table yet":           {activate: appears(tableless), err: errActive},
+		"success": {activate: appears(own), succeeds: true},
+		"success, and device-mapper does not answer": {beforeErr: errStatus, succeeds: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			failure := errActivate
 			if tc.err != nil {
 				failure = tc.err
 			}
-			root := newSysfs(t, tc.before...)
-			if tc.blind {
-				blind(t, root)
-			}
+			mapper := &fakeMapper{root: newSysfs(t), err: tc.beforeErr}
+			mapper.has(t, tc.before...)
 			under := mapping
 			if tc.mapping != "" {
 				under = tc.mapping
@@ -1550,7 +1612,7 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			err := openMapping(context.Background(), device, under, luksTestPassphrase(t), openSteps{
 				activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
 					if tc.activate != nil {
-						tc.activate(t, root)
+						tc.activate(t, mapper)
 					}
 					if tc.succeeds {
 						return &dmcrypt.Mapping{Name: name}, nil
@@ -1558,7 +1620,8 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 					return nil, failure
 				},
 				release: (*containerLock).release,
-				sysfs:   root,
+				status:  mapper.status,
+				sysfs:   mapper.root,
 			})
 			if tc.succeeds {
 				if err != nil {
