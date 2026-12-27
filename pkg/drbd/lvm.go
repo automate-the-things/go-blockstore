@@ -41,6 +41,9 @@ const (
 // snapSeparator joins a volume and snapshot name into one LV name; names cannot contain it.
 const snapSeparator = ".snap."
 
+// argSnapshotID is the ArgumentError.Name of a snapshot ID that cannot be read.
+const argSnapshotID = "snapshot id"
+
 // snapshotLV builds the backing LV name for a snapshot.
 func snapshotLV(volLV, snapName string) string {
 	return volLV + snapSeparator + snapName
@@ -71,14 +74,23 @@ func (p *Provider) snapshotID(volLV, snapName string) string {
 func (p *Provider) parseSnapshotID(id string) (volLV, snapName string, err error) {
 	vg, lv, ok := strings.Cut(id, "/")
 	if !ok {
-		return "", "", fmt.Errorf("%w: snapshot id %q must be \"<vg>/<lv>\"", common.ErrInvalidArgument, id)
+		return "", "", &common.ArgumentError{
+			Name:   argSnapshotID,
+			Reason: fmt.Sprintf("snapshot id %q must be \"<vg>/<lv>\"", id),
+		}
 	}
 	if vg != p.cfg.VG {
-		return "", "", fmt.Errorf("%w: snapshot id %q names volume group %q, this provider manages %q", common.ErrInvalidArgument, id, vg, p.cfg.VG)
+		return "", "", &common.ArgumentError{
+			Name:   argSnapshotID,
+			Reason: fmt.Sprintf("snapshot id %q names volume group %q, this provider manages %q", id, vg, p.cfg.VG),
+		}
 	}
 	volLV, snapName, ok = splitSnapshotLV(lv)
 	if !ok {
-		return "", "", fmt.Errorf("%w: snapshot id %q is not in \"<vg>/<volume>%s<name>\" form", common.ErrInvalidArgument, id, snapSeparator)
+		return "", "", &common.ArgumentError{
+			Name:   argSnapshotID,
+			Reason: fmt.Sprintf("snapshot id %q is not in \"<vg>/<volume>%s<name>\" form", id, snapSeparator),
+		}
 	}
 	if err := validateName("volume name", volLV); err != nil {
 		return "", "", err
