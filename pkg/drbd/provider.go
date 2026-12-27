@@ -1837,7 +1837,12 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 		if dev.Size > 0 {
 			usable, sizeErr := usableBytes(dev.Size*statusSizeUnit, p.cfg.Encrypted)
 			if sizeErr != nil {
-				return common.VolumeStatus{}, fmt.Errorf("volume %q: %w", meta.Name, sizeErr)
+				return common.VolumeStatus{}, &VolumeError{
+					Op:     opStatus,
+					Volume: meta.Name,
+					Reason: fmt.Sprintf("volume %q", meta.Name),
+					Err:    sizeErr,
+				}
 			}
 			status.SizeBytes = usable
 		}
