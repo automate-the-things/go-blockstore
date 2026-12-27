@@ -67,7 +67,7 @@ func tagSafe(value string) bool {
 	return true
 }
 
-// parseMappingOwner reads the record off a volume's tags: none is unattributable, one is the answer, more or malformed is an error.
+// mappingOwner reads the record off a volume's tags: none is unattributable, one is the answer, more or malformed is an error.
 func (l lvInfo) mappingOwner() (owner mappingOwner, recorded bool, err error) {
 	var found []string
 	for _, t := range l.Tags {
