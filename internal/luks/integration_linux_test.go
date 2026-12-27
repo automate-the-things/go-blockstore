@@ -28,7 +28,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/jeremyhahn/go-enclave"
 	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
@@ -303,7 +302,7 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 // where udev does not, and then they stay after a removal that is not go-luks2's, and lead
 // to the next device that gets the number.
 func removeTarget(uuid, made string) (bool, error) {
-	control, err := os.OpenFile("/dev/mapper/control", os.O_RDWR, 0)
+	control, err := os.OpenFile(mapperControl, os.O_RDWR, 0)
 	if err != nil {
 		return false, fmt.Errorf("opening device-mapper's control device: %w", err)
 	}
@@ -332,21 +331,6 @@ func removeTarget(uuid, made string) (bool, error) {
 			return false, fmt.Errorf("removing the target with the UUID %s: %w", uuid, errno)
 		}
 	}
-}
-
-// targetIoctl makes one device-mapper request about the target whose UUID is uuid.
-func targetIoctl(control *os.File, request uintptr, uuid string) (unix.DmIoctl, unix.Errno) {
-	argument := unix.DmIoctl{
-		Version:   [3]uint32{4, 0, 0},
-		Data_size: unix.SizeofDmIoctl,
-	}
-	if request == unix.DM_DEV_REMOVE {
-		argument.Event_nr = 0x40 << 16 // DM_UDEV_PRIMARY_SOURCE_FLAG, or udev's rules ignore the event
-	}
-	copy(argument.Uuid[:len(argument.Uuid)-1], uuid)
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, control.Fd(), request,
-		uintptr(unsafe.Pointer(&argument))) // #nosec G103 -- the ioctl's own argument
-	return argument, errno
 }
 
 // targetEntry is a file in /dev that led to a target while that was live.
