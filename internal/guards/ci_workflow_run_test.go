@@ -345,6 +345,140 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 	}
 }
 
+// ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
+type ciCheckoutCase struct {
+	name   string
+	repo   string // the repository on the host
+	server string // the address of the host; empty for the directory that repo is in
+	commit string // the commit that the host starts the run for
+}
+
+// The step that lint, build, security and test begin with, against repositories on
+// this machine. TestCIWorkflowStructure compares its four copies, so the one of
+// lint stands for all.
+func TestCIWorkflowCheckout(t *testing.T) {
+	t.Parallel()
+	source := readCIWorkflow(t)
+	for name, source := range map[string]string{
+		"the step":                      source,
+		"the step without its comments": ciBare(source),
+	} {
+		cases := ciCheckoutCases(t)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for i := range cases {
+				t.Run(cases[i].name, func(t *testing.T) {
+					t.Parallel()
+					if err := checkCICheckout(t, source, &cases[i]); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// ciCheckoutCases builds the repositories and lists what the step must do with them.
+func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
+	t.Helper()
+	p := newCIPull(t, nil, nil)
+	r := &ciRepo{t: t, dir: p.dir}
+	commit := r.git("rev-parse", "HEAD")
+	r.git("tag", "v1", commit) // which the step leaves where it is
+	return []ciCheckoutCase{
+		{name: "a good run", repo: p.dir, commit: commit},
+	}
+}
+
+// checkCICheckout runs the step of lint in a workspace of its own, and compares what
+// it leaves there with what it must leave.
+func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
+	t.Helper()
+	work := t.TempDir()
+	workspace := &ciRepo{t: t, dir: filepath.Join(work, "workspace")}
+	home := filepath.Join(work, "home")
+	for _, dir := range []string{workspace.dir, home} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stdout, stderr string
+	var status int
+	if err := catchWiring(func() {
+		server := c.server
+		if server == "" {
+			server = "file://" + filepath.Dir(c.repo)
+		}
+		context := map[string]any{
+			"github.server_url": server,
+			"github.repository": filepath.Base(c.repo),
+			"github.sha":        c.commit,
+			"github.token":      ciSecret,
+		}
+		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir)
+		for name, value := range ciCheckoutEnv {
+			env = append(env, name+"="+ciInterpolate(value, context))
+		}
+		stdout, stderr, status = runCIBody(ciStepShell(source, "lint", ciCheckout), workspace.dir, env)
+	}); err != nil {
+		return err
+	}
+
+	var wrong []error
+	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
+	if live := slices.Concat(ciLive(stdout), ciLive(stderr)); len(live) > 0 {
+		wrongf("the host obeys %q", live)
+	}
+	if strings.Contains(stdout+stderr, ciSecret) {
+		wrongf("the log holds the token")
+	}
+	// Neither the token nor the helper that hands it over is written down, in the
+	// workspace or in the home directory.
+	for _, text := range []string{ciSecret, "x-access-token"} {
+		if held, err := ciHolding(work, text); err != nil || len(held) > 0 {
+			wrongf("files that hold %q: %q, %w", text, held, err)
+		}
+	}
+	if status != 0 {
+		wrongf("the step ended with %d", status)
+	} else {
+		wrong = append(wrong, checkCIWorkspace(workspace, c.commit)...)
+	}
+	if len(wrong) > 0 {
+		wrongf("the step printed:\n%s%s", stdout, stderr)
+	}
+	return errors.Join(wrong...)
+}
+
+// checkCIWorkspace compares a workspace with what a good run of the step leaves:
+// the files of the commit and nothing beside them, and a repository that knows this
+// commit alone.
+func checkCIWorkspace(workspace *ciRepo, commit string) []error {
+	var wrong []error
+	ask := func(what, want string, args ...string) {
+		if got, err := workspace.try(args...); err != nil || got != want {
+			wrong = append(wrong, fmt.Errorf("%s: %q, %w, want %q", what, got, err, want))
+		}
+	}
+	ask("HEAD", commit, "rev-parse", "HEAD")
+	ask("the branch of HEAD", "HEAD", "rev-parse", "--abbrev-ref", "HEAD")
+	ask("the files that differ from the commit", "", "status", "--porcelain", "--ignored")
+	ask("the branches and tags", "", "for-each-ref")
+	ask("the remotes", "", "remote")
+	// What git init writes is in `core` alone.
+	config, err := workspace.try("config", "--local", "--name-only", "--list")
+	if err != nil {
+		wrong = append(wrong, fmt.Errorf("the settings: %q, %w", config, err))
+	}
+	for setting := range strings.Lines(config) {
+		if !strings.HasPrefix(setting, "core.") {
+			wrong = append(wrong, fmt.Errorf("the repository has the setting %q", strings.TrimSpace(setting)))
+		}
+	}
+	return wrong
+}
+
 // ciStepShell is the shell of the step of a job with this name.
 func ciStepShell(source, job, name string) string {
 	for _, step := range parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs").child(job).items("steps") {
