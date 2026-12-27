@@ -306,3 +306,53 @@ func TestSnapshotLVNamesAvoidReservedSubstrings(t *testing.T) {
 		}
 	}
 }
+
+// TestValidatorsReportTheRejectedArgument pins the argument each validator
+// names, and its text, which callers and logs already read.
+func TestValidatorsReportTheRejectedArgument(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		argument string
+		text     string
+	}{
+		{"empty name", validateName("volume name", ""),
+			"volume name", `volume name is empty`},
+		{"name outside the allowlist", validateName("volume name", "Vol"),
+			"volume name", `volume name "Vol" must match ^[a-z0-9][a-z0-9_-]{0,47}$`},
+		{"reserved by drbdadm", validateName("snapshot name", "all"),
+			"snapshot name", `snapshot name "all" is reserved by drbdadm`},
+		{"reserved by LVM", validateName("volume name", "pvmove0"),
+			"volume name", `volume name "pvmove0" starts with "pvmove", which LVM reserves; lvcreate would refuse it`},
+		{"hostname", validateHostname(SettingPeerNode, "node a"),
+			SettingPeerNode, `peer_node "node a" is not a valid hostname`},
+		{"filesystem type", validateFSType("ntfs"),
+			"filesystem type", `filesystem type "ntfs" is not supported (want one of ext4, xfs)`},
+		{"mount flag", validateMountFlags([]string{"noatime", "suid"}),
+			"mount flag", `mount flag "suid" is not allowed`},
+		{"root mount target", validateMountTarget("/"),
+			"mount target", `mount target must not be the root filesystem`},
+		{"control character", validateMountTarget("/mnt/a\n"),
+			"mount target", `mount target "/mnt/a\n" contains a control character (U+000A)`},
+		{"uncleaned mount target", validateMountTarget("/mnt/../a"),
+			"mount target", `mount target "/mnt/../a" must be in cleaned form ("/a")`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !errors.Is(tc.err, common.ErrInvalidArgument) {
+				t.Errorf("error is not common.ErrInvalidArgument: %v", tc.err)
+			}
+			var argErr *common.ArgumentError
+			if !errors.As(tc.err, &argErr) {
+				t.Fatalf("error = %v, want a *common.ArgumentError", tc.err)
+			}
+			if argErr.Name != tc.argument {
+				t.Errorf("Name = %q, want %q", argErr.Name, tc.argument)
+			}
+			if want := "common: invalid argument: " + tc.text; tc.err.Error() != want {
+				t.Errorf("Error() = %q, want %q", tc.err.Error(), want)
+			}
+		})
+	}
+}
