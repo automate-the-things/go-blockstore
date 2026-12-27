@@ -110,7 +110,8 @@ jobs:
   # files that cannot be written or read to its end. The label is read from the
   # event, so put it on before the push that should run in full; a re-run reads the
   # old event.
-  # internal/guards/ci_workflow_test.go runs all of this.
+  # internal/guards/ci_workflow_run_test.go runs all of this, and
+  # ci_workflow_test.go beside it checks the structure.
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -167,7 +168,9 @@ jobs:
             echo "::warning::could not read the checked-out commit: full CI"
           elif [ "$merge" != "$HEAD" ] && [ "$parents" != "$BASE $HEAD" ]; then
             echo "::warning::the checked-out commit is neither $HEAD nor its merge into $BASE: full CI"
-          elif ! dir=$(mktemp -d); then
+          # The runner empties RUNNER_TEMP for each job. If it is not set or empty,
+          # `:?` fails, so nothing is made in the root directory.
+          elif ! dir=$(mktemp -d "${RUNNER_TEMP:?}/classify.XXXXXX"); then
             echo "::warning::could not make a temporary directory: full CI"
           # The head is no merge: compute it. Fails on a conflict, and before git 2.38.
           # What git complains about can be text of the pull request: see `show`.
