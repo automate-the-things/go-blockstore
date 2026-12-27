@@ -111,6 +111,12 @@ type MappingInfo struct {
 	// ownership is decided on. The same device answers to several paths.
 	BackingID string
 
+	// UUID is the mapping's own UUID as device-mapper reports it, and empty
+	// when it has none. go-luks2 gives one to every mapping it makes, and Close
+	// refuses a mapping without one, so a mapping without one is not adopted
+	// either.
+	UUID string
+
 	// SizeBytes is the mapping's length: the plaintext capacity the kernel
 	// presents. It was FIXED when the mapping was loaded — go-luks2 computes
 	// it at Unlock from the backing device's size less the data offset — and

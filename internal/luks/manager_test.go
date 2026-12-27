@@ -51,7 +51,8 @@ func TestMeasureMappingDecidesFreshnessAndRefusesWhatItCannotSize(t *testing.T) 
 		usable = int64(1) << 30
 		device = usable + header
 	)
-	fresh := MappingInfo{BackingID: "fd:7", SizeBytes: usable, BackingSizeBytes: device}
+	const uuid = "CRYPT-LUKS2-00000000000000000000000000000000-" + ReplicatedMappingPrefix + "vg0.vol1"
+	fresh := MappingInfo{BackingID: "fd:7", UUID: uuid, SizeBytes: usable, BackingSizeBytes: device}
 
 	m := func(b scriptedBackend) *Manager {
 		return NewManager(b, nil, ReplicatedMappingPrefix+"vg0.", "test")
@@ -109,15 +110,15 @@ func TestMeasureMappingDecidesFreshnessAndRefusesWhatItCannotSize(t *testing.T) 
 			want:    "header unreadable",
 		},
 		"the mapping reports no length": {
-			backend: ok(MappingInfo{BackingID: "fd:7", SizeBytes: 0, BackingSizeBytes: device}),
+			backend: ok(MappingInfo{BackingID: "fd:7", UUID: uuid, SizeBytes: 0, BackingSizeBytes: device}),
 			want:    "cannot be right",
 		},
 		"the device is no larger than its header": {
-			backend: ok(MappingInfo{BackingID: "fd:7", SizeBytes: usable, BackingSizeBytes: header}),
+			backend: ok(MappingInfo{BackingID: "fd:7", UUID: uuid, SizeBytes: usable, BackingSizeBytes: header}),
 			want:    "no larger than its own",
 		},
 		"the device shrank under the mapping": {
-			backend: ok(MappingInfo{BackingID: "fd:7", SizeBytes: usable, BackingSizeBytes: device - 4096}),
+			backend: ok(MappingInfo{BackingID: "fd:7", UUID: uuid, SizeBytes: usable, BackingSizeBytes: device - 4096}),
 			want:    "shrank under a live mapping",
 		},
 	}
@@ -134,5 +135,59 @@ func TestMeasureMappingDecidesFreshnessAndRefusesWhatItCannotSize(t *testing.T) 
 				t.Errorf("a refusal returned a measurement: %+v", size)
 			}
 		})
+	}
+}
+
+// TestAMappingWithoutAUUIDIsNotAdopted: Close refuses a mapping without a UUID, so one
+// that was adopted could never be closed. A mapping over another device is still reported
+// as that, whether it has a UUID or not, and any UUID will do, as it does for Close.
+func TestAMappingWithoutAUUIDIsNotAdopted(t *testing.T) {
+	const (
+		name    = ReplicatedMappingPrefix + "vg0.vol1"
+		size    = int64(1) << 30
+		noUUID  = "has no UUID"
+		foreign = "not over this volume"
+	)
+	cases := map[string]struct {
+		uuid     string
+		identity string
+		want     string // in the error; empty for a mapping that is adopted
+	}{
+		"no UUID":                         {identity: "fd:7", want: noUUID},
+		"no UUID, over another device":    {identity: "fd:8", want: foreign},
+		"a UUID, over another device":     {uuid: "CRYPT-LUKS2-0-" + name, identity: "fd:8", want: foreign},
+		"a LUKS2 mapping's UUID":          {uuid: "CRYPT-LUKS2-0-" + name, identity: "fd:7"},
+		"a UUID of no form Close asks of": {uuid: "somebody's", identity: "fd:7"},
+	}
+	for title, tc := range cases {
+		t.Run(title, func(t *testing.T) {
+			m := NewManager(scriptedBackend{
+				info: MappingInfo{Backing: "/dev/drbd0", BackingID: "fd:7", UUID: tc.uuid,
+					SizeBytes: size, BackingSizeBytes: size + HeaderBytes},
+				exists: true, identity: tc.identity, offset: HeaderBytes,
+			}, nil, ReplicatedMappingPrefix+"vg0.", "test")
+
+			open, err := m.IsOpen(context.Background(), "vol1", "/dev/drbd0")
+			checkAdoption(t, "IsOpen", err, name, tc.want)
+			if want := tc.want == ""; open != want {
+				t.Errorf("IsOpen = %v, want %v", open, want)
+			}
+			measured, err := m.MeasureMapping(context.Background(), "vol1", "/dev/drbd0")
+			checkAdoption(t, "MeasureMapping", err, name, tc.want)
+			if refused := measured == (MappingSize{}); refused != (tc.want != "") {
+				t.Errorf("MeasureMapping = %+v, want a measurement only of a mapping that is adopted", measured)
+			}
+		})
+	}
+}
+
+// checkAdoption checks that err names the mapping and says want, or is nil when want is empty.
+func checkAdoption(t *testing.T, call string, err error, mapping, want string) {
+	t.Helper()
+	switch {
+	case want == "" && err != nil:
+		t.Errorf("%s = %v, want the mapping adopted", call, err)
+	case want != "" && (err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), mapping)):
+		t.Errorf("%s = %v, want an error that names %s and says %q", call, err, mapping, want)
 	}
 }

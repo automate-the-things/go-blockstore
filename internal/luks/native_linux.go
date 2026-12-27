@@ -1011,6 +1011,7 @@ func (n Native) Mapping(ctx context.Context, name string) (MappingInfo, bool, er
 	return MappingInfo{
 		Backing:          backing,
 		BackingID:        formatDeviceID(backingRdev),
+		UUID:             mapping.UUID,
 		SizeBytes:        size,
 		BackingSizeBytes: backingSize,
 	}, true, nil

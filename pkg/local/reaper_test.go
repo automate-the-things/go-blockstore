@@ -177,6 +177,36 @@ func TestReaperRefusesAMappingOverAnotherDevice(t *testing.T) {
 	assertNothingClosed(t, runner)
 }
 
+// TestReaperDoesNotAttributeAMappingWithoutAUUID: this provider gives every mapping it makes
+// a UUID, so one without is not its own, whatever the record on the volume says. One over
+// another device is still reported as that.
+func TestReaperDoesNotAttributeAMappingWithoutAUUID(t *testing.T) {
+	cases := map[string]struct {
+		boot    string
+		backing string
+		expect  string
+	}{
+		"recorded on an ended boot":  {boot: priorBoot, backing: "/dev/mapper/vg0-data", expect: "has no UUID"},
+		"recorded on this boot":      {boot: thisBoot, backing: "/dev/mapper/vg0-data", expect: "has no UUID"},
+		"over another device's data": {boot: priorBoot, backing: "/dev/sdb1", expect: "not this volume"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, runner := mappedProvider(t, []string{unlockedBy(thisNode, tc.boot)})
+			runner.withMappingsBackedBy(map[string]string{"bs-vg0_data": tc.backing}).withoutUUID("bs-vg0_data")
+
+			finding := findingFor(t, mustInspect(t, p))
+			if finding.Verdict != VerdictUnattributable {
+				t.Fatalf("verdict = %q, want %q: %s", finding.Verdict, VerdictUnattributable, finding)
+			}
+			if !strings.Contains(finding.Reason, tc.expect) {
+				t.Errorf("the reason does not say %q: %s", tc.expect, finding.Reason)
+			}
+			assertNothingClosed(t, runner)
+		})
+	}
+}
+
 // TestReaperReportsButDoesNotRemoveByDefault pins the default. Reporting is
 // useful on its own and cannot destroy anything; removal is opt-in.
 func TestReaperReportsButDoesNotRemoveByDefault(t *testing.T) {

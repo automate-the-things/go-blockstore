@@ -97,6 +97,10 @@ type fakeRunner struct {
 	// the device it is open over.
 	luksBacking map[string]string
 
+	// The open mappings that device-mapper reports without a UUID, which no
+	// mapping made by Open is.
+	luksNoUUID map[string]bool
+
 	// Data offsets for containers whose header is NOT the one this provider
 	// formats — a volume restored from somebody else's snapshot. A container
 	// absent from here reports luksHeaderBytes.
@@ -141,6 +145,7 @@ func newFakeRunner() *fakeRunner {
 		Fake:          &mount.Fake{},
 		blkidTypes:    map[string]string{},
 		luksBacking:   map[string]string{},
+		luksNoUUID:    map[string]bool{},
 		luksOffsets:   map[string]int64{},
 		luksWrongKey:  map[string]bool{},
 		luksDumpFails: map[string]bool{},
@@ -287,8 +292,20 @@ func (f *fakeRunner) withMappingsBackedBy(backing map[string]string) *fakeRunner
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.luksBacking = map[string]string{}
+	f.luksNoUUID = map[string]bool{}
 	for name, device := range backing {
 		f.luksBacking[name] = device
+	}
+	return f
+}
+
+// withoutUUID makes open mappings report no UUID, which is what one that
+// somebody else made can do.
+func (f *fakeRunner) withoutUUID(names ...string) *fakeRunner {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, name := range names {
+		f.luksNoUUID[name] = true
 	}
 	return f
 }
@@ -402,7 +419,13 @@ func (f *fakeRunner) Mapping(ctx context.Context, name string) (mappingInfo, boo
 	if backing == "" {
 		return mappingInfo{}, false, nil
 	}
-	return mappingInfo{Backing: backing, BackingID: fakeDeviceIdentity(backing)}, true, nil
+	uuid := "CRYPT-LUKS2-00000000000000000000000000000000-" + name
+	f.mu.Lock()
+	if f.luksNoUUID[name] {
+		uuid = ""
+	}
+	f.mu.Unlock()
+	return mappingInfo{Backing: backing, BackingID: fakeDeviceIdentity(backing), UUID: uuid}, true, nil
 }
 
 func (f *fakeRunner) Identity(ctx context.Context, path string) (string, error) {
@@ -435,6 +458,7 @@ func (f *fakeRunner) luks(args []string, _ []byte) ([]byte, error) {
 		if len(args) >= 3 {
 			f.mu.Lock()
 			f.luksBacking[args[2]] = defaultBackingFor(args[2])
+			delete(f.luksNoUUID, args[2])
 			f.mu.Unlock()
 		}
 		return nil, nil
@@ -442,6 +466,7 @@ func (f *fakeRunner) luks(args []string, _ []byte) ([]byte, error) {
 	case "close":
 		f.mu.Lock()
 		delete(f.luksBacking, target)
+		delete(f.luksNoUUID, target)
 		f.mu.Unlock()
 		return nil, nil
 

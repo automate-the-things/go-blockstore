@@ -377,6 +377,41 @@ func TestDemoteRefusesAForeignMapping(t *testing.T) {
 	assertNotRun(t, r, "drbdadm secondary vol1")
 }
 
+// TestAMappingWithoutAUUIDIsNotAdopted: no close could remove such a mapping afterwards, so
+// Promote does not take it for this volume's plaintext, and neither Promote nor Demote
+// closes it. Demote leaves the role as well, which the mapping holds.
+func TestAMappingWithoutAUUIDIsNotAdopted(t *testing.T) {
+	setUp := func(t *testing.T) (*Provider, *fakeRunner) {
+		p, r, crypt := newEncryptedProvider(t)
+		provision(t, p, r, defaultSpec())
+		crypt.unlockedWithoutUUID(cryptName(testVolume), devicePath(0))
+		r.reset()
+		r.on(binDRBDAdm, "primary", testVolume).returns("")
+		r.on(binDRBDAdm, "secondary", testVolume).returns("")
+		r.blkidReports(devicePath(0), fsTypeLUKS)
+		return p, r
+	}
+	check := func(t *testing.T, r *fakeRunner, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), cryptName(testVolume)) || !strings.Contains(err.Error(), "has no UUID") {
+			t.Errorf("error = %v, want it to say that the mapping %s has no UUID", err, cryptName(testVolume))
+		}
+		assertNotRun(t, r, "luks close "+cryptName(testVolume))
+		assertNotRun(t, r, "luks open /dev/drbd0 "+cryptName(testVolume))
+		assertNotRun(t, r, "drbdadm secondary vol1")
+	}
+
+	t.Run("Promote", func(t *testing.T) {
+		p, r := setUp(t)
+		r.scriptStatus(primaryStatus(testVolume, 0)) // the role is not this call's to undo
+		check(t, r, p.Promote(context.Background(), testVolume))
+	})
+	t.Run("Demote", func(t *testing.T) {
+		p, r := setUp(t)
+		check(t, r, p.Demote(context.Background(), testVolume))
+	})
+}
+
 // -----------------------------------------------------------------------------
 // The other state changes that need the device free
 // -----------------------------------------------------------------------------

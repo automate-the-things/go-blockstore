@@ -43,6 +43,10 @@ type fakeLUKS struct {
 	// adopted.
 	open map[string]string
 
+	// noUUID names the open mappings that device-mapper reports without a UUID,
+	// which no mapping made by Open is.
+	noUUID map[string]bool
+
 	// fail is keyed by operation — "format", "open", "close", "mapping",
 	// "identity" — so a test can script exactly one of them into failing.
 	fail map[string]error
@@ -56,6 +60,7 @@ func newFakeLUKS(r *fakeRunner) *fakeLUKS {
 	return &fakeLUKS{
 		r:           r,
 		open:        map[string]string{},
+		noUUID:      map[string]bool{},
 		fail:        map[string]error{},
 		deviceSize:  map[string]int64{},
 		mappingSize: map[string]int64{},
@@ -85,6 +90,14 @@ func (f *fakeLUKS) unlocked(name, device string) *fakeLUKS {
 	return f
 }
 
+// unlockedWithoutUUID is unlocked for a mapping that has no UUID, which is one
+// somebody else made.
+func (f *fakeLUKS) unlockedWithoutUUID(name, device string) *fakeLUKS {
+	f.unlocked(name, device)
+	f.noUUID[name] = true
+	return f
+}
+
 func (f *fakeLUKS) record(op string, args ...string) error {
 	f.r.record(luksBinary, append([]string{op}, args...)...)
 	return f.fail[op]
@@ -105,6 +118,7 @@ func (f *fakeLUKS) Open(_ context.Context, device, name string, key enclave.Byte
 		return err
 	}
 	f.open[name] = device
+	delete(f.noUUID, name)
 	// Sized once from the device, as go-luks2's Unlock does.
 	f.mappingSize[name] = f.deviceSize[device] - luks.HeaderBytes
 	return nil
@@ -115,6 +129,7 @@ func (f *fakeLUKS) Close(_ context.Context, name string) error {
 		return err
 	}
 	delete(f.open, name)
+	delete(f.noUUID, name)
 	return nil
 }
 
@@ -152,9 +167,14 @@ func (f *fakeLUKS) Mapping(_ context.Context, name string) (luks.MappingInfo, bo
 	if !ok {
 		return luks.MappingInfo{}, false, nil
 	}
+	uuid := "CRYPT-LUKS2-00000000000000000000000000000000-" + name
+	if f.noUUID[name] {
+		uuid = ""
+	}
 	return luks.MappingInfo{
 		Backing:          backing,
 		BackingID:        fakeIdentity(backing),
+		UUID:             uuid,
 		SizeBytes:        f.mappingSize[name],
 		BackingSizeBytes: f.deviceSize[backing],
 	}, true, nil

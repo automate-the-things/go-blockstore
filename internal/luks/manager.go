@@ -297,6 +297,10 @@ func (m *Manager) DataOffset(ctx context.Context, device string) (int64, error) 
 // adopt: it is a conflict a human has to resolve, and continuing would act on
 // the wrong volume.
 //
+// A mapping over the right device that has no UUID is an error as well. This
+// library makes none, and Close refuses one, so an unlock that adopted it would
+// hand out a mapping that no teardown could remove.
+//
 // Only "there is no mapping under that name" is the negative answer. Anything
 // else is reported, because guessing "not open" would make an unlock try to
 // open a volume that is already open, or a teardown skip a mapping it should
@@ -306,7 +310,8 @@ func (m *Manager) IsOpen(ctx context.Context, volID, backing string) (bool, erro
 	return open, err
 }
 
-// ownMapping is the lookup IsOpen and MeasureMapping share: the named mapping, refused unless it is over backing.
+// ownMapping is the lookup IsOpen and MeasureMapping share: the named mapping, refused unless it is over backing
+// and has a UUID. The second is what Close requires too, so what is adopted here can be closed.
 func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (MappingInfo, bool, error) {
 	name := m.MappingName(volID)
 
@@ -326,6 +331,10 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 		return MappingInfo{}, false, fmt.Errorf("%s: the device-mapper name %q is in use by a mapping over %s, "+
 			"not over this volume's %s; close it or rename it before operating on this volume",
 			m.errScope, name, info.Backing, backing)
+	}
+	if info.UUID == "" {
+		return MappingInfo{}, false, fmt.Errorf("%s: the mapping %q over %s has no UUID, so it is not one this library made "+
+			"and was left as it is; close it before operating on this volume", m.errScope, name, info.Backing)
 	}
 	return info, true, nil
 }
