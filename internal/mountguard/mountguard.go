@@ -172,10 +172,7 @@ type Guard struct {
 // error over a filesystem it left mounted. Providers ask this at construction so
 // it is a startup refusal instead.
 func (g Guard) CanReport() bool {
-	if g.Table == nil {
-		return false
-	}
-	_, ok := g.Table.(mountinfo.PropagationReader)
+	_, ok := g.reader()
 	return ok
 }
 
