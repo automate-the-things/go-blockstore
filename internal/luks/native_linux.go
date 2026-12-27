@@ -255,7 +255,8 @@ func withLockedVolume(ctx context.Context, device string, mode access, release f
 type deviceError struct {
 	original error
 	// renamed is a copy of original with the device's path in its fields, or
-	// original itself when it is of a type whose fields cannot name a descriptor.
+	// original itself when it is of a type whose exported fields hold neither a path
+	// nor a cause.
 	renamed error
 	// wrapped are the errors under renamed, each under the device's path too.
 	wrapped []error
@@ -352,6 +353,7 @@ func (r renamer) translate(err error) (bool, error) {
 	case *luks2.FIPSMigrationError:
 		c := *e
 		path(&c.Device)
+		c.State = r.text(c.State)
 		cause(&c.Err)
 		t.renamed = &c
 	case *luks2.LockTimeoutError:
@@ -359,9 +361,32 @@ func (r renamer) translate(err error) (bool, error) {
 		path(&c.Path)
 		cause(&c.Err)
 		t.renamed = &c
+	case *luks2.KDFCalibrationError:
+		c := *e
+		cause(&c.Err)
+		t.renamed = &c
+	case *luks2.OrphanedKeyslotError:
+		c := *e
+		cause(&c.Err)
+		cause(&c.Cause)
+		t.renamed = &c
+	case *dmcrypt.KeyringError:
+		c := *e
+		cause(&c.Err)
+		t.renamed = &c
 	case *os.PathError:
 		c := *e
 		path(&c.Path)
+		cause(&c.Err)
+		t.renamed = &c
+	case *os.LinkError:
+		c := *e
+		path(&c.Old)
+		path(&c.New)
+		cause(&c.Err)
+		t.renamed = &c
+	case *os.SyscallError:
+		c := *e
 		cause(&c.Err)
 		t.renamed = &c
 	default:
