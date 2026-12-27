@@ -1,6 +1,6 @@
 # Replicated volumes: user guide
 
-> **Status: NORMATIVE** · Scope: replicated-volumes · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: replicated-volumes · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 A replicated volume exists on two nodes at once. One node uses it (the primary).
@@ -21,10 +21,12 @@ On both nodes:
 - Linux with the DRBD 9 kernel module loaded (`modprobe drbd`) and the tools
   `drbdadm` and `drbdsetup`.
 - An LVM volume group with free space.
-- The usual filesystem tools for ext4 or XFS.
+- The usual filesystem tools for ext4 or XFS, and `blkid`.
 - A `drbd.conf` that includes the files in `/etc/drbd.d`.
 - An open TCP port per volume between the nodes, counted from 7789.
 - The privileges in [privilege-preflight](../privilege-preflight/user.md).
+- A program built with the Go build tag `drbd`. Without the tag, this feature is not in the
+  program.
 
 ## First run
 
@@ -232,6 +234,7 @@ Backups of `/etc/drbd.d` contain the secret. Protect them like the secret itself
 | Volumes are reported as not found, but `sudo lvs` shows them | The files in `state_dir` are missing, or the setting points to another directory | Check the setting. Then see [Recover a lost state directory](#recover-a-lost-state-directory). Do not create the volumes again |
 | State is `inconsistent` right after creation | The first synchronisation has not run | If the volume is new on **both** nodes, run step 4 of the first run. If the other node already holds data in this volume, stop: do not run that step. Keep the good copy and back it up |
 | Mount fails with "not primary" | This node is the secondary | Promote it, or mount on the primary |
+| Mount fails with `the volume's LUKS container is not open on this node` | The volume is encrypted, and this node became primary without the library, for example through `drbdadm` | Promote the volume through your program, then mount it |
 | Demote fails | The volume is still mounted or in use | Unmount it and stop what uses it |
 | Create fails with "already exists" after an earlier failure | Parts of the first attempt remain, or the files in `state_dir` are missing | First check that the files in `state_dir` are there. If they are missing, stop and see [Recover a lost state directory](#recover-a-lost-state-directory). Otherwise run `lvs` on this node. If a logical volume with this name exists, make sure that it holds no data and is not used by anything else. Only then delete the volume on this node and create it again |
 | Delete is refused | Snapshots exist, or the node is primary | Delete the snapshots, or demote first |

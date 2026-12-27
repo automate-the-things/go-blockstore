@@ -173,7 +173,7 @@ and open what go-luks2 writes. `v0.2.0-alpha` also rides out the transient
   side of the request `pkg/local` has always put its header on; the two
   backends now agree.
 
-- **`key-material-custody`, the fifth whole-tree guard (#37, closing the #29
+- **`key-material-custody`, the fourth whole-tree guard (#37, closing the #29
   umbrella).** The key-material custody model — a LUKS passphrase lives in a
   go-enclave `MemoryEnclave`, becomes a `[]byte` only inside
   `internal/luks.(*Manager).withKey` for one `Backend` call, and never crosses
@@ -211,7 +211,7 @@ and open what go-luks2 writes. `v0.2.0-alpha` also rides out the transient
   cannot be discovered after a mount has already happened.
 
 - **`pkg/drbd.Provider.Posture()`**, which the package had no equivalent of. It
-  names every guard this provider knows about — the four startup capability
+  names every guard this provider knows about — the five startup capability
   checks, mount propagation, peer authentication and the delete-time wipe —
   reporting each as `checked` or `NOT CHECKED` with the setting that changes it.
   An off-by-default guard with no way to see that it is off is a guard that is
