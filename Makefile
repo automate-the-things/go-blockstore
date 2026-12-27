@@ -298,7 +298,9 @@ integration-test-drbd:
 # packages one after the other, because both attach this host's loop devices.
 #
 # The host must also remove what a target leaves in /dev: /dev on devtmpfs, and
-# udev running with device-mapper's rules (10-dm.rules). The tests check this
+# udev running, answering on /run/udev/control, with device-mapper's rules: the
+# 10-dm.rules it uses, the first in its order of rule directories, a regular
+# file with content, not masked by a link to /dev/null. The tests check this
 # before they create anything and fail, saying what is missing, where it is not.
 #
 # NOT wired into `make ci` or the CI unit lane, same as the drbd suite: it needs

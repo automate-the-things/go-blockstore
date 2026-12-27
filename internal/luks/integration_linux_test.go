@@ -143,8 +143,10 @@ func newLoopContainer(t *testing.T) loopContainer {
 
 // requireDevTidiedByHost fails the test, before it creates anything, on a host where the
 // files of a target in /dev can stay after removeTarget: whatever makes them there must
-// remove them too. It reads what devHostLacks decides on: the filesystem on /dev, whether
-// udev runs, and whether it has device-mapper's rules.
+// remove them too. devHostLacks decides, from the mounts and from what is under "/": that
+// /dev is devtmpfs, that udev takes a connection on its control socket, and that the
+// 10-dm.rules udev uses, the first in its order of directories, is a regular file with
+// content.
 //
 // A private /dev would not need this, but in a Go test it would take a mount namespace
 // for the whole process: unshare(CLONE_NEWNS) applies to one thread, the goroutines of a
@@ -156,15 +158,7 @@ func requireDevTidiedByHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading the mounts, to see what removes a target's files in /dev: %v", err)
 	}
-	_, err = os.Stat("/run/udev/control")
-	udevRunning := err == nil
-	dmRules := false
-	for _, dir := range []string{"/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d"} {
-		if _, err := os.Stat(filepath.Join(dir, "10-dm.rules")); err == nil {
-			dmRules = true
-		}
-	}
-	if lacks := devHostLacks(string(mountinfo), udevRunning, dmRules); lacks != "" {
+	if lacks := devHostLacks(string(mountinfo), "/"); lacks != "" {
 		t.Fatalf("this host cannot run the test: the files of a removed target would stay in /dev, "+
 			"where a minor used again leads them to another device: %s", lacks)
 	}
