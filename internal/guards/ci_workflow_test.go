@@ -51,6 +51,9 @@ type ciScenario struct {
 	base, head string // the pull request's commits; empty for other events
 	repo       string // what the checkout step would provide
 
+	checkoutFails bool     // the checkout step fails, and still leaves repo
+	env           []string // more environment for the steps
+
 	results map[string]string // a job's result, instead of the simulated one
 	outputs map[string]string // an output of `changes`, instead of the real one
 
@@ -64,7 +67,8 @@ func TestCIWorkflowJobs(t *testing.T) {
 	t.Parallel()
 	source := readCIWorkflow(t)
 	scenarios := ciScenarios(t)
-	// In parallel: a run only reads its repository and writes to its own directory.
+	// In parallel: a run writes to its own directory, and to its repository at
+	// most the objects of a merge, which git adds atomically.
 	t.Run("an event runs the jobs it needs", func(t *testing.T) {
 		t.Parallel()
 		for i := range scenarios {
@@ -83,53 +87,108 @@ func TestCIWorkflowJobs(t *testing.T) {
 }
 
 func TestCIWorkflowStructure(t *testing.T) {
+	t.Parallel()
 	source := readCIWorkflow(t)
+	if err := checkCIStructure(source); err != nil {
+		t.Error(err)
+	}
+
+	const queue = "  merge_group:\n    types: [checks_requested]\n"
+	for _, change := range []struct {
+		name, old, changed string
+		fine               bool
+	}{
+		{name: "no merge queue", old: queue},
+		{name: "another type of queue event", old: queue, changed: "  merge_group:\n    types: [destroyed]\n"},
+		{name: "a queue of another branch", old: queue, changed: queue + "    branches: [release]\n"},
+		{name: "a queue of every branch but main", old: queue, changed: queue + "    branches-ignore: [main]\n"},
+		{name: "another gate name", old: "    name: CI Gate\n", changed: "    name: CI gate\n"},
+		{name: "no gate name", old: "    name: CI Gate\n"},
+		{name: "every type of queue event", old: queue, changed: "  merge_group:\n", fine: true},
+		{name: "one more type of queue event", old: queue, changed: "  merge_group:\n    types: [checks_requested, destroyed]\n", fine: true},
+		{name: "a queue of main", old: queue, changed: queue + "    branches: [release, main]\n", fine: true},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			t.Parallel()
+			if n := strings.Count(source, change.old); n != 1 {
+				t.Fatalf("%s holds %q %d times, want once", ciWorkflow, change.old, n)
+			}
+			err := checkCIStructure(strings.Replace(source, change.old, change.changed, 1))
+			if change.fine && err != nil {
+				t.Error(err)
+			}
+			if !change.fine && err == nil {
+				t.Errorf("%q in place of %q goes unnoticed", change.changed, change.old)
+			}
+		})
+	}
+}
+
+// checkCIStructure reports what no event shows: triggers, names, and what must
+// not be there.
+func checkCIStructure(source string) error {
+	var wrong []error
+	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
 	err := catchWiring(func() {
 		workflow := parseCIMap("ci.yml", strings.Split(source, "\n"))
 		triggers := workflow.child("on")
 		for _, event := range []string{"push", "pull_request", "merge_group", "workflow_dispatch"} {
 			if !triggers.has(event) {
-				t.Errorf("CI does not run on %s", event)
+				wrongf("CI does not run on %s", event)
+			}
+		}
+
+		// The queue asks for checks_requested, and merges into main. A filter
+		// that is not there admits everything.
+		if len(triggers.value("merge_group").lines) > 0 {
+			queue := parseCIMap("merge_group", triggers.value("merge_group").lines)
+			queue.allow("types", "branches")
+			for key, want := range map[string]string{"types": "checks_requested", "branches": "main"} {
+				if queue.has(key) && !slices.Contains(queue.list(key), want) {
+					wrongf("merge_group has the %s %v, without %s", key, queue.list(key), want)
+				}
 			}
 		}
 
 		jobs := workflow.child("jobs")
 		if !slices.Equal(jobs.keys, ciJobsAll) {
-			t.Errorf("jobs are %v, and this test knows %v", jobs.keys, ciJobsAll)
+			wrongf("jobs are %v, and this test knows %v", jobs.keys, ciJobsAll)
 		}
 
 		// Lint runs this package, also for a documentation-only pull request.
 		lint := jobs.child("lint")
 		for _, key := range []string{"if", "needs"} {
 			if lint.has(key) {
-				t.Errorf("lint has %q, and it must run every time", key)
+				wrongf("lint has %q, and it must run every time", key)
 			}
 		}
 
+		// The branch rules require the check by this name.
 		gate := jobs.child("ci-gate")
+		if got := gate.scalar("name"); got != "CI Gate" {
+			wrongf("ci-gate is displayed as %q, want CI Gate", got)
+		}
 		if got := gate.scalar("if"); got != "always()" {
-			t.Errorf("ci-gate runs if %q, want always()", got)
+			wrongf("ci-gate runs if %q, want always()", got)
 		}
 		needs := gate.list("needs")
 		for _, job := range jobs.keys {
 			if job != "ci-gate" && !slices.Contains(needs, job) {
-				t.Errorf("ci-gate does not need %s", job)
+				wrongf("ci-gate does not need %s", job)
 			}
 		}
 
-		// Without `ref:` the checkout is the merge commit CI tests, and the
-		// classify step needs the history back to the merge base.
+		// Without `ref:` the checkout is the merge commit or the head, which
+		// the classify step knows; it needs the history back to the merge base.
 		checkout := jobs.child("changes").items("steps")[0].child("with")
 		if checkout.has("ref") {
-			t.Error("the changes job checks out a ref of its own, not the merge commit")
+			wrongf("the changes job checks out a ref of its own")
 		}
 		if got := checkout.scalar("fetch-depth"); got != "0" {
-			t.Errorf("the changes job fetches depth %q, want 0", got)
+			wrongf("the changes job fetches depth %q, want 0", got)
 		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	return errors.Join(append(wrong, err)...)
 }
 
 // testCIWiringMistakes breaks the workflow one name at a time. A mistake that
@@ -147,6 +206,11 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"label the step reads", "changes", "CI_FULL_LABEL: ${{", "CI_FULL_LABELX: ${{"},
 		{"label the checkout reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'"},
 		{"event the checkout reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'"},
+		{"checkout id", "changes", "id: checkout", "id: checkoutX"},
+		{"checkout fails the job", "changes", "        continue-on-error: true\n", ""},
+		{"checkout the step reads", "changes", "CHECKOUT: ${{", "CHECKOUTX: ${{"},
+		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX."},
+		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion"},
 		{"gate condition", "ci-gate", "if: always()", "if: success()"},
 		{"gate condition missing", "ci-gate", "    if: always()\n", ""},
 		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{"},
@@ -195,6 +259,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 	t.Helper()
 
 	editDocs := func(r *ciRepo) { r.write("docs/x.md", ciPage("edited")) }
+	toFixture := func(r *ciRepo) { r.git("mv", "docs/x.md", "testdata/x.md") }
 	docs := newCIPull(t, nil, editDocs)
 
 	// pull is a pull request, without the label, that needs these jobs.
@@ -224,6 +289,19 @@ func ciScenarios(t *testing.T) []ciScenario {
 		r.git("update-ref", "--no-deref", "HEAD", commit(r, p))
 		return pull(name, p, false)
 	}
+	// olderBase is the documentation-only pull request whose event names a base
+	// one commit after the one the merge on disk is onto.
+	olderBase := func(name string, onMain func(r *ciRepo)) ciScenario {
+		p := newCIPull(t, nil, editDocs)
+		r := &ciRepo{t: t, dir: p.dir}
+		merge := r.git("rev-parse", "HEAD")
+		r.git("checkout", "--quiet", "--detach", p.base)
+		onMain(r)
+		r.commit("main again")
+		p.base = r.git("rev-parse", "HEAD")
+		r.git("checkout", "--quiet", "--detach", merge)
+		return pull(name, p, false)
+	}
 	tree := func(r *ciRepo) string { return r.git("rev-parse", "HEAD^{tree}") }
 
 	scenarios := []ciScenario{
@@ -245,9 +323,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 		}), false),
 
 		// The pull request edits docs/x.md; the merge changes testdata/x.md.
-		pull("page renamed to a fixture on the base", newCIPull(t, func(r *ciRepo) {
-			r.git("mv", "docs/x.md", "testdata/x.md")
-		}, editDocs), false),
+		pull("page renamed to a fixture on the base", newCIPull(t, toFixture, editDocs), false),
 
 		// And the reverse: only the branch's own list holds a fixture.
 		pull("fixture renamed to a page on the base", newCIPull(t, func(r *ciRepo) {
@@ -265,7 +341,27 @@ func ciScenarios(t *testing.T) []ciScenario {
 			return pull("only the merge changes a page", p, false)
 		}(),
 
-		checkedOut("the head is checked out", func(_ *ciRepo, p ciPull) string { return p.head }),
+		olderBase("the merge is onto the base before the page became a fixture", toFixture),
+		olderBase("the merge is onto the base before another page changed", func(r *ciRepo) {
+			r.write("docs/main.md", "main moved on again\n")
+		}),
+
+		// A host that checks out the head: the step computes the merge.
+		pull("the head is checked out", newCIHead(t, nil, editDocs), true),
+		pull("the head is checked out, a Go file", newCIHead(t, nil, func(r *ciRepo) {
+			r.write("pkg/b.go", "changed\n")
+		}), false),
+		pull("the head is checked out, page renamed to a fixture on the base",
+			newCIHead(t, toFixture, editDocs), false),
+		pull("the head is checked out, in conflict with the base", newCIHead(t, func(r *ciRepo) {
+			r.write("docs/x.md", ciPage("edited on main"))
+		}, editDocs), false),
+		func() ciScenario {
+			sc := pull("the head is checked out, git cannot compute a merge", newCIHead(t, nil, editDocs), false)
+			// What a git before 2.38 does with merge-tree --write-tree.
+			sc.env = []string{`BASH_FUNC_git%%=() { [ "$1" != merge-tree ] && command git "$@"; }`}
+			return sc
+		}(),
 		checkedOut("a commit on the head is checked out", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.head)
 		}),
@@ -290,7 +386,11 @@ func ciScenarios(t *testing.T) []ciScenario {
 	missing.base = strings.Repeat("1", len(docs.base))
 	unnamed := pull("the event names no head", docs, false)
 	unnamed.head = ""
-	scenarios = append(scenarios, missing, unnamed)
+	failed := pull("the checkout fails and leaves everything", docs, false)
+	failed.checkoutFails = true
+	nothing := pull("the checkout fails and leaves nothing", docs, false)
+	nothing.checkoutFails, nothing.repo = true, t.TempDir()
+	scenarios = append(scenarios, missing, unnamed, failed, nothing)
 
 	labeled := pull("docs only with the label ci:full", docs, false)
 	labeled.labels, labeled.wantCheckout = []string{"docs", "ci:full"}, false
@@ -446,7 +546,10 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 			outputs[name] = map[string]string{}
 			declared := job.child("outputs")
 			for _, output := range declared.keys {
-				outputs[name][output] = ciInterpolate(declared.scalar(output), context)
+				outputs[name][output] = "" // a job that failed has said nothing
+				if results[name] == "success" {
+					outputs[name][output] = ciInterpolate(declared.scalar(output), context)
+				}
 			}
 			for output, value := range sc.outputs {
 				if !declared.has(output) {
@@ -484,15 +587,33 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 	}
 	result := "success"
 	for i, step := range job.items("steps") {
+		if step.has("id") {
+			context["steps."+step.scalar("id")+".outcome"] = "skipped"
+			context["steps."+step.scalar("id")+".conclusion"] = "skipped"
+		}
 		if !ciCondition(step, context, result == "success") {
 			continue
 		}
 		if step.has("uses") {
-			step.allow("name", "uses", "with", "if")
+			step.allow("name", "id", "uses", "with", "if", "continue-on-error")
 			if !strings.HasPrefix(step.scalar("uses"), "actions/checkout@") {
 				breakf("%s uses %s, which is not simulated", step.path, step.scalar("uses"))
 			}
 			run.checkout, dir = true, sc.repo
+			outcome, conclusion := "success", "success"
+			if sc.checkoutFails {
+				outcome, conclusion = "failure", "failure"
+				if step.has("continue-on-error") && step.scalar("continue-on-error") == "true" {
+					conclusion = "success"
+				}
+			}
+			if step.has("id") {
+				context["steps."+step.scalar("id")+".outcome"] = outcome
+				context["steps."+step.scalar("id")+".conclusion"] = conclusion
+			}
+			if conclusion == "failure" {
+				result = "failure"
+			}
 			continue
 		}
 
@@ -513,6 +634,7 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		cmd := exec.Command("bash", "-e", script)
 		cmd.Dir = dir
 		cmd.Env = append(ciCleanEnv(work), "GITHUB_OUTPUT="+output)
+		cmd.Env = append(cmd.Env, sc.env...)
 		if step.has("env") {
 			env := step.child("env")
 			for _, key := range env.keys {
@@ -977,6 +1099,16 @@ type ciPull struct{ dir, base, head string }
 // always changes a page of its own, so a diff that includes main's side shows.
 func newCIPull(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	t.Helper()
+	p := newCIHead(t, onMain, onHead)
+	r := &ciRepo{t: t, dir: p.dir}
+	r.git("checkout", "--quiet", "--detach", p.base)
+	r.git("merge", "--quiet", "--no-ff", "-m", "merge", p.head)
+	return p
+}
+
+// newCIHead is the same pull request with its head checked out, not merged.
+func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
+	t.Helper()
 	r := &ciRepo{t: t, dir: t.TempDir()}
 	r.git("init", "--quiet", "--initial-branch=main")
 	r.write("docs/x.md", ciPage("first"))
@@ -1000,8 +1132,7 @@ func newCIPull(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	r.commit("main")
 	base := r.git("rev-parse", "HEAD")
 
-	r.git("checkout", "--quiet", "--detach", "main")
-	r.git("merge", "--quiet", "--no-ff", "-m", "merge", "topic")
+	r.git("checkout", "--quiet", "--detach", "topic")
 	return ciPull{dir: r.dir, base: base, head: head}
 }
 

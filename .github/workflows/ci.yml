@@ -97,15 +97,17 @@ jobs:
   # not run at all, and the required CI Gate would never report.
   #
   # Two lists of files must both hold documentation only: what the branch
-  # changed since it left the base, and what its merge, the commit CI tests,
-  # changes on the base. They differ when the base renamed a file the branch
-  # edits: a page there can be a fixture here.
+  # changed since it left the base, and what its merge changes on the base.
+  # They differ when the base renamed a file the branch edits: a page there can
+  # be a fixture here. The merge is the commit GitHub checks out; Gitea checks
+  # out the head, and the job computes the merge.
   #
   # Any doubt is `false`, which runs everything: another event, the label
-  # `ci:full`, a checkout that is not the merge of this head, a diff that fails
-  # or is empty, a path git has to quote. The label is read from the event, so
-  # put it on before the push that should run in full; a re-run reads the old
-  # event. internal/guards/ci_workflow_test.go runs all of this.
+  # `ci:full`, a checkout that failed or is neither this head nor its merge into
+  # the event's base, a merge with a conflict or that git cannot compute, a diff
+  # that fails or is empty, a path git has to quote. The label is read from the
+  # event, so put it on before the push that should run in full; a re-run reads
+  # the old event. internal/guards/ci_workflow_test.go runs all of this.
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -115,8 +117,14 @@ jobs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
       # Only a pull request without `ci:full` has a diff to read. No `ref:`: the
-      # default is the merge commit, which the step below verifies.
+      # step below knows both defaults, the merge commit and the head.
+      #
+      # guard:fail-open a checkout that fails leads to more CI, not less: the
+      # step below reads its outcome and answers `false`. A job that failed here
+      # would keep build, security and test from starting.
       - uses: actions/checkout@v6
+        id: checkout
+        continue-on-error: true
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
         with:
           fetch-depth: 0              # the merge base of BASE and HEAD
@@ -129,6 +137,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          CHECKOUT: ${{ steps.checkout.outcome }}   # not `conclusion`, which hides a failure
         run: |
           set -euo pipefail
           docs_only=false
@@ -136,17 +145,21 @@ jobs:
             echo "event $EVENT: full CI"
           elif [ "$CI_FULL_LABEL" != false ]; then
             echo "label ci:full: full CI"
-          # Exactly two parents, the second of them the pull request's head.
+          elif [ "$CHECKOUT" != success ]; then
+            echo "::warning::the checkout ended in $CHECKOUT: full CI"
           # The bare HEAD is git's, the commit that is checked out.
-          elif ! parents=$(git show --no-patch --format=%P HEAD); then
+          elif ! merge=$(git rev-parse HEAD) || ! parents=$(git show --no-patch --format=%P HEAD); then
             echo "::warning::could not read the checked-out commit: full CI"
-          elif [ "$parents" != "${parents%% *} $HEAD" ]; then
-            echo "::warning::the checked-out commit is not the merge of $HEAD: full CI"
+          elif [ "$merge" != "$HEAD" ] && [ "$parents" != "$BASE $HEAD" ]; then
+            echo "::warning::the checked-out commit is neither $HEAD nor its merge into $BASE: full CI"
+          # The head is no merge: compute it. Fails on a conflict, and before git 2.38.
+          elif [ "$merge" = "$HEAD" ] && ! merge=$(git merge-tree --write-tree "$BASE" "$HEAD"); then
+            echo "::warning::could not merge $HEAD into $BASE: full CI"
           # --no-renames: a Go file renamed to .md also lists the Go file.
           elif ! branch_files=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
             echo "::warning::could not diff $BASE...$HEAD: full CI"
-          elif ! merge_files=$(git diff --name-only --no-renames "${parents%% *}" HEAD); then
-            echo "::warning::could not diff the merge with its first parent: full CI"
+          elif ! merge_files=$(git diff --name-only --no-renames "$BASE" "$merge"); then
+            echo "::warning::could not diff $BASE with the merge: full CI"
           elif [ -z "$branch_files" ] || [ -z "$merge_files" ]; then
             echo "empty diff: full CI"
           else
