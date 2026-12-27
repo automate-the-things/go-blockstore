@@ -796,25 +796,29 @@ func byteAccessOf(pkgs []*types.Package) (*types.Named, error) {
 }
 
 // borrow records one WithBytes site and reports it if it is outside every
-// named window, or in a forwarding window and no forward.
+// named window, or in a forwarding window and no forward. A site in a file that several
+// configurations select is recorded once and judged in each: the types its judgement rests
+// on can be declared in a file of one platform.
 func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.CallExpr, fn *types.Func, enclosing string) []Finding {
 	site := fmt.Sprintf("%s:%d:%d", rel, p.line(sel.Sel.Pos()), p.fset.Position(sel.Sel.Pos()).Column)
 	if p.anchor.seen == nil {
 		p.anchor.seen = map[string]struct{}{}
 	}
-	if _, dup := p.anchor.seen[site]; dup {
-		return nil
+	_, dup := p.anchor.seen[site]
+	if !dup {
+		p.anchor.seen[site] = struct{}{}
+		p.anchor.borrowsSeen++
 	}
-	p.anchor.seen[site] = struct{}{}
-	p.anchor.borrowsSeen++
 
 	for _, window := range borrowWindows {
 		if window.Dir != p.dir || window.Func != enclosing {
 			continue
 		}
-		p.evidence.windowsSeen[window.Dir+":"+window.Func]++
-		if window == anchorWindow {
-			p.anchor.count++
+		if !dup {
+			p.evidence.windowsSeen[window.Dir+":"+window.Func]++
+			if window == anchorWindow {
+				p.anchor.count++
+			}
 		}
 		if window.Forwards && !p.forwards(sel, call) {
 			return []Finding{{
@@ -826,6 +830,11 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
 			}}
 		}
+		return nil
+	}
+	if dup {
+		// A place is outside every window in all configurations or in none. The finding
+		// names the method, which can be another in each, so a second would not be the same.
 		return nil
 	}
 
