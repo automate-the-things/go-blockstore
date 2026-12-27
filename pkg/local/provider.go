@@ -1768,12 +1768,10 @@ func (p *Provider) usableSize(ctx context.Context, volID string, lv lvInfo) (int
 		return usableBytes(lv.SizeBytes, offset), nil
 	}
 
-	lvs, listErr := p.listLVs(ctx)
-	if listErr != nil {
-		return 0, errors.Join(err, listErr)
-	}
-	current, exists := lookupLV(lvs, volID)
+	current, exists, listErr := p.currentLV(ctx, volID)
 	switch {
+	case listErr != nil:
+		return 0, errors.Join(err, listErr)
 	case !exists:
 		return 0, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
 	case !current.active():
