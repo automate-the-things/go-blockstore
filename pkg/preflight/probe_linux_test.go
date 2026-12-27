@@ -996,6 +996,38 @@ func requireClassified(t *testing.T, err error) {
 // CAP_NET_ADMIN and the DRBD control interface
 // -----------------------------------------------------------------------------
 
+// TestACanceledProbeNamesItself: every probe refuses a canceled context with its own capability and wording.
+func TestACanceledProbeNamesItself(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := map[Capability]struct {
+		probe Probe
+		want  string
+	}{
+		CapabilityDeviceMapper:  {deviceMapperProbe(deviceMapperSteps{}), "starting the device-mapper probe"},
+		CapabilityMount:         {mountProbe(mountSteps{}), "starting the mount probe"},
+		CapabilityKernelKeyring: {keyringProbe(nil), "starting the kernel-keyring probe"},
+		CapabilityNetAdmin:      {netAdminProbe(netAdminSteps{}), "starting the CAP_NET_ADMIN probe"},
+		CapabilityDRBDControl:   {drbdControlProbe(drbdControlSteps{}), "starting the DRBD control-interface probe"},
+	}
+	for capability, tc := range cases {
+		t.Run(string(capability), func(t *testing.T) {
+			var got *CapabilityError
+			if err := tc.probe(ctx); !errors.As(err, &got) {
+				t.Fatalf("probe = %v, want a *CapabilityError", err)
+			}
+			if got.Capability != capability || got.Cause != CauseIndeterminate || got.Probe != tc.want {
+				t.Errorf("probe = %q, %q, %q; want %q, %q, %q",
+					got.Capability, got.Cause, got.Probe, capability, CauseIndeterminate, tc.want)
+			}
+			if !errors.Is(got, context.Canceled) {
+				t.Errorf("probe = %v, want it to carry context.Canceled", got)
+			}
+		})
+	}
+}
+
 // TestTheNewProbesReturnATrueNilOnSuccess is a regression test for a trap this
 // package has now hit twice: a probe that returns a *CapabilityError directly
 // hands back a non-nil error holding a nil pointer on the success path, which
