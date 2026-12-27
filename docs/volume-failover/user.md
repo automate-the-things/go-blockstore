@@ -1,11 +1,14 @@
 # Volume failover: user guide
 
-> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Failover moves a [replicated volume](../replicated-volumes/user.md) to the other
 node when the active node gives it up. Both nodes compete for a time-limited lease.
 The node that holds it may become active.
+
+This is a library. "The service" in this guide is your own program that runs it.
+[engineering.md](engineering.md#exported-surface) shows how.
 
 **If the active node dies, the other node does not take over by itself.** It gets the
 lease, but you must [promote it by hand](#recover-when-the-active-node-has-died).
@@ -18,7 +21,7 @@ recorded. Test a failover yourself before you rely on it.
 - A replicated volume that reports `uptodate` on both nodes.
 - A coordination service that grants leases and keeps working when one node fails.
   This needs a third member; two are not enough.
-- A different node ID on each node.
+- A different node ID on each node, but the same volume name and lease key prefix.
 - An application that can be stopped and unmounted quickly.
 
 ## Know the limit first
@@ -36,7 +39,7 @@ configuration contains neither.
 
 1. Start the service on both nodes with failover enabled for the volume.
 2. Wait until one node reports `leading` and primary. The other reports
-   `campaigning`.
+   `campaigning`, with the message that the lease is already held. That is normal.
 3. Check that the volume is mounted on the primary node only.
 4. Stop the application and unmount the volume on the primary node. Then stop the
    service there. The other node should take over.
@@ -83,8 +86,8 @@ Then see [When a lost node comes back](../replicated-volumes/user.md#when-a-lost
 
 | What you see | Cause | What to do |
 |---|---|---|
-| Both nodes stay `campaigning` | The coordination service is unreachable, or does not support leases | Read the error in the status, then check the service |
-| A node is `leading` but not primary | Its copy is not up to date, or it cannot reach the other node | Check the replication state. Let a synchronisation finish. If the other node has died, [promote by hand](#recover-when-the-active-node-has-died) |
+| Both nodes stay `campaigning` | The coordination service is unreachable, does not support leases, or does not remove expired ones | Read the error in the status, then check the service |
+| A node is `leading` but not primary | Its copy is not up to date, it cannot reach the other node, or the promotion failed | Read the error in the status and check the replication state. Let a synchronisation finish. If the other node has died, [promote by hand](#recover-when-the-active-node-has-died) |
 | No takeover after a node failure | Expected. With the other node gone, the remaining copy reports `connecting` and is not promoted | [Promote it by hand](#recover-when-the-active-node-has-died) |
 | The status says the role was not yielded | The volume could not be demoted, usually because it is mounted | Act at once: stop the application, unmount, **and demote the node**. It is not demoted for you. Check whether the other node is primary too |
 | Both nodes are primary | The lease could not stop the old node | Stop the application on both. Decide which copy to keep before you reconnect them |
