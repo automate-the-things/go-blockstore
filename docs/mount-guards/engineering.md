@@ -31,7 +31,8 @@ types, so a caller can name them.
 | none | `Options.LivenessOracle` | Local | An implementation | none |
 
 Any other value of `mount_propagation` is refused with `ErrInvalidArgument`. An empty
-value means the default.
+value means the default. `New` also refuses, with `ErrInvalidArgument`, an
+`Options.MountPropagation` that is neither of the two constants.
 The oracle cannot be set through settings, and therefore not through the factory. Use
 `local.New`. The key-file check has no switch. It runs only for a provider built from
 settings with `luks_key_file` (`local.NewFromSettings` or the factory). A provider built
@@ -52,13 +53,15 @@ With `shared`, the provider reads the propagation of each mount it makes.
 The error is a `preflight.CapabilityError` with a remedy; see
 [causes](../privilege-preflight/engineering.md#causes).
 
-`New` refuses `shared` with an injected mount table that cannot report propagation.
-Otherwise every mount would fail later.
+`New` refuses `shared` with an injected mount table that cannot report propagation,
+with `ErrInvalidArgument`. Otherwise every mount would fail later.
 
 **Undo.** A mount refused by this guard is found by its kernel mount ID and unmounted, with its own
 30-second budget. If another mount now covers the target, the guard leaves both in
 place and says so. Unmounting by path would remove the wrong one. If the mount table
 cannot be read during the check or during the undo, the undo fails, and the mount stays.
+The returned error joins the finding and the failure of the undo. `errors.As` still finds
+the `CapabilityError`.
 
 ## Key-file placement
 
@@ -116,7 +119,7 @@ sorted by mapping name.
 | `live` | This node and boot; the oracle says `held`, **or no oracle is set** | yes, if set |
 | `another node's` | The tag names another node | no |
 | `orphaned` | This node; the tag is from an earlier boot, or the oracle says `released` | only for this boot |
-| `unattributable` | No tag, an unreadable tag, more than one tag, a backing device that is not this volume, or an identity that cannot be read | no |
+| `unattributable` | No tag, an unreadable tag, more than one tag, a backing device that cannot be established or is not this volume, or a volume identity that cannot be read | no |
 | `liveness unknown` | This node and boot; the oracle could not answer | yes |
 
 The verdicts are constants of type `MappingVerdict`, in the order of the table: `VerdictLive`, `VerdictForeignNode`, `VerdictOrphaned`, `VerdictUnattributable`, `VerdictLivenessUnknown`. Compare with the constants, not with the text.
@@ -166,7 +169,7 @@ deployment can write a small adapter around `Controller.Status`.
 
 Despite its name, `RunReaper` removes nothing. It inspects once at the start and
 once per `tick`. It passes each result, or the error of a failed inspection, to `report`
-and continues. The caller decides what to do.
+and continues. The caller decides what to do. A nil `report` is allowed; the results are then dropped.
 
 `tick` is a `<-chan struct{}`, so a `time.Ticker` channel needs a small forwarding
 goroutine. `RunReaper` returns `ctx.Err()` when `ctx` ends, and nil when `tick` is closed.
