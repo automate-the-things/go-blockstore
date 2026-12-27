@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
 	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
@@ -2045,6 +2046,66 @@ func TestCloseRemovesNothingItCouldNotLookUp(t *testing.T) {
 			})
 			if err != tc.lookup || !errors.Is(err, tc.want) { //nolint:errorlint // the error is to be the same one
 				t.Errorf("closeMapping = %v, want the lookup's error %v", err, tc.lookup)
+			}
+		})
+	}
+}
+
+// Deactivate waits out a target held for a moment before it looks it up, and so does
+// the lookup before it.
+func TestCloseWaitsOutABusyLookup(t *testing.T) {
+	busy := &dmcrypt.Error{Op: "Lookup", Kind: luks2.ErrIO, Err: unix.EBUSY}
+	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: mappingUUID(strings.Repeat("0", 32), "bs-vg_vol")}
+	for name, tc := range map[string]struct {
+		busyFor int // lookups that fail with EBUSY; -1 for all of them
+		budget  time.Duration
+		cancel  bool
+		removed bool
+		want    []error
+	}{
+		"busy, then there":       {busyFor: 1, budget: 5 * time.Millisecond, removed: true},
+		"busy throughout":        {busyFor: -1, budget: 5 * time.Millisecond, want: []error{unix.EBUSY}},
+		"busy, and the ctx ends": {busyFor: -1, budget: time.Hour, cancel: true, want: []error{unix.EBUSY, context.Canceled}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mapper := hostMapper{root: newSysfs(t, target)}
+			lookups, removed := 0, false
+			start := time.Now()
+			err := closeMapping(ctx, target.name, closeSteps{
+				sysfs:  mapper.root,
+				status: mapper.status,
+				busy:   tc.budget,
+				lookup: func(ctx context.Context, name string) (*dmcrypt.Mapping, error) {
+					lookups++
+					if tc.busyFor < 0 || lookups <= tc.busyFor {
+						if tc.cancel {
+							cancel()
+						}
+						return nil, busy
+					}
+					return mapper.lookup(ctx, name)
+				},
+				deactivate: func(context.Context, string) error {
+					removed = true
+					target.remove(t, mapper.root)
+					return nil
+				},
+			})
+			if time.Since(start) > time.Minute {
+				t.Errorf("closeMapping took %v", time.Since(start))
+			}
+			if removed != tc.removed || (err == nil) != tc.removed {
+				t.Fatalf("closeMapping = %v after %d lookups, removed: %v, want removed: %v", err, lookups, removed, tc.removed)
+			}
+			if want := tc.removed || !tc.cancel; want != (lookups > 1) {
+				t.Errorf("closeMapping looked up %d times, want it to try again: %v", lookups, want)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("closeMapping = %v, want an error that matches %v", err, want)
+				}
 			}
 		})
 	}
