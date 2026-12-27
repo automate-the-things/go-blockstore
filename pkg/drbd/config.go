@@ -152,9 +152,12 @@ type Config struct {
 	// the management one. The per-resource port is appended to it.
 	NodeAddress net.IP
 
-	// NodeID is the local DRBD node id. Left unset, it and PeerNodeID are
-	// derived from the two node names so that both hosts reach the same
-	// assignment; see resolveNodeIDs.
+	// NodeID is the local DRBD node id. In a Config that ParseConfig made it is
+	// always resolved: with neither node_id nor peer_node_id set, it and
+	// PeerNodeID are derived from the two node names, so that both hosts reach
+	// the same assignment; see resolveNodeIDs. In a Config built in Go nothing
+	// is derived: a field left at zero is node id 0, which is a valid id and
+	// not a mark for "unset".
 	NodeID int
 
 	// PeerNode, PeerAddress and PeerNodeID are the same three values for the
