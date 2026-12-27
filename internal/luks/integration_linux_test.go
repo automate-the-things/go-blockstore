@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/jeremyhahn/go-enclave"
 	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
@@ -294,15 +295,50 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 func ownMappingUUID(device, name string) (string, error) {
 	const longest = 128
 	var uuid string
-	err := withVolume(context.Background(), device, func(v *luks2.Volume) error {
+	err := withVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
 		header, err := v.Header(context.Background())
 		if err != nil {
 			return err
 		}
 		uuid = "CRYPT-LUKS2-" + strings.ReplaceAll(header.UUID(), "-", "") + "-" + name
 		return nil
-	}, luks2.WithReadOnly())
+	})
 	return uuid[:min(len(uuid), longest)], err
+}
+
+// removeTarget removes the target whose device-mapper UUID is uuid, whatever its
+// name, and reports whether there was one. The kernel finds and removes it in one
+// call, so no other target can be removed in its place: a removal by name would
+// take whichever has the name by then.
+func removeTarget(uuid string) (bool, error) {
+	control, err := os.OpenFile("/dev/mapper/control", os.O_RDWR, 0)
+	if err != nil {
+		return false, fmt.Errorf("opening device-mapper's control device: %w", err)
+	}
+	defer func() { _ = control.Close() }()
+
+	// udev can have a new target open for a moment.
+	const patience = 10 * time.Second
+	for deadline := time.Now().Add(patience); ; time.Sleep(50 * time.Millisecond) {
+		request := unix.DmIoctl{
+			Version:   [3]uint32{4, 0, 0},
+			Data_size: unix.SizeofDmIoctl,
+			// DM_UDEV_PRIMARY_SOURCE_FLAG, or udev's rules ignore the event.
+			Event_nr: 0x40 << 16,
+		}
+		copy(request.Uuid[:len(request.Uuid)-1], uuid)
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, control.Fd(), unix.DM_DEV_REMOVE,
+			uintptr(unsafe.Pointer(&request))) // #nosec G103 -- the ioctl's own argument
+		switch {
+		case errno == 0:
+			return true, nil
+		case errno == unix.ENXIO:
+			return false, nil
+		case errno == unix.EINTR, errno == unix.EBUSY && time.Now().Before(deadline):
+		default:
+			return false, fmt.Errorf("removing the target with the UUID %s: %w", uuid, errno)
+		}
+	}
 }
 
 // closeLeftover closes the target a failed activation may have left under name,
@@ -310,32 +346,62 @@ func ownMappingUUID(device, name string) (string, error) {
 // anything else is not this test's. The activation can fail before it loads a
 // table, and a target without one has a UUID but no device beneath it.
 func closeLeftover(device, name string) error {
-	ctx := context.Background()
-	found, err := dmcrypt.Lookup(ctx, name)
-	if errors.Is(err, dmcrypt.ErrNotActive) {
-		return nil
-	}
-	if err != nil {
+	return closeLeftoverAfter(device, name, func() {})
+}
+
+// closeLeftoverAfter is closeLeftover with checked called between the check of the
+// UUID and the removal. A target that takes the name there is left alone too, and
+// reported.
+func closeLeftoverAfter(device, name string, checked func()) error {
+	found, err := targetUUID(name)
+	if err != nil || found == "" {
 		return err
 	}
 	own, err := ownMappingUUID(device, name)
 	if err != nil {
 		return err
 	}
-	if found.UUID != own {
-		return fmt.Errorf("the target %s has the UUID %q, not %q; it is left alone", name, found.UUID, own)
+	if found != own {
+		return fmt.Errorf("the target %s has the UUID %q, not %q; it is left alone", name, found, own)
 	}
-	return (Native{}).Close(ctx, name)
+	checked()
+	if _, err := removeTarget(own); err != nil {
+		return err
+	}
+	left, err := targetUUID(name)
+	if err != nil {
+		return err
+	}
+	if left != "" {
+		return fmt.Errorf("the target %s now has the UUID %q, not %q; it is left alone", name, left, own)
+	}
+	return nil
+}
+
+// targetUUID returns the UUID of the target called name, or nothing if there is
+// no such target. Every target these tests meet has one.
+func targetUUID(name string) (string, error) {
+	found, err := dmcrypt.Lookup(context.Background(), name)
+	if errors.Is(err, dmcrypt.ErrNotActive) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("looking up the target %s: %w", name, err)
+	}
+	if found.UUID == "" {
+		return "", fmt.Errorf("the target %s has no UUID, so it is not this test's; it is left alone", name)
+	}
+	return found.UUID, nil
 }
 
 // requireTarget checks whether device-mapper has a target called name.
 func requireTarget(t *testing.T, name string, want bool) {
 	t.Helper()
-	_, err := dmcrypt.Lookup(context.Background(), name)
-	if err != nil && !errors.Is(err, dmcrypt.ErrNotActive) {
-		t.Fatalf("looking up the target %s: %v", name, err)
+	uuid, err := targetUUID(name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := err == nil; got != want {
+	if got := uuid != ""; got != want {
 		t.Fatalf("the target %s exists: %v, want %v", name, got, want)
 	}
 }
@@ -344,14 +410,26 @@ func requireTarget(t *testing.T, name string, want bool) {
 // that fails before it loads one leaves, and removes it with the test.
 func createEmptyTarget(t *testing.T, name, uuid string) {
 	t.Helper()
-	runCommand(t, "dmsetup", "create", name, "--uuid", uuid, "--notable")
 	t.Cleanup(func() {
-		err := (Native{}).Close(context.Background(), name)
-		if err != nil && !errors.Is(err, dmcrypt.ErrNotActive) {
-			t.Errorf("removing the target %s: %v", name, err)
+		if _, err := removeTarget(uuid); err != nil {
+			t.Error(err)
 		}
 	})
+	runCommand(t, "dmsetup", "create", name, "--uuid", uuid, "--notable")
 	requireTarget(t, name, true)
+}
+
+// closeWithTest closes what an Open under name leaves, whether it succeeds or not,
+// when the test ends. It is called before that Open: a failed one can leave its
+// target too (dmcrypt.ErrStillLive), which would hold the volume, and the group
+// could not be removed.
+func closeWithTest(t *testing.T, device, name string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := closeLeftover(device, name); err != nil {
+			t.Errorf("closing the mapping %s: %v", name, err)
+		}
+	})
 }
 
 // TestIntegrationCloseLeftoverKnowsItsOwnTarget: closeLeftover removes the target
@@ -359,6 +437,7 @@ func createEmptyTarget(t *testing.T, name, uuid string) {
 func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 	container := newLoopContainer(t)
 	device, name := container.device, container.mapping
+	foreign := "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + name
 
 	t.Run("no target", func(t *testing.T) {
 		if err := closeLeftover(device, name); err != nil {
@@ -379,26 +458,40 @@ func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 	// go-luks2 chooses this one's UUID, and the name is long enough for it to be cut.
 	t.Run("loaded target", func(t *testing.T) {
 		long := name + strings.Repeat("x", dmcrypt.MaxNameLength-len(name))
+		closeWithTest(t, device, long)
 		if err := (Native{}).Open(context.Background(), device, long, luksTestPassphrase(t)); err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		t.Cleanup(func() {
-			err := (Native{}).Close(context.Background(), long)
-			if err != nil && !errors.Is(err, dmcrypt.ErrNotActive) {
-				t.Errorf("closing the mapping %s: %v", long, err)
-			}
-		})
 		if err := closeLeftover(device, long); err != nil {
 			t.Errorf("closeLeftover = %v, want nil", err)
 		}
 		requireTarget(t, long, false)
 	})
 	t.Run("another container's target", func(t *testing.T) {
-		createEmptyTarget(t, name, "CRYPT-LUKS2-"+strings.Repeat("0", 32)+"-"+name)
+		createEmptyTarget(t, name, foreign)
 		if err := closeLeftover(device, name); err == nil {
 			t.Error("closeLeftover = nil, want the target reported")
 		}
 		requireTarget(t, name, true)
+	})
+	t.Run("a replacement after the check", func(t *testing.T) {
+		uuid, err := ownMappingUUID(device, name)
+		if err != nil {
+			t.Fatalf("ownMappingUUID: %v", err)
+		}
+		createEmptyTarget(t, name, uuid)
+		err = closeLeftoverAfter(device, name, func() {
+			if removed, err := removeTarget(uuid); err != nil || !removed {
+				t.Fatalf("removing the target to replace = %v, %v", removed, err)
+			}
+			createEmptyTarget(t, name, foreign)
+		})
+		if err == nil || !strings.Contains(err.Error(), foreign) {
+			t.Errorf("closeLeftoverAfter = %v, want the replacement %s reported", err, foreign)
+		}
+		if got, err := targetUUID(name); err != nil || got != foreign {
+			t.Errorf("the target %s has the UUID %q (%v), want the replacement's %s", name, got, err, foreign)
+		}
 	})
 }
 
@@ -417,7 +510,7 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 	// so a refusal there can only come from this package's own lock.
 	t.Run("between the check and the unlock", func(t *testing.T) {
 		requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
-			return withCheckedVolume(ctx, device, func(v *luks2.Volume) error {
+			return withCheckedVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
 				if isFree, err := free(); err != nil || isFree {
 					t.Errorf("after the header check, the exclusive lock is free: %v, %v; want it held", isFree, err)
 				}
@@ -427,12 +520,12 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 				}
 				volumeKey.Destroy()
 				return nil
-			}, luks2.WithReadOnly())
+			})
 		})
 	})
 	// What the README asks of a deployment, and what happens without it.
 	t.Run("from another container", func(t *testing.T) {
-		err := withCheckedVolume(context.Background(), device, func(*luks2.Volume) error {
+		err := withCheckedVolume(context.Background(), device, readOnly, func(*luks2.Volume) error {
 			if isFree, err := writeLockIsFreeInContainer(device, true); err != nil || isFree {
 				t.Errorf("where /run/cryptsetup is shared, the exclusive lock is free: %v, %v; want it held", isFree, err)
 			}
@@ -440,7 +533,7 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 				t.Errorf("where /run/cryptsetup is private, the exclusive lock is free: %v, %v; want it free", isFree, err)
 			}
 			return nil
-		}, luks2.WithReadOnly())
+		})
 		if err != nil {
 			t.Errorf("withCheckedVolume: %v", err)
 		}
@@ -454,22 +547,9 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 		})
 	})
 	t.Run("Open", func(t *testing.T) {
+		closeWithTest(t, device, mapping)
 		requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
-			err := (Native{}).Open(ctx, device, mapping, key)
-			if err == nil {
-				t.Cleanup(func() {
-					if closeErr := (Native{}).Close(context.Background(), mapping); closeErr != nil {
-						t.Errorf("closing the mapping %s: %v", mapping, closeErr)
-					}
-				})
-			}
-			if errors.Is(err, dmcrypt.ErrStillLive) {
-				// Or it would hold the volume, and the group could not be removed.
-				if closeErr := closeLeftover(device, mapping); closeErr != nil {
-					err = errors.Join(err, fmt.Errorf("closing what the failed activation left: %w", closeErr))
-				}
-			}
-			return err
+			return (Native{}).Open(ctx, device, mapping, key)
 		})
 	})
 }
