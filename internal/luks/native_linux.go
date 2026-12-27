@@ -177,26 +177,24 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // no answer, alongside the activation's own error. A target that never got a table is
 // reported too: it carries no plaintext, but it keeps its UUID from the next Open. This
 // package removes nothing: the error names the device. After dmcrypt.ErrActive it does
-// not ask: this call made no target. It asks before the activation as well, to know what
-// was there already, and without an answer then it activates nothing and returns why.
+// not ask: this call made no target. It asks before the activation as well. A target that
+// has the UUID then is refused with dmcrypt.ErrActive, as the activation would refuse it,
+// and without an answer it activates nothing and returns why.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
 		release:  (*containerLock).release,
 		status:   liveStatus,
-		sysfs:    sysfsRoot,
 	})
 }
 
 // openSteps are the steps of Open that need device-mapper, or that cannot be
-// made to fail from outside, and the root of the sysfs that describes what they make.
-// They are a parameter so tests can supply their own. status is nil, without an error,
+// made to fail from outside. They are a parameter so tests can supply their own. status is nil, without an error,
 // when device-mapper has no target with the UUID.
 type openSteps struct {
 	activate func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
 	release  func(l *containerLock) error
 	status   func(uuid string) (*unix.DmIoctl, error)
-	sysfs    string
 }
 
 // openMapping is Open with its steps given.
@@ -225,7 +223,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 			return invalid
 		}
 		uuid := mappingUUID(header.UUID(), name)
-		_, before, err := findTarget(steps, uuid)
+		there, err := steps.status(uuid)
 		if err != nil {
 			// The activation needs the same answers, and has made nothing yet. Its own look
 			// fails like this, with EPERM and EACCES of the kind dmcrypt.ErrPermissionDenied.
@@ -235,6 +233,13 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 			}
 			return &dmcrypt.Error{Op: "Activate", Kind: kind, Detail: "inspect the device-mapper target with the UUID " + uuid, Err: err}
 		}
+		if there != nil {
+			// The activation would refuse it too, by the kernel's EBUSY at the latest. Refused
+			// here, nothing with the UUID was there before any activation that runs, so what
+			// has it after one that fails was left by that one.
+			return &dmcrypt.Error{Op: "Activate", Kind: dmcrypt.ErrActive,
+				Detail: fmt.Sprintf("the device-mapper UUID %q is already in use, by %s", uuid, describe(there))}
+		}
 		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
 			if errors.Is(err, dmcrypt.ErrActive) {
 				// The name or the UUID was in use, and this call has not created the
@@ -243,7 +248,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 				// was left before: two opens can hold the header's shared lock at once.
 				return err
 			}
-			if left := leftByActivation(steps, uuid, before); left != nil {
+			if left := leftByActivation(steps, uuid); left != nil {
 				return errors.Join(err, left)
 			}
 			return err
@@ -262,49 +267,31 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 }
 
 // leftByActivation returns an error matching dmcrypt.ErrStillLive unless device-mapper
-// says that a failed activation left no target with the UUID it gives its own. before is
-// the directory in sysfs of the target that had the UUID just before the activation, or
-// nil if none was found.
-//
-// The kernel gives a UUID to one target at a time, but a new one can have the UUID and the
-// number of one that was removed. Only one directory for both looks proves that the target
-// was there before. The kernel makes it when the target gets its first table.
+// says that a failed activation left no target with the UUID it gives its own. openMapping
+// activates only when no target had the UUID just before, so one that has it now came
+// after that look.
 //
 // The header's lock is held from before the first look until after the second. It is a
 // shared one: it keeps the header, and so the UUID, from being rewritten, by programs
 // that take it. It does not exclude another activation of the same container, nor the
 // removal or a rename of any target. A target that another activation made in between is
 // reported as well, as nothing tells it from this one's.
-func leftByActivation(steps openSteps, uuid string, before os.FileInfo) error {
-	left, dir, err := findTarget(steps, uuid)
+func leftByActivation(steps openSteps, uuid string) error {
+	left, err := steps.status(uuid)
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: whether there is a device-mapper device with the UUID %q is not known: %w",
 			dmcrypt.ErrStillLive, uuid, err)
-	case left == nil || os.SameFile(before, dir):
+	case left == nil:
 		return nil
 	}
-	return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, which is not known to have been there before",
+	return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, which was not there before",
 		dmcrypt.ErrStillLive, describe(left), uuid)
 }
 
 // describe names a target for an operator.
 func describe(target *unix.DmIoctl) string {
 	return fmt.Sprintf("dm-%d (%s), called %q", unix.Minor(target.Dev), deviceNumber(target.Dev), unix.ByteSliceToString(target.Name[:]))
-}
-
-// findTarget returns the target whose UUID is uuid, or nil if there is none, and its
-// directory in sysfs, or nil if none was found.
-func findTarget(steps openSteps, uuid string) (*unix.DmIoctl, os.FileInfo, error) {
-	target, err := steps.status(uuid)
-	if err != nil || target == nil {
-		return nil, nil, err
-	}
-	dir, err := os.Stat(filepath.Join(steps.sysfs, "dev", "block", deviceNumber(target.Dev)))
-	if err != nil {
-		return target, nil, nil // the target is there, whatever sysfs has of it
-	}
-	return target, dir, nil
 }
 
 // mapperControl is the file that takes device-mapper's requests.
