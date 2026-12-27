@@ -278,7 +278,7 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityDeviceMapper, CauseSyscallBlocked}: "A policy is refusing the syscall this check needs, and CAP_SYS_ADMIN is NOT the explanation — measured: the device-mapper ioctl handler's own capability check answers EACCES, while a seccomp filter denying the syscall answers EPERM, which is what happened here. Granting more capabilities will change nothing. Allow the syscall (openat, or ioctl) in the seccomp profile the storage component runs under, in a NARROW custom profile; check the LSM profile too if seccomp already permits it. " + neverPrivileged,
 
-	{CapabilityDeviceMapper, CauseDeviceMissing}: "The device-mapper control node is not present in this mount namespace. Pass it in — docker: --device /dev/mapper/control; Kubernetes: a hostPath volume for /dev/mapper/control on the node plugin. A capability does not create the node, so --cap-add SYS_ADMIN alone will not fix this.",
+	{CapabilityDeviceMapper, CauseDeviceMissing}: "The device-mapper control node is not present in this mount namespace. Pass it in — docker: --device /dev/mapper/control; Kubernetes: the node must be allowed to the container as well as present in it, for example through a device plugin. A hostPath volume alone is not enough: it makes the node visible without allowing it, and the open is then refused. A capability does not create the node, so --cap-add SYS_ADMIN alone will not fix this.",
 
 	{CapabilityDeviceMapper, CauseKernelUnsupported}: "The kernel has no device-mapper. Load dm-mod on the NODE (modprobe dm-mod) — a container cannot load it for itself — or run on a kernel built with CONFIG_BLK_DEV_DM.",
 

@@ -139,6 +139,25 @@ func TestRemedyIsSpecificWhereThereIsASpecificAnswer(t *testing.T) {
 	}
 }
 
+// TestMissingDeviceRemedyAgreesWithTheDeniedOne keeps the remedy for a missing
+// control node from sending a Kubernetes operator into the next refusal: a
+// hostPath makes the node visible without allowing the container to open it.
+func TestMissingDeviceRemedyAgreesWithTheDeniedOne(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityDeviceMapper, Cause: CauseDeviceMissing}).Remedy()
+	_, kubernetes, found := strings.Cut(remedy, "Kubernetes:")
+	if !found {
+		t.Fatalf("the remedy has no Kubernetes part:\n%s", remedy)
+	}
+	for _, want := range []string{"allowed to the container", "device plugin", "hostPath volume alone is not enough"} {
+		if !strings.Contains(kubernetes, want) {
+			t.Errorf("the Kubernetes part does not say %q:\n%s", want, kubernetes)
+		}
+	}
+	if !strings.Contains(remedy, "--cap-add SYS_ADMIN alone will not fix this") {
+		t.Errorf("the remedy no longer says that a capability does not create the node:\n%s", remedy)
+	}
+}
+
 // TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing keeps the guard from
 // handing an operator a fix for a condition it did not diagnose.
 func TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing(t *testing.T) {
