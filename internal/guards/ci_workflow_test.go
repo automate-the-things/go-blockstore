@@ -16,6 +16,7 @@ package guards
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,6 +42,19 @@ var (
 	ciJobsAll  = []string{"build", "changes", "ci-gate", "lint", "security", "test"}
 	ciJobsDocs = []string{"changes", "ci-gate", "lint"}
 )
+
+// ciTriggers is every event that starts CI, with the filters it may have and
+// what each must let through. For pull_request that is what GitHub starts a run
+// for by itself: without synchronize, a new push gets no CI Gate.
+var ciTriggers = map[string]map[string][]string{
+	"push":              {"branches": {"main"}},
+	"pull_request":      {"branches": {"main"}, "types": {"opened", "synchronize", "reopened"}},
+	"merge_group":       {"branches": {"main"}, "types": {"checks_requested"}},
+	"workflow_dispatch": {},
+}
+
+// ciCanceled is the result of a job that was stopped, as GitHub spells it.
+const ciCanceled = "cancelled" //nolint:misspell // the host's word: with one l the gate cases test a result no job has
 
 // ciScenario is one event, and what CI must do with it.
 type ciScenario struct {
@@ -103,11 +117,41 @@ func TestCIWorkflowStructure(t *testing.T) {
 		t.Error(err)
 	}
 
-	const queue = "  merge_group:\n    types: [checks_requested]\n"
+	const (
+		workflow = "name: CI\n\non:\n"
+		push     = "    branches: [main]\n  pull_request:\n" // the end of push
+		pull     = "  pull_request:\n    branches: [main]\n"
+		queue    = "  merge_group:\n    types: [checks_requested]\n"
+		dispatch = "  workflow_dispatch: "
+		gate     = "    name: CI Gate\n    runs-on: ubuntu-latest\n"
+		tests    = "      - name: Run tests with coverage\n"
+	)
 	for _, change := range []struct {
 		name, old, changed string
 		fine               bool
 	}{
+		{name: "no pull request", old: pull},
+		{name: "pull requests, but not for Markdown", old: pull, changed: pull + "    paths-ignore: ['**.md']\n"},
+		{name: "pull requests with Go files only", old: pull, changed: pull + "    paths: ['**.go']\n"},
+		{name: "pull requests to another branch", old: pull, changed: "  pull_request:\n    branches: [release]\n"},
+		{name: "pull requests to every branch but main", old: pull, changed: "  pull_request:\n    branches-ignore: [main]\n"},
+		{name: "pull requests to main, taken back", old: pull, changed: "  pull_request:\n    branches: [main, '!main']\n"},
+		{name: "pull requests, but not their updates", old: pull, changed: pull + "    types: [opened, reopened]\n"},
+		{name: "pull requests, but not new ones", old: pull, changed: pull + "    types: [synchronize, reopened]\n"},
+		{name: "pull requests, but not reopened ones", old: pull, changed: pull + "    types: [opened, synchronize]\n"},
+		{name: "a filter on the line of the event", old: pull, changed: "  pull_request: {paths-ignore: ['**.md']}\n"},
+		{name: "every pull request", old: pull, changed: "  pull_request:\n", fine: true},
+		{name: "pull requests to one more branch, and one more type", old: pull, changed: "  pull_request:\n    branches: [release, 'main']\n    types: [opened, synchronize, reopened, ready_for_review]\n", fine: true},
+
+		{name: "pushes, but not of Markdown", old: push, changed: "    paths-ignore: ['**.md']\n" + push},
+		{name: "pushes of Go files only", old: push, changed: "    paths: ['**.go']\n" + push},
+		{name: "pushes to another branch", old: push, changed: "    branches: [release]\n  pull_request:\n"},
+		{name: "pushes to every branch but main", old: push, changed: "    branches-ignore: [main]\n  pull_request:\n"},
+		{name: "pushes of tags only", old: push, changed: "    tags: [v1]\n  pull_request:\n"},
+		{name: "every push", old: push, changed: "  pull_request:\n", fine: true},
+
+		{name: "a run by hand that asks for an input", old: dispatch, changed: "  workflow_dispatch:\n    inputs:\n      why:\n        required: true\n  # "},
+		{name: "an event the scenarios do not know", old: queue, changed: queue + "  pull_request_target:\n"},
 		{name: "no merge queue", old: queue},
 		{name: "another type of queue event", old: queue, changed: "  merge_group:\n    types: [destroyed]\n"},
 		{name: "a queue of another branch", old: queue, changed: queue + "    branches: [release]\n"},
@@ -115,8 +159,21 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "another gate name", old: "    name: CI Gate\n", changed: "    name: CI gate\n"},
 		{name: "no gate name", old: "    name: CI Gate\n"},
 		{name: "every type of queue event", old: queue, changed: "  merge_group:\n", fine: true},
-		{name: "one more type of queue event", old: queue, changed: "  merge_group:\n    types: [checks_requested, destroyed]\n", fine: true},
 		{name: "a queue of main", old: queue, changed: queue + "    branches: [release, main]\n", fine: true},
+
+		{name: "another workflow name", old: workflow, changed: "name: Checks\n\non:\n"},
+		{name: "one run stops another", old: workflow, changed: "concurrency: ci\n" + workflow},
+		{name: "another shell for every step", old: workflow, changed: "defaults:\n  run:\n    shell: sh\n" + workflow},
+		{name: "a variable every step sees", old: "  BUILD_TAGS: 'drbd'\n", changed: "  BUILD_TAGS: 'drbd'\n  PATH: /nowhere\n"},
+		{name: "a second CI Gate", old: "    name: Lint\n", changed: "    name: CI Gate\n"},
+		{name: "a gate on a runner of its own", old: gate, changed: "    name: CI Gate\n    runs-on: [self-hosted, linux]\n"},
+		{name: "a gate that waits its turn", old: gate, changed: gate + "    concurrency: gate\n"},
+		{name: "a job that waits for an approval", old: "    name: Build\n", changed: "    name: Build\n    environment: main\n"},
+		{name: "a job in a matrix", old: "    name: Test\n", changed: "    name: Test\n    strategy:\n      matrix:\n        go: [a, b]\n"},
+		{name: "a job that succeeds when it fails", old: "    name: Test\n", changed: "    name: Test\n    continue-on-error: true\n"},
+		{name: "a step that succeeds when it fails", old: tests, changed: tests + "        continue-on-error: true\n"},
+		{name: "a checkout of another ref", old: "          fetch-depth: 0 ", changed: "          ref: main\n          fetch-depth: 0 "},
+		{name: "a checkout of another repository", old: "          fetch-depth: 0 ", changed: "          repository: a/b\n          fetch-depth: 0 "},
 	} {
 		t.Run(change.name, func(t *testing.T) {
 			t.Parallel()
@@ -141,21 +198,35 @@ func checkCIStructure(source string) error {
 	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
 	err := catchWiring(func() {
 		workflow := parseCIMap("ci.yml", strings.Split(source, "\n"))
-		triggers := workflow.child("on")
-		for _, event := range []string{"push", "pull_request", "merge_group", "workflow_dispatch"} {
-			if !triggers.has(event) {
-				wrongf("CI does not run on %s", event)
-			}
+		workflow.allow("name", "on", "permissions", "env", "jobs")
+		// The workflows that follow this one name it.
+		if got := workflow.scalar("name"); got != "CI" {
+			wrongf("the workflow is called %q, want CI", got)
 		}
+		// Every step sees these. The simulation leaves them out, so they must
+		// not be names that the steps of changes and ci-gate depend on.
+		workflow.child("env").allow("GO_VERSION", "COVERAGE_THRESHOLD", "BUILD_TAGS")
 
-		// The queue asks for checks_requested, and merges into main. A filter
-		// that is not there admits everything.
-		if len(triggers.value("merge_group").lines) > 0 {
-			queue := parseCIMap("merge_group", triggers.value("merge_group").lines)
-			queue.allow("types", "branches")
-			for key, want := range map[string]string{"types": "checks_requested", "branches": "main"} {
-				if queue.has(key) && !slices.Contains(queue.list(key), want) {
-					wrongf("merge_group has the %s %v, without %s", key, queue.list(key), want)
+		// An event that starts no run leaves the required CI Gate waiting for
+		// ever. A filter that is not there admits everything.
+		triggers := workflow.child("on")
+		triggers.allow(slices.Collect(maps.Keys(ciTriggers))...)
+		for event, filters := range ciTriggers {
+			value := triggers.value(event)
+			if value.inline != "" {
+				wrongf("%s: cannot read %q on the line of the event", event, value.inline)
+			}
+			trigger := parseCIMap(event, value.lines)
+			trigger.allow(slices.Collect(maps.Keys(filters))...)
+			for _, filter := range trigger.keys {
+				got := trigger.list(filter)
+				for _, want := range filters[filter] {
+					if !slices.Contains(got, want) {
+						wrongf("%s has the %s %v, without %s", event, filter, got, want)
+					}
+				}
+				if slices.ContainsFunc(got, func(v string) bool { return strings.HasPrefix(v, "!") }) {
+					wrongf("%s has the %s %v, which take some back", event, filter, got)
 				}
 			}
 		}
@@ -163,6 +234,26 @@ func checkCIStructure(source string) error {
 		jobs := workflow.child("jobs")
 		if !slices.Equal(slices.Sorted(slices.Values(jobs.keys)), ciJobsAll) {
 			wrongf("jobs are %v, and this test knows %v", jobs.keys, ciJobsAll)
+		}
+
+		// CI Gate waits for every job and believes its result. A key that is not
+		// here can keep a job from starting (a matrix, concurrency, an
+		// environment) or hide that it failed (continue-on-error).
+		for _, name := range jobs.keys {
+			job := jobs.child(name)
+			job.allow("name", "runs-on", "permissions", "outputs", "needs", "if", "env", "timeout-minutes", "steps")
+			if got := job.list("runs-on"); !slices.Equal(got, []string{"ubuntu-latest"}) {
+				wrongf("%s runs on %v, want ubuntu-latest", name, got)
+			}
+			if name != "ci-gate" && job.scalar("name") == "CI Gate" {
+				wrongf("%s is displayed as CI Gate too", name)
+			}
+			if name == "changes" {
+				continue // its checkout may fail; the scenarios run its steps
+			}
+			for _, step := range job.items("steps") {
+				step.allow("name", "id", "if", "uses", "with", "run", "shell", "working-directory", "env", "timeout-minutes")
+			}
 		}
 
 		// Lint runs this package, also for a documentation-only pull request.
@@ -191,9 +282,7 @@ func checkCIStructure(source string) error {
 		// Without `ref:` the checkout is the merge commit or the head, which
 		// the classify step knows; it needs the history back to the merge base.
 		checkout := jobs.child("changes").items("steps")[0].child("with")
-		if checkout.has("ref") {
-			wrongf("the changes job checks out a ref of its own")
-		}
+		checkout.allow("fetch-depth", "persist-credentials")
 		if got := checkout.scalar("fetch-depth"); got != "0" {
 			wrongf("the changes job fetches depth %q, want 0", got)
 		}
@@ -225,6 +314,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"status of the branch's diff", "changes", `"$BASE...$HEAD")`, `"$BASE...$HEAD" || :)`},
 		{"status of the merge's diff", "changes", `"$BASE" "$merge")`, `"$BASE" "$merge" || :)`},
 		{"a job that needs the gate", "changes", "    name: Changes\n", "    name: Changes\n    needs: ci-gate\n"},
+		{"gate accepts a job that was stopped", "ci-gate", "success)", "success|" + ciCanceled + ")"},
 		{"gate condition", "ci-gate", "if: always()", "if: success()"},
 		{"gate condition missing", "ci-gate", "    if: always()\n", ""},
 		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{"},
@@ -440,9 +530,10 @@ func ciScenarios(t *testing.T) []ciScenario {
 		scenarios = append(scenarios, sc)
 	}
 
-	// No other result is accepted, whatever `docs_only` says.
+	// No other result is accepted, whatever `docs_only` says. GitHub
+	// documents the first two; an empty one is a result the host did not hand over.
 	for _, job := range []string{"changes", "lint", "build", "security", "test"} {
-		for _, result := range []string{"failure", "canceled", ""} {
+		for _, result := range []string{"failure", ciCanceled, ""} {
 			for _, docsOnly := range []bool{false, true} {
 				sc := on("push")
 				if docsOnly {
@@ -1013,6 +1104,10 @@ func (m *ciMap) scalar(key string) string {
 		text == "" || strings.ContainsAny(text[:1], "|>[{&*") {
 		breakf("%s: %q is not a value on one line", m.path, key)
 	}
+	return ciUnquote(text)
+}
+
+func ciUnquote(text string) string {
 	for _, quote := range []string{`"`, "'"} {
 		if len(text) > 1 && strings.HasPrefix(text, quote) && strings.HasSuffix(text, quote) {
 			return text[1 : len(text)-1]
@@ -1036,7 +1131,7 @@ func (m *ciMap) list(key string) []string {
 	}
 	items := strings.Split(inner, ",")
 	for i := range items {
-		items[i] = strings.TrimSpace(items[i])
+		items[i] = ciUnquote(strings.TrimSpace(items[i]))
 	}
 	return items
 }
