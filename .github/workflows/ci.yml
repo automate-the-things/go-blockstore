@@ -104,12 +104,13 @@ jobs:
   # out the head, and the job computes the merge.
   #
   # Any doubt is `false`, which runs everything: another event, the label
-  # `ci:full`, a checkout that failed or is neither this head nor its merge into
-  # the event's base, a merge with a conflict or that git cannot compute, a branch
-  # with no merge base or more than one, a diff that fails or is empty, a list of
-  # files that cannot be written or read to its end. The label is read from the
-  # event, so put it on before the push that should run in full; a re-run reads the
-  # old event.
+  # `ci:full`, labels that are missing or that jq cannot read as a list in which
+  # each has a name, a checkout that failed or is neither this head nor its merge
+  # into the event's base, a merge with a conflict or that git cannot compute, a
+  # branch with no merge base or more than one, a diff that fails or is empty, a
+  # list of files that cannot be written or read to its end. The label is read from
+  # the event, so put it on before the push that should run in full; a re-run reads
+  # the old event.
   # internal/guards/ci_workflow_run_test.go runs all of this, and
   # ci_workflow_test.go beside it checks the structure.
   changes:
@@ -143,7 +144,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          # `false` for an event without labels too, so the step checks LABELS.
           CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels) }}
           CHECKOUT: ${{ steps.checkout.outcome }}   # not `conclusion`, which hides a failure
         run: |
           set -euo pipefail
@@ -161,6 +164,11 @@ jobs:
             echo "event $EVENT: full CI"
           elif [ "$CI_FULL_LABEL" != false ]; then
             echo "label ci:full: full CI"
+          # Only an array in which every entry has a name can be without the label.
+          # What jq complains about can be text of a label: see `show`.
+          elif ! named=$(jq -n 'env.LABELS | fromjson | type == "array" and all(.[].name; type == "string" and . != "")' 2>&1) || [ "$named" != true ]; then
+            echo "::warning::could not read the labels of the event: full CI"
+            show "jq said" "$named"
           elif [ "$CHECKOUT" != success ]; then
             echo "::warning::the checkout ended in $CHECKOUT: full CI"
           # The bare HEAD is git's, the commit that is checked out.
