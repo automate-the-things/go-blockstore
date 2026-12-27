@@ -1,5 +1,13 @@
 #!/bin/sh
-# Checks via make -n that GO_BUILD_TAGS reaches build, test, integration and lint targets, and that GOLANGCI_CONFIG_TAGS matches .golangci.yml.
+# Checks the build tags in the commands that make -n prints:
+#   - GO_BUILD_TAGS reaches build, test, coverage, coverage-report, all,
+#     integration-test, integration-test-drbd, integration-test-local,
+#     golangci-lint, security-go, gosec and vuln;
+#   - every package under pkg/ has a test-<pkg> target, and GO_BUILD_TAGS
+#     reaches its test-, coverage- and bench- targets;
+#   - an empty GO_BUILD_TAGS prints the same commands as an unset one, and an
+#     empty TAGS builds without tags;
+#   - GOLANGCI_CONFIG_TAGS matches run.build-tags in .golangci.yml.
 set -eu
 
 cd "$(dirname "$0")/.."
