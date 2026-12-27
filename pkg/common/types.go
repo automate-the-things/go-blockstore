@@ -27,9 +27,11 @@ type VolumeState string
 
 const (
 	// VolumeStateUnknown indicates the volume state could not be determined.
+	// No built-in provider reports it.
 	VolumeStateUnknown VolumeState = "unknown"
 
 	// VolumeStateProvisioning indicates the volume is being created.
+	// No built-in provider reports it.
 	VolumeStateProvisioning VolumeState = "provisioning"
 
 	// VolumeStateAvailable indicates the volume exists and is not attached.
@@ -42,6 +44,7 @@ const (
 	VolumeStateMounted VolumeState = "mounted"
 
 	// VolumeStateDeleting indicates the volume is being deleted.
+	// No built-in provider reports it.
 	VolumeStateDeleting VolumeState = "deleting"
 
 	// VolumeStateError indicates the volume is in an error state.
