@@ -32,6 +32,14 @@ func ReadBytes[T ~[]byte](c ContentsAs[T], fn func(T) error) error { return c.Wi
 
 func ReadSlice[S ~[]E, E any](c ContentsAs[S], fn func(S) error) error { return c.WithBytes(fn) }
 
+func ReadByteSlice[S ~[]E, E ~byte](c ContentsAs[S], fn func(S) error) error {
+	return c.WithBytes(fn)
+}
+
+func ReadNumbers[S ~[]E, E ~uint8 | ~uint32](c ContentsAs[S], fn func(S) error) error {
+	return c.WithBytes(fn)
+}
+
 type Same[T any] interface{ ~[]byte | ~[]T }
 
 func ReadSame[S Same[E], E any](c ContentsAs[S], fn func(S) error) error { return c.WithBytes(fn) }
@@ -73,6 +81,10 @@ type SliceOf[E any] interface {
 }
 
 func ReadWords[E ~uint32](c SliceOf[E], fn func([]E) error) error { return c.WithBytes(fn) }
+
+func ReadWordSlice[S ~[]E, E ~uint32](c ContentsAs[S], fn func(S) error) error {
+	return c.WithBytes(fn)
+}
 
 // T is one type in both of its places, and []byte is not an error.
 

@@ -22,6 +22,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -723,8 +724,8 @@ func canBe(t, want types.Type) bool {
 
 // bindings holds, for one comparison, the type each type parameter met so far was
 // taken to be. A type parameter is one type wherever it occurs, so its second
-// occurrence must meet the type its first one did. Only a type parameter that was
-// accepted is bound, and each comparison starts with none.
+// occurrence must meet the type its first one did. Each comparison starts with none. One
+// that is refused can leave some behind, so it is over, or was made on a copy.
 type bindings map[*types.TypeParam]types.Type
 
 func (b bindings) canBe(t, want types.Type) bool {
@@ -734,13 +735,10 @@ func (b bindings) canBe(t, want types.Type) bool {
 		if bound, ok := b[t]; ok {
 			return types.Identical(bound, want)
 		}
-		constraint, ok := t.Constraint().Underlying().(*types.Interface)
-		// With another type parameter in it, the constraint has no answer of its own.
-		if ok && !mentionsTypeParam(t.Constraint()) && !types.Satisfies(want, constraint) {
-			return false
-		}
+		// It is bound first: a constraint can lead back to its own type parameter, which
+		// then has its type and is not judged again.
 		b[t] = want
-		return true
+		return b.canMeet(want, t.Constraint())
 	case *types.Slice:
 		want, ok := want.(*types.Slice)
 		return ok && b.canBe(t.Elem(), want.Elem())
@@ -753,6 +751,54 @@ func (b bindings) canBe(t, want types.Type) bool {
 }
 
 // canAllBe is canBe for each of a signature's parameters or results.
+// canMeet reports whether want can satisfy a constraint, or an element of one, for some
+// type arguments of the type parameters in it. What a constraint with type parameters
+// asks for in methods is not judged, so that alone refuses nothing.
+func (b bindings) canMeet(want, constraint types.Type) bool {
+	if union, ok := types.Unalias(constraint).(*types.Union); ok {
+		return b.canMeetOneOf(want, union)
+	}
+	iface, ok := constraint.Underlying().(*types.Interface)
+	switch {
+	case !ok:
+		return b.canBe(constraint, want)
+	case !mentionsTypeParam(constraint):
+		return types.Satisfies(want, iface)
+	}
+	for element := range iface.EmbeddedTypes() {
+		if !b.canMeet(want, element) {
+			return false
+		}
+	}
+	return true
+}
+
+// canMeetOneOf is canMeet for a union. Each term is tried on a copy of the bindings. When
+// several can be met, a type parameter is bound only if each of them binds it to the same
+// type: any of them can be the one that holds in the rest of the comparison.
+func (b bindings) canMeetOneOf(want types.Type, union *types.Union) bool {
+	var common bindings
+	for term := range union.Terms() {
+		tried, wanted := maps.Clone(b), want
+		if term.Tilde() {
+			wanted = want.Underlying()
+		}
+		if !tried.canMeet(wanted, term.Type()) {
+			continue
+		}
+		if common == nil {
+			common = tried
+			continue
+		}
+		maps.DeleteFunc(common, func(param *types.TypeParam, bound types.Type) bool {
+			other, ok := tried[param]
+			return !ok || !types.Identical(bound, other)
+		})
+	}
+	maps.Copy(b, common)
+	return common != nil
+}
+
 func (b bindings) canAllBe(t, want *types.Tuple) bool {
 	if t.Len() != want.Len() {
 		return false
