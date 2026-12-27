@@ -41,6 +41,9 @@ const (
 // snapSeparator joins a volume and snapshot name into one LV name; names cannot contain it.
 const snapSeparator = ".snap."
 
+// argSnapshotID is the ArgumentError.Name of a snapshot ID that cannot be read.
+const argSnapshotID = "snapshot id"
+
 // snapshotLV builds the backing LV name for a snapshot.
 func snapshotLV(volLV, snapName string) string {
 	return volLV + snapSeparator + snapName
@@ -71,14 +74,23 @@ func (p *Provider) snapshotID(volLV, snapName string) string {
 func (p *Provider) parseSnapshotID(id string) (volLV, snapName string, err error) {
 	vg, lv, ok := strings.Cut(id, "/")
 	if !ok {
-		return "", "", fmt.Errorf("%w: snapshot id %q must be \"<vg>/<lv>\"", common.ErrInvalidArgument, id)
+		return "", "", &common.ArgumentError{
+			Name:   argSnapshotID,
+			Reason: fmt.Sprintf("snapshot id %q must be \"<vg>/<lv>\"", id),
+		}
 	}
 	if vg != p.cfg.VG {
-		return "", "", fmt.Errorf("%w: snapshot id %q names volume group %q, this provider manages %q", common.ErrInvalidArgument, id, vg, p.cfg.VG)
+		return "", "", &common.ArgumentError{
+			Name:   argSnapshotID,
+			Reason: fmt.Sprintf("snapshot id %q names volume group %q, this provider manages %q", id, vg, p.cfg.VG),
+		}
 	}
 	volLV, snapName, ok = splitSnapshotLV(lv)
 	if !ok {
-		return "", "", fmt.Errorf("%w: snapshot id %q is not in \"<vg>/<volume>%s<name>\" form", common.ErrInvalidArgument, id, snapSeparator)
+		return "", "", &common.ArgumentError{
+			Name:   argSnapshotID,
+			Reason: fmt.Sprintf("snapshot id %q is not in \"<vg>/<volume>%s<name>\" form", id, snapSeparator),
+		}
 	}
 	if err := validateName("volume name", volLV); err != nil {
 		return "", "", err
@@ -122,13 +134,13 @@ func (e *lvEntry) usedBytes() (int64, error) {
 	raw := strings.TrimSpace(e.DataPercent)
 	if raw == "" {
 		if e.isSnapshot() && e.active() {
-			return 0, fmt.Errorf("lvs reported no data_percent for active snapshot %s/%s", e.VG, e.Name)
+			return 0, &LVMReportError{Field: fieldDataPercent, Ref: e.VG + "/" + e.Name}
 		}
 		return 0, nil
 	}
 	pct, err := parseLVMPercent(raw)
 	if err != nil {
-		return 0, fmt.Errorf("lvs reported data_percent %q for %s/%s: %w", e.DataPercent, e.VG, e.Name, err)
+		return 0, &LVMReportError{Field: fieldDataPercent, Value: e.DataPercent, Ref: e.VG + "/" + e.Name, Err: err}
 	}
 	return int64(float64(e.sizeBytes()) * pct / 100), nil
 }
@@ -216,11 +228,11 @@ func (p *Provider) lvs(ctx context.Context) ([]lvEntry, error) {
 		p.cfg.VG,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("listing logical volumes in %q: %w", p.cfg.VG, err)
+		return nil, &LVMError{Op: opListLVs, Ref: p.cfg.VG, Err: err}
 	}
 	var rep lvReport
 	if err := json.Unmarshal(out, &rep); err != nil {
-		return nil, fmt.Errorf("parsing lvs report for %q: %w", p.cfg.VG, err)
+		return nil, &LVMReportError{Ref: p.cfg.VG, Err: err}
 	}
 	var lvs []lvEntry
 	for _, r := range rep.Report {
@@ -242,7 +254,7 @@ func findLV(lvs []lvEntry, name string) (lvEntry, bool) {
 // lvActivate gives a logical volume a device node; --yes answers lvchange's prompt.
 func (p *Provider) lvActivate(ctx context.Context, lv string) error {
 	if _, err := p.runner.Run(ctx, binLVChange, "--activate", "y", "--yes", p.lvRef(lv)); err != nil {
-		return fmt.Errorf("activating %s: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opActivateLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -250,7 +262,7 @@ func (p *Provider) lvActivate(ctx context.Context, lv string) error {
 // lvDeactivate withdraws a logical volume's device node.
 func (p *Provider) lvDeactivate(ctx context.Context, lv string) error {
 	if _, err := p.runner.Run(ctx, binLVChange, "--activate", "n", "--yes", p.lvRef(lv)); err != nil {
-		return fmt.Errorf("deactivating %s: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opDeactivateLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -274,7 +286,7 @@ func (p *Provider) lvCreate(ctx context.Context, lv string, sizeBytes int64) err
 		p.cfg.VG,
 	)
 	if err != nil {
-		return fmt.Errorf("creating logical volume %q: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opCreateLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -290,7 +302,7 @@ func (p *Provider) lvCreateSnapshot(ctx context.Context, originLV, snapLV string
 		p.lvRef(originLV),
 	)
 	if err != nil {
-		return fmt.Errorf("snapshotting logical volume %q as %q: %w", p.lvRef(originLV), snapLV, err)
+		return &LVMError{Op: opSnapshotLV, Ref: p.lvRef(originLV), Snapshot: snapLV, Err: err}
 	}
 	return nil
 }
@@ -299,7 +311,7 @@ func (p *Provider) lvCreateSnapshot(ctx context.Context, originLV, snapLV string
 func (p *Provider) lvRemove(ctx context.Context, lv string) error {
 	_, err := p.runner.Run(ctx, binLVRemove, "--force", p.lvRef(lv))
 	if err != nil {
-		return fmt.Errorf("removing logical volume %q: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opRemoveLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -311,7 +323,7 @@ func (p *Provider) lvExtend(ctx context.Context, lv string, sizeBytes int64) err
 		p.lvRef(lv),
 	)
 	if err != nil {
-		return fmt.Errorf("extending logical volume %q: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opExtendLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
