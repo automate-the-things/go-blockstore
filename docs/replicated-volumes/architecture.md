@@ -49,7 +49,7 @@ node runs its own provider and manages only its own half.
 | Component | Owns | Does not own |
 |---|---|---|
 | `pkg/drbd` | Backing volume, resource file, role, container, filesystem on this node | Anything on the peer; the choice of primary |
-| The caller | Calling both nodes with matching minor, port, size and secret | |
+| The caller | Calling both nodes with matching name, minor, port, size and secret | |
 | [volume-failover](../volume-failover/architecture.md) | Deciding which node may be primary while the link works | Volumes, mounts, promotion after the primary's node has died |
 | [volume-encryption](../volume-encryption/architecture.md) | Container format and key handling | Replication |
 | [privilege-preflight](../privilege-preflight/architecture.md) | Startup checks of kernel access | |
@@ -62,7 +62,8 @@ The provider implements the interface described in
 
 1. The caller provisions the volume on both nodes. Each node writes a state
    record, creates the backing volume, writes the resource file, creates the
-   DRBD metadata and brings the resource up. A restore copies the snapshot into
+   DRBD metadata and brings the resource up. After a restart of the node, the caller
+   attaches the volume to bring it up again. A restore copies the snapshot into
    the new backing volume before the resource file is written.
 2. The operator runs the first synchronisation from one side.
 3. One node is promoted. If the volume is encrypted, promotion opens the container.
