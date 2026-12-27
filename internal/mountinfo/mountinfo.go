@@ -221,7 +221,7 @@ const separator = "-"
 func parseLine(text string) (Entry, error) {
 	fields := strings.Fields(text)
 	if len(fields) < minFieldsBeforeSeparator {
-		return Entry{}, errTooFewFields
+		return Entry{}, ErrTooFewFields
 	}
 
 	// The optional fields are variable in number, so the separator is found
@@ -234,11 +234,11 @@ func parseLine(text string) (Entry, error) {
 		}
 	}
 	if sep < 0 {
-		return Entry{}, errNoSeparator
+		return Entry{}, ErrNoSeparator
 	}
 	// After the separator: filesystem type, source and super options; a record missing any is refused.
 	if len(fields) < sep+4 {
-		return Entry{}, errTruncatedAfterSeparator
+		return Entry{}, ErrTruncatedAfterSeparator
 	}
 
 	major, minor, err := parseDeviceNumber(fields[2])
@@ -247,12 +247,12 @@ func parseLine(text string) (Entry, error) {
 	}
 	id, err := strconv.ParseUint(fields[0], 10, 32)
 	if err != nil {
-		return Entry{}, errMalformedMountID
+		return Entry{}, ErrMalformedMountID
 	}
 	// An unreadable parent ID is refused, never defaulted to zero.
 	parentID, err := strconv.ParseUint(fields[1], 10, 32)
 	if err != nil {
-		return Entry{}, errMalformedParentID
+		return Entry{}, ErrMalformedParentID
 	}
 
 	return Entry{
@@ -297,16 +297,16 @@ func utoa(n uint32) string { return strconv.FormatUint(uint64(n), 10) }
 func parseDeviceNumber(field string) (uint32, uint32, error) {
 	majorText, minorText, found := strings.Cut(field, ":")
 	if !found {
-		return 0, 0, errMalformedDeviceNumber
+		return 0, 0, ErrMalformedDeviceNumber
 	}
 
 	major, err := strconv.ParseUint(majorText, 10, 32)
 	if err != nil {
-		return 0, 0, errMalformedDeviceNumber
+		return 0, 0, ErrMalformedDeviceNumber
 	}
 	minor, err := strconv.ParseUint(minorText, 10, 32)
 	if err != nil {
-		return 0, 0, errMalformedDeviceNumber
+		return 0, 0, ErrMalformedDeviceNumber
 	}
 	return uint32(major), uint32(minor), nil
 }
