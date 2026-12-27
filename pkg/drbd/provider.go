@@ -420,21 +420,21 @@ func (p *Provider) drbdadm(ctx context.Context, args ...string) error {
 // createMetadata initializes DRBD internal metadata; --force only skips drbdmeta's overwrite prompt on the fresh LV.
 func (p *Provider) createMetadata(ctx context.Context, res string) error {
 	if err := p.drbdadm(ctx, "--", "--force", "create-md", res); err != nil {
-		return fmt.Errorf("creating drbd metadata for %q: %w", res, err)
+		return &VolumeError{Op: opCreateMetadata, Volume: res, Err: err}
 	}
 	return nil
 }
 
 func (p *Provider) resourceUp(ctx context.Context, res string) error {
 	if err := p.drbdadm(ctx, "up", res); err != nil {
-		return fmt.Errorf("bringing up drbd resource %q: %w", res, err)
+		return &VolumeError{Op: opBringUp, Volume: res, Err: err}
 	}
 	return nil
 }
 
 func (p *Provider) resourceDown(ctx context.Context, res string) error {
 	if err := p.drbdadm(ctx, "down", res); err != nil {
-		return fmt.Errorf("bringing down drbd resource %q: %w", res, err)
+		return &VolumeError{Op: opBringDown, Volume: res, Err: err}
 	}
 	return nil
 }
