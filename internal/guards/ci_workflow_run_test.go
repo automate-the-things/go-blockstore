@@ -105,29 +105,39 @@ func TestCIWorkflowJobs(t *testing.T) {
 	})
 }
 
-// ciPrinted is what a tool of lint says of files whose names hold commands: at
+// ciPrinted is what a tool says of files whose names hold commands: at
 // the start of a line, after a bare carriage return, and in the older form.
 const ciPrinted = "a\n::error::b.go:1:1: expected package\n\t::set-env name=PATH::c\nd\r::error::e.go\nf ##[error]g.go\n"
 
-// A name of a file can hold a command for the host. No step of lint may pass
-// one on, and each must still say what its tool said and end as its tool ends.
+// A name of a file can hold a command for the host. No step of any job that runs
+// a tool over the tree may pass one on, and each must still say what its tool said
+// and end as its tool ends.
 func TestCIWorkflowLintNames(t *testing.T) {
 	t.Parallel()
 	source := readCIWorkflow(t)
 	bare := ciBare(source)
-	for step := range ciPrints {
+	type place struct{ job, step string }
+	var places []place
+	for job, steps := range ciPrints {
+		for step := range steps {
+			places = append(places, place{job, step})
+		}
+	}
+	for _, place := range places {
+		job, step := place.job, place.step
 		t.Run(step, func(t *testing.T) {
 			t.Parallel()
-			if err := checkCINames(source, step, t.TempDir()); err != nil {
+			if err := checkCINames(source, job, step, t.TempDir()); err != nil {
 				t.Error(err)
 			}
-			if err := checkCINames(bare, step, t.TempDir()); err != nil {
+			if err := checkCINames(bare, job, step, t.TempDir()); err != nil {
 				t.Errorf("without its comments: %v", err)
 			}
 		})
 		const indent = ciStepIndent
 		one, token, stop := indent+ciStop[0]+"\n", indent+ciStop[1]+"\n", indent+ciStop[2]+"\n"
-		for _, mistake := range []struct{ name, old, broken string }{
+		type mistake struct{ name, old, broken string }
+		mistakes := []mistake{
 			{"no stop", stop, ""},
 			{"stderr on its own", one, ""},
 			{"a token that is known", token, indent + "token=" + strings.Repeat("0", 32) + "\n"},
@@ -136,14 +146,21 @@ func TestCIWorkflowLintNames(t *testing.T) {
 			{"a stop that ends at once", stop, stop + indent + "echo \"::${token//[[:space:]]/}::\"\n"},
 			{"a failure that is lost", stop, stop + indent + "trap 'exit 0' EXIT\n"},
 			{"what the tool says is lost", stop, stop + indent + "exec > /dev/null\n"},
-		} {
+		}
+		if ciKilled[step] {
+			mistakes = append(mistakes,
+				mistake{"its own error while the commands are stopped", ciResumeLines, ""},
+				mistake{"its own error after half a line", indent + "  echo\n", ""},
+				mistake{"a tool that is killed and passes", "exit \"$rc\"\n", "exit 0\n"})
+		}
+		for _, mistake := range mistakes {
 			if step == "Check formatting" && mistake.old == one {
 				continue // harmless there: the step takes both streams of its tool
 			}
 			t.Run(step+", "+mistake.name, func(t *testing.T) {
 				t.Parallel()
-				broken := replaceInCIStep(t, bare, "lint", "name: "+step+"\n", mistake.old, mistake.broken)
-				if checkCINames(broken, step, t.TempDir()) == nil {
+				broken := replaceInCIStep(t, bare, job, "name: "+step+"\n", mistake.old, mistake.broken)
+				if checkCINames(broken, job, step, t.TempDir()) == nil {
 					t.Errorf("%q in place of %q goes unnoticed", mistake.broken, mistake.old)
 				}
 			})
@@ -151,15 +168,25 @@ func TestCIWorkflowLintNames(t *testing.T) {
 	}
 }
 
-// checkCINames runs one step of lint with a function in place of its tool.
-func checkCINames(source, name, work string) error {
+// ciKilled are the steps with an error of their own, for a tool that was killed.
+var ciKilled = map[string]bool{"Run gosec": true, "Run govulncheck": true}
+
+// ciCoverage stands in for go in the step that reads the coverage: the tests pass,
+// and the total is this. ciCompares stands in for bc, and knows two questions.
+const (
+	ciCoverage = `[ "$1" != tool ] || builtin printf 'a.go:1:\tf\t0.0%%%%\ntotal:\t(statements)\t%s%%%%\n'`
+	ciCompares = `BASH_FUNC_bc%%=() { local sum; read -r sum; case "$sum" in "95.0 < 90") echo 0 ;; "89.9 < 90") echo 1 ;; *) return 1 ;; esac; }`
+)
+
+// checkCINames runs one step of a job with a function in place of its tool.
+func checkCINames(source, job, name, work string) error {
 	var wrong []error
 	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
 	err := catchWiring(func() {
-		body := ciLintStep(source, name)
+		body := ciInterpolate(ciStepShell(source, job, name), map[string]any{"env.COVERAGE_THRESHOLD": "90"})
 		run := func(tool string) (stdout, stderr string, status int) {
-			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted,
-				"BASH_FUNC_"+ciPrints[name]+"%%=() { "+tool+"; }")
+			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted, ciCompares,
+				"BASH_FUNC_"+ciPrints[job][name]+"%%=() { "+tool+"; }")
 			return runCIBody(body, work, env)
 		}
 
@@ -179,9 +206,14 @@ func checkCINames(source, name, work string) error {
 			wrongf("the tool failed, and the step ended with %d, want %d", status, want)
 		}
 
-		// A tool that is content: nothing but the stop, with another token.
-		again, stderr, status := run("return 0")
-		token := regexp.MustCompile(`^::stop-commands::([0-9a-f]{32})\n$`).FindStringSubmatch(again)
+		// A tool that is content: nothing but the stop, with another token, and
+		// what the step itself says.
+		content, own := "return 0", ""
+		if job == "test" {
+			content, own = fmt.Sprintf(ciCoverage, "95.0"), "Total coverage: 95.0%\n"
+		}
+		again, stderr, status := run(content)
+		token := regexp.MustCompile(`^::stop-commands::([0-9a-f]{32})\n` + own + `$`).FindStringSubmatch(again)
 		switch {
 		case token == nil || stderr != "":
 			wrongf("the tool was silent, and the step printed %q and %q, want a stop with a long token", again, stderr)
@@ -190,6 +222,26 @@ func checkCINames(source, name, work string) error {
 		}
 		if status != 0 {
 			wrongf("the tool passed, and the step ended with %d", status)
+		}
+
+		// The total is read from stdout alone, whatever go says beside it.
+		if job == "test" {
+			for total, want := range map[string]int{"95.0": 0, "89.9": 1} {
+				stdout, _, status := run(`builtin printf '%s' "$SAYS" >&2; ` + fmt.Sprintf(ciCoverage, total))
+				if status != want || !strings.Contains(stdout, "\nTotal coverage: "+total+"%\n") || len(ciLive(stdout)) > 0 {
+					wrongf("a coverage of %s%%: the step ended with %d and printed %q, want %d", total, status, stdout, want)
+				}
+			}
+		}
+
+		// A tool that is killed in the middle of a line: the host obeys the error
+		// of the step, and nothing else.
+		if ciKilled[name] {
+			stdout, stderr, status := run(`builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; builtin printf 'docs/a'; return 137`)
+			live := slices.Concat(ciLive(stdout), ciLive(stderr))
+			if want := "::error::" + ciPrints[job][name] + " was KILLED by signal 9 "; status != 137 || len(live) != 1 || !strings.HasPrefix(live[0], want) {
+				wrongf("the tool was killed, the step ended with %d, and the host obeys %q, want 137 and %q alone", status, live, want)
+			}
 		}
 
 		if name == "Check formatting" {
@@ -256,7 +308,7 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 			var stdout, stderr string
 			var status int
 			if err := catchWiring(func() {
-				stdout, stderr, status = runCIBody(ciLintStep(source, "Guards"), module, env)
+				stdout, stderr, status = runCIBody(ciStepShell(source, "lint", "Guards"), module, env)
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -277,14 +329,14 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 	}
 }
 
-// ciLintStep is the shell of the step of lint with this name.
-func ciLintStep(source, name string) string {
-	for _, step := range parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs").child("lint").items("steps") {
+// ciStepShell is the shell of the step of a job with this name.
+func ciStepShell(source, job, name string) string {
+	for _, step := range parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs").child(job).items("steps") {
 		if step.has("name") && step.scalar("name") == name {
 			return step.literal("run")
 		}
 	}
-	breakf("lint has no step %q", name)
+	breakf("%s has no step %q", job, name)
 	return ""
 }
 

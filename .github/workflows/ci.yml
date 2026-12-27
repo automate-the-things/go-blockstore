@@ -260,8 +260,8 @@ jobs:
           # hold a command for the host: `::error::` after a newline, or
           # `##[error]`. From here to the end of the step the host obeys none, but
           # for the token, which nobody can guess. Into one stream, because the
-          # host can read stderr ahead of stdout. Every step below that prints
-          # names starts with the same three lines.
+          # host can read stderr ahead of stdout. Every step of every job that runs
+          # a tool over the tree starts with the same three lines.
           exec 2>&1
           token=$(od -An -N16 -tx1 /dev/urandom)
           echo "::stop-commands::${token//[[:space:]]/}"
@@ -464,7 +464,11 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Build all packages
-        run: go build -tags="${BUILD_TAGS}" ./...
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          go build -tags="${BUILD_TAGS}" ./...
 
       # The tag convention's core claim: a binary built WITHOUT the provider
       # tags still compiles, and a package whose files are all excluded is an
@@ -473,6 +477,9 @@ jobs:
       # claim is tested.
       - name: Build with no build tags
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           go build ./...
           go vet ./...
 
@@ -572,6 +579,9 @@ jobs:
         # job summary, which is all the Gitea API exposes. Fail-closed either
         # way; this only says which.
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           set +e
           gosec -concurrency 4 -fmt=sarif -out=gosec.sarif -stdout -verbose=text \
             ${BUILD_TAGS:+-tags=${BUILD_TAGS}} \
@@ -580,6 +590,10 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -gt 128 ]; then
+            # gosec has ended, so the host may obey again: the next lines are this
+            # step's own. The empty line ends one that gosec left half written.
+            echo
+            echo "::${token//[[:space:]]/}::"
             echo "::error::gosec was KILLED by signal $((rc - 128)) — this is NOT a security finding."
             echo "Memory pressure in the job container. Re-run when the host is quieter."
           fi
@@ -647,6 +661,9 @@ jobs:
       # exist (measured on go-quicbaas).
       - name: Run govulncheck
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           # govulncheck has no -tags flag of its own; it reads GOFLAGS. Set in
           # the shell rather than in an `env:` expression so the empty case is
           # a plain empty string and not a workflow-expression edge case.
@@ -656,6 +673,9 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -gt 128 ]; then
+            # As for gosec: the tool has ended, and these lines are the step's own.
+            echo
+            echo "::${token//[[:space:]]/}::"
             echo "::error::govulncheck was KILLED by signal $((rc - 128)) — this is NOT a vulnerability finding."
             echo "Memory pressure in the job container, not a CVE. Re-run when the host is quieter."
             echo "Confirm locally with an uncapped 'govulncheck ./...' before treating it as a finding."
@@ -663,7 +683,11 @@ jobs:
           exit "$rc"
 
       - name: Verify module integrity
-        run: go mod verify
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          go mod verify
 
   test:
     name: Test
@@ -689,6 +713,9 @@ jobs:
 
       - name: Run tests with coverage
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           go test -race -count=1 -timeout=900s -tags="${BUILD_TAGS}" \
             -covermode=atomic -coverprofile=coverage.out ./...
           COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | sed 's/%//')

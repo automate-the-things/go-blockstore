@@ -46,7 +46,7 @@ var ciTriggers = map[string]map[string][]string{
 	"workflow_dispatch": {},
 }
 
-// ciStop begins a step that prints names from the tree: from there on the host
+// ciStop begins a step that runs a tool over the tree: from there on the host
 // takes no line for a command, on either stream.
 var ciStop = []string{
 	"exec 2>&1",
@@ -60,20 +60,64 @@ var ciStopLines = ciStepIndent + strings.Join(ciStop, "\n"+ciStepIndent) + "\n"
 // ciStepIndent is the indent of the shell of a step.
 const ciStepIndent = "          "
 
-// ciPrints are the steps of lint that print names from the tree, each with the
-// command that does. ciSilent are the others, which need their own `::error::`.
+// ciResume hands the commands back to the host, for the step's own `::error::`.
+// The empty line ends one that the tool left half written.
+var ciResume = []string{"echo", `echo "::${token//[[:space:]]/}::"`}
+
+// ciResumeLines is ciResume as it stands in the workflow, in an `if`.
+var ciResumeLines = ciStepIndent + "  " + strings.Join(ciResume, "\n  "+ciStepIndent) + "\n"
+
+// ciOwn is a line that may follow ciResume: it runs no tool, and prints nothing
+// but its own words and the number of a signal.
+var ciOwn = regexp.MustCompile("^(?:fi|exit (?:[0-9]+|\"\\$rc\")|echo \"[^\"$`]*(?:\\$\\(\\(rc - 128\\)\\)[^\"$`]*)?\")$")
+
+// Every step of every job is in one of these. ciPrints are the steps, by job,
+// that run a tool over the tree, each with the tool: what it prints can hold any
+// name of the tree. ciSilent are the other steps with a shell, and ciActions the
+// actions, each with the reason why it does not begin with ciStop.
 var (
-	ciPrints = map[string]string{
-		"Guards":           "go",
-		"Check formatting": "gofmt",
-		"Vet":              "go",
-		"golangci-lint":    "golangci-lint",
-		"actionlint":       "actionlint",
+	ciPrints = map[string]map[string]string{
+		"lint": {
+			"Guards":           "go",
+			"Check formatting": "gofmt",
+			"Vet":              "go",
+			"golangci-lint":    "golangci-lint",
+			"actionlint":       "actionlint",
+		},
+		"build": {
+			"Build all packages":       "go",
+			"Build with no build tags": "go",
+		},
+		"security": {
+			"Run gosec":               "gosec",
+			"Run govulncheck":         "govulncheck",
+			"Verify module integrity": "go",
+		},
+		"test": {
+			"Run tests with coverage": "go",
+		},
 	}
-	ciSilent = map[string]string{
-		"Provide golangci-lint": "asks for a version, or installs a module that is not this one",
-		"Provide actionlint":    "asks for a version, or installs a module that is not this one",
-		"Install shellcheck":    "reads its own download, and nothing of the tree",
+	ciSilent = map[string]map[string]string{
+		"changes": {
+			"Is every changed file documentation?": "quotes each name and what git says, see `show`; the scenarios read its log",
+		},
+		"lint": {
+			"Provide golangci-lint": "asks for a version, or installs a module that is not this one",
+			"Provide actionlint":    "asks for a version, or installs a module that is not this one",
+			"Install shellcheck":    "reads its own download, and nothing of the tree",
+		},
+		"security": {
+			"Provide gosec":       "builds a module that is not this one, in a directory of its own, and asks for its version",
+			"Provide govulncheck": "asks for a version, or installs a module that is not this one",
+		},
+		"ci-gate": {
+			"Fail closed on any non-success": "has no tree, and prints the names of jobs and their results",
+		},
+	}
+	ciActions = map[string]string{
+		"actions/checkout":                  "no shell of this file; it fetches the tree and lists no file of it",
+		"actions/setup-go":                  "no shell of this file; it installs Go and prints its version",
+		"github/codeql-action/upload-sarif": "no shell of this file; it sends the one report that it is given",
 	}
 )
 
@@ -125,6 +169,7 @@ func TestCIWorkflowStructure(t *testing.T) {
 		job, step    string // where the text is, once; empty for anywhere
 		old, changed string
 		fine         bool
+		says         string // of the error, where another check could find the change too
 	}
 	changes := []change{
 		{name: "no pull request", old: pull},
@@ -215,12 +260,32 @@ func TestCIWorkflowStructure(t *testing.T) {
 			old: "    needs: changes\n", changed: "    needs: changesX\n",
 		})
 	}
-	for step := range ciPrints {
-		changes = append(changes, change{
-			name: step + " with live commands", job: "lint", step: "name: " + step + "\n",
-			old: ciStopLines,
-		})
+	for job, steps := range ciPrints {
+		for step := range steps {
+			changes = append(changes, change{
+				name: step + " with live commands", job: job, step: "name: " + step + "\n",
+				old: ciStopLines,
+			})
+		}
 	}
+	for _, job := range ciJobsAll {
+		const steps = "    steps:\n"
+		changes = append(changes,
+			change{name: "a step of " + job + " that is on no list", job: job, old: steps, changed: steps + "      - name: Names\n        run: git ls-files\n", says: "Names: does it print names from the tree?"},
+			change{name: "an action in " + job + " that is on no list", job: job, old: steps, changed: steps + "      - uses: a/b@v1\n", says: "a/b: does it print names from the tree?"})
+	}
+	for _, step := range []string{"Run gosec", "Run govulncheck"} {
+		where := "name: " + step + "\n"
+		changes = append(changes,
+			change{name: step + ", its own error while the commands are stopped", job: "security", step: where, old: ciResumeLines},
+			change{name: step + ", its own error after half a line", job: "security", step: where, old: ciStepIndent + "  echo\n"},
+			change{name: step + ", commands before the tool has ended", job: "security", step: where, old: ciStepIndent + "set +e\n", changed: ciResumeLines + ciStepIndent + "set +e\n"},
+			change{name: step + ", its own error with a name", job: "security", step: where, old: "KILLED by", changed: "KILLED in $(ls) by"})
+	}
+	changes = append(changes, change{
+		name: "a new error of a step while the commands are stopped", job: "test",
+		old: "            exit 1\n", changed: "            echo \"::error::too little coverage\"\n            exit 1\n",
+	})
 	for _, change := range changes {
 		t.Run(change.name, func(t *testing.T) {
 			t.Parallel()
@@ -230,6 +295,9 @@ func TestCIWorkflowStructure(t *testing.T) {
 			}
 			if !change.fine && err == nil {
 				t.Errorf("%q in place of %q goes unnoticed", change.changed, change.old)
+			}
+			if err != nil && !strings.Contains(err.Error(), change.says) {
+				t.Errorf("%q in place of %q: want %q in the error:\n%v", change.changed, change.old, change.says, err)
 			}
 		})
 	}
@@ -318,6 +386,9 @@ func checkCIStructure(source string) error {
 					step.child("with").scalar("persist-credentials") != "false") {
 					wrongf("%s keeps the token, want persist-credentials: false", step.path)
 				}
+				if err := checkCICommands(name, step); err != nil {
+					wrong = append(wrong, err)
+				}
 			}
 			if name == "changes" {
 				continue // its checkout may fail; the scenarios run its steps
@@ -358,20 +429,6 @@ func checkCIStructure(source string) error {
 		if got := steps[2].commands(); !slices.Equal(got, ciGuards) {
 			wrongf("%s runs %q, want %q", steps[2].path, got, ciGuards)
 		}
-		for _, step := range steps {
-			if !step.has("run") {
-				continue
-			}
-			name, commands := step.scalar("name"), step.commands()
-			_, prints := ciPrints[name]
-			_, silent := ciSilent[name]
-			if !prints && !silent {
-				wrongf("%s, %s: does it print names from the tree? See ciPrints", step.path, name)
-			}
-			if prints && !slices.Equal(commands[:min(len(ciStop), len(commands))], ciStop) {
-				wrongf("%s, %s, begins with %q, want %q", step.path, name, commands[0], ciStop)
-			}
-		}
 
 		// The branch rules require the check by this name.
 		gate := jobs.child("ci-gate")
@@ -405,6 +462,46 @@ func checkCIStructure(source string) error {
 		}
 	})
 	return errors.Join(append(wrong, err)...)
+}
+
+// checkCICommands says whether a name from the tree could reach the host as a
+// command in this step of a job, or whether an error of the step's own could not.
+func checkCICommands(job string, step *ciMap) error {
+	if step.has("uses") {
+		action, _, _ := strings.Cut(step.scalar("uses"), "@")
+		if _, known := ciActions[action]; !known {
+			return fmt.Errorf("%s uses %s: does it print names from the tree? See ciActions", step.path, action)
+		}
+		return nil
+	}
+	name, commands := step.scalar("name"), step.commands()
+	if _, prints := ciPrints[job][name]; !prints {
+		if _, silent := ciSilent[job][name]; !silent {
+			return fmt.Errorf("%s, %s: does it print names from the tree? See ciPrints", step.path, name)
+		}
+		return nil
+	}
+	if !slices.Equal(commands[:min(len(ciStop), len(commands))], ciStop) {
+		return fmt.Errorf("%s, %s, begins with %q, want %q", step.path, name, commands[0], ciStop)
+	}
+	// Once the host obeys again, it does so to the end: only lines of the step's
+	// own may follow, and until then it would not see one.
+	stopped := true
+	for i := len(ciStop); i < len(commands); i++ {
+		line := strings.TrimSpace(commands[i])
+		switch {
+		case stopped && line == ciResume[1]:
+			if strings.TrimSpace(commands[i-1]) != ciResume[0] {
+				return fmt.Errorf("%s, %s: no empty line before %q", step.path, name, line)
+			}
+			stopped = false
+		case stopped && (strings.Contains(line, "::") || strings.Contains(line, "##[")):
+			return fmt.Errorf("%s, %s: the host does not obey %q, the commands are stopped", step.path, name, line)
+		case !stopped && !ciOwn.MatchString(line):
+			return fmt.Errorf("%s, %s: %q runs while the host obeys what is printed", step.path, name, line)
+		}
+	}
+	return nil
 }
 
 // wiringError is a place where the workflow does not hold together, or uses
