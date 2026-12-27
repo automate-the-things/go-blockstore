@@ -2405,6 +2405,28 @@ func TestNewRequiresKeyProviderWhenEncrypted(t *testing.T) {
 	}
 }
 
+// TestNewReportsAnInvalidPropagationPolicyBeforeTheTable: a value that is no
+// policy is reported as that, also over a table that cannot report propagation.
+func TestNewReportsAnInvalidPropagationPolicyBeforeTheTable(t *testing.T) {
+	_, err := New(Options{
+		VolumeGroup:      "vg0",
+		Preflight:        PreflightOff,
+		LockDir:          t.TempDir(),
+		Runner:           newFakeRunner(),
+		MountPropagation: MountPropagationPolicy(2),
+		MountTable:       tableWithoutPropagation{},
+	})
+	if !errors.Is(err, common.ErrInvalidArgument) {
+		t.Fatalf("New = %v, want common.ErrInvalidArgument", err)
+	}
+	if !strings.Contains(err.Error(), "not one of") {
+		t.Errorf("the refusal does not say the value is invalid: %v", err)
+	}
+	if strings.Contains(err.Error(), "MountPropagationReader") {
+		t.Errorf("the refusal blames the table for an invalid value: %v", err)
+	}
+}
+
 func TestNewRejectsOutOfRangeCoWPercent(t *testing.T) {
 	for _, pct := range []int{-1, 101, 1000} {
 		_, err := New(Options{VolumeGroup: "vg0", SnapshotCoWPercent: pct, Runner: newFakeRunner()})
