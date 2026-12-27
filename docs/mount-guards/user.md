@@ -1,6 +1,6 @@
 # Mount guards: user guide
 
-> **Status: NORMATIVE** · Scope: mount-guards · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: mount-guards · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Mount guards catch faults that would otherwise stay silent: a mount the application
@@ -68,7 +68,7 @@ the data.
 
 ### Place the key file safely
 
-- Use an absolute path without `..`.
+- Use an absolute path without `..`, `//` or a slash at the end.
 - Keep the file outside every volume.
 - Keep it out of every directory you hand to an application.
 
@@ -93,8 +93,8 @@ This report is not available for replicated volumes.
 | What you see | Cause | What to do |
 |---|---|---|
 | Mount refused with `mount-not-propagated` | The directory is private | Follow the steps for your runtime above |
-| Mount refused with `indeterminate` | `/proc` cannot be read | Mount `/proc` in the storage container |
+| Mount refused with `indeterminate` | `/proc` cannot be read, another mount covers the target, or the request ended during the check | Mount `/proc` in the storage container, or remove the other mount. The refused mount can still be in place: look with `findmnt <target>`, and unmount it before you try again |
 | The mount succeeds, but the application sees an empty directory | The check is off, or the application container has the wrong setting | Set `mount_propagation` to `shared`, then check the application's setting |
 | Attach or mount refused: the key file is inside a path handed to the workload | The application could read the key | Move the key file to another place, then change the setting |
-| Attach refused: the key file cannot be resolved | The path is relative, contains `..`, or a directory is not readable | Use a clean absolute path |
+| Attach or mount refused: the key file cannot be resolved | The path is relative, contains `..` or `//`, ends with a slash, or a directory or `/proc` is not readable | Use a clean absolute path, and check that the service can read the directories and `/proc` |
 | `orphaned dm-crypt mappings` always says `NOT CHECKED` | Expected. They are reported and never removed | Nothing |
