@@ -88,7 +88,10 @@ func validateFSType(fsType string) error {
 		return nil
 	}
 	if _, ok := mkfsBinaries[fsType]; !ok {
-		return fmt.Errorf("%w: filesystem type %q is not supported; permitted: %s", common.ErrInvalidArgument, fsType, strings.Join(sortedFSTypes(), ", "))
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: fmt.Sprintf("filesystem type %q is not supported; permitted: %s", fsType, strings.Join(sortedFSTypes(), ", ")),
+		}
 	}
 	return nil
 }
