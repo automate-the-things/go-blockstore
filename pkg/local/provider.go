@@ -393,7 +393,7 @@ func New(opts Options) (*Provider, error) {
 	}
 
 	// Requiring propagation over a table that cannot report it is refused at startup.
-	if opts.MountPropagation == MountPropagationShared && mountTable != nil {
+	if opts.MountPropagation == MountPropagationShared {
 		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
 			return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
 				common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
