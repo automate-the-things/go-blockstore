@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -122,15 +121,17 @@ func (l lvInfo) luksHeaderFromTags() (headerBytes int64, tagged bool, err error)
 		raw := strings.TrimPrefix(found[0], encryptedTagPrefix)
 		size, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if parseErr != nil {
-			return 0, true, fmt.Errorf("tag %q does not record a number", found[0])
+			return 0, true, &TagError{Tags: found, Reason: "does not record a number"}
 		}
 		if size <= 0 {
-			return 0, true, fmt.Errorf("tag %q records a header of %d bytes", found[0], size)
+			return 0, true, &TagError{
+				Tags:   found,
+				Reason: "records a header of " + strconv.FormatInt(size, 10) + " bytes",
+			}
 		}
 		return size, true, nil
 	default:
-		return 0, true, fmt.Errorf("the volume carries %d disagreeing header tags: %s",
-			len(found), strings.Join(found, ", "))
+		return 0, true, &TagError{Tags: found, Reason: "disagreeing header tags"}
 	}
 }
 
@@ -190,12 +191,12 @@ func (p *Provider) listLVs(ctx context.Context) ([]lvInfo, error) {
 		p.volumeGroup,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("go-blockstore/local: listing logical volumes in %q: %w", p.volumeGroup, err)
+		return nil, &LVMError{Op: opList, Ref: p.volumeGroup, Err: err}
 	}
 
 	var report lvsReport
 	if err := json.Unmarshal(out, &report); err != nil {
-		return nil, fmt.Errorf("go-blockstore/local: parsing lvs report: %w", err)
+		return nil, &LVMReportError{Tool: toolLVS, Ref: p.volumeGroup, Err: err}
 	}
 
 	var infos []lvInfo
@@ -215,8 +216,7 @@ func (p *Provider) listLVs(ctx context.Context) ([]lvInfo, error) {
 
 			size, err := parseLVNumber(lv.Size)
 			if err != nil {
-				return nil, fmt.Errorf("go-blockstore/local: lvs reported lv_size %q for %s/%s: %w",
-					lv.Size, p.volumeGroup, lv.Name, err)
+				return nil, reportedLV(fieldSize, lv.Size, p.lvRef(lv.Name), err)
 			}
 			info.SizeBytes = int64(size)
 
@@ -224,30 +224,25 @@ func (p *Provider) listLVs(ctx context.Context) ([]lvInfo, error) {
 			if raw := strings.TrimSpace(lv.DataPercent); raw != "" {
 				pct, pctErr := parseLVNumber(raw)
 				if pctErr != nil {
-					return nil, fmt.Errorf("go-blockstore/local: lvs reported data_percent %q for %s/%s: %w",
-						lv.DataPercent, p.volumeGroup, lv.Name, pctErr)
+					return nil, reportedLV(fieldDataPercent, lv.DataPercent, p.lvRef(lv.Name), pctErr)
 				}
 				if pct > 100 {
-					return nil, fmt.Errorf("go-blockstore/local: lvs reported data_percent %q for %s/%s: above 100",
-						lv.DataPercent, p.volumeGroup, lv.Name)
+					return nil, reportedLV(fieldDataPercent, lv.DataPercent, p.lvRef(lv.Name), errPercentTooLarge)
 				}
 				info.DataPercent = pct
 			} else if info.isSnapshot() && info.active() {
-				return nil, fmt.Errorf("go-blockstore/local: lvs reported no data_percent for active snapshot %s/%s",
-					p.volumeGroup, lv.Name)
+				return nil, &LVMReportError{Tool: toolLVS, Field: fieldDataPercent, Ref: p.lvRef(lv.Name)}
 			}
 
 			// origin_size is required on a snapshot and ignored elsewhere.
 			if raw := strings.TrimSpace(lv.OriginSize); raw != "" {
 				originSize, sizeErr := parseLVNumber(raw)
 				if sizeErr != nil {
-					return nil, fmt.Errorf("go-blockstore/local: lvs reported origin_size %q for %s/%s: %w",
-						lv.OriginSize, p.volumeGroup, lv.Name, sizeErr)
+					return nil, reportedLV(fieldOriginSize, lv.OriginSize, p.lvRef(lv.Name), sizeErr)
 				}
 				info.OriginSizeBytes = int64(originSize)
 			} else if info.isSnapshot() {
-				return nil, fmt.Errorf("go-blockstore/local: lvs reported no origin_size for snapshot %s/%s",
-					p.volumeGroup, lv.Name)
+				return nil, &LVMReportError{Tool: toolLVS, Field: fieldOriginSize, Ref: p.lvRef(lv.Name)}
 			}
 
 			infos = append(infos, info)
@@ -263,20 +258,20 @@ const maxInt64Float = float64(math.MaxInt64)
 func parseLVNumber(raw string) (float64, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return 0, fmt.Errorf("value is empty")
+		return 0, errNumberEmpty
 	}
 	v, err := strconv.ParseFloat(trimmed, 64)
 	if err != nil {
-		return 0, fmt.Errorf("not a number")
+		return 0, errNumberMalformed
 	}
 	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("not finite")
+		return 0, errNumberNotFinite
 	}
 	if v < 0 {
-		return 0, fmt.Errorf("negative")
+		return 0, errNumberNegative
 	}
 	if v >= maxInt64Float {
-		return 0, fmt.Errorf("too large to represent as a byte count")
+		return 0, errNumberTooLarge
 	}
 	return v, nil
 }
@@ -300,12 +295,12 @@ func (p *Provider) extentSize(ctx context.Context) (int64, error) {
 		p.volumeGroup,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("go-blockstore/local: reading extent size of %q: %w", p.volumeGroup, err)
+		return 0, &LVMError{Op: opExtentSize, Ref: p.volumeGroup, Err: err}
 	}
 
 	var report vgsReport
 	if err := json.Unmarshal(out, &report); err != nil {
-		return 0, fmt.Errorf("go-blockstore/local: parsing vgs report: %w", err)
+		return 0, &LVMReportError{Tool: toolVGS, Ref: p.volumeGroup, Err: err}
 	}
 	for _, r := range report.Report {
 		for _, vg := range r.VG {
@@ -315,7 +310,7 @@ func (p *Provider) extentSize(ctx context.Context) (int64, error) {
 			}
 		}
 	}
-	return 0, fmt.Errorf("go-blockstore/local: vgs reported no extent size for %q", p.volumeGroup)
+	return 0, &LVMReportError{Tool: toolVGS, Field: fieldExtentSize, Ref: p.volumeGroup}
 }
 
 // maxRoundableBytes is the largest byte count roundUpToExtent can take for a
@@ -378,7 +373,7 @@ func (p *Provider) lvRef(name string) string {
 // activate makes an LV's device node available; --yes answers lvchange's snapshot prompt.
 func (p *Provider) activate(ctx context.Context, name string) error {
 	if _, err := p.runner.Run(ctx, nil, "lvchange", "--activate", "y", "--yes", p.lvRef(name)); err != nil {
-		return fmt.Errorf("go-blockstore/local: activating %s: %w", p.lvRef(name), err)
+		return &LVMError{Op: opActivate, Ref: p.lvRef(name), Err: err}
 	}
 	return nil
 }
@@ -386,7 +381,7 @@ func (p *Provider) activate(ctx context.Context, name string) error {
 // deactivate withdraws a logical volume's device node.
 func (p *Provider) deactivate(ctx context.Context, name string) error {
 	if _, err := p.runner.Run(ctx, nil, "lvchange", "--activate", "n", "--yes", p.lvRef(name)); err != nil {
-		return fmt.Errorf("go-blockstore/local: deactivating %s: %w", p.lvRef(name), err)
+		return &LVMError{Op: opDeactivate, Ref: p.lvRef(name), Err: err}
 	}
 	return nil
 }
@@ -397,7 +392,7 @@ var autoActivationOff = []string{"--setautoactivation", "n"}
 // addTag records a tag on an LV; adding an existing tag is a no-op.
 func (p *Provider) addTag(ctx context.Context, name, tag string) error {
 	if _, err := p.runner.Run(ctx, nil, "lvchange", "--addtag", tag, p.lvRef(name)); err != nil {
-		return fmt.Errorf("go-blockstore/local: tagging %s with %q: %w", p.lvRef(name), tag, err)
+		return &LVMError{Op: opTag, Ref: p.lvRef(name), Tags: []string{tag}, Err: err}
 	}
 	return nil
 }
@@ -411,8 +406,7 @@ func (p *Provider) deleteHeaderTags(ctx context.Context, name string, tags []str
 	args = append(args, p.lvRef(name))
 
 	if _, err := p.runner.Run(ctx, nil, "lvchange", args...); err != nil {
-		return fmt.Errorf("go-blockstore/local: removing %s from %s: %w",
-			strings.Join(tags, ", "), p.lvRef(name), err)
+		return &LVMError{Op: opUntag, Ref: p.lvRef(name), Tags: tags, Err: err}
 	}
 	return nil
 }
@@ -430,7 +424,7 @@ func (p *Provider) retagLUKSHeader(ctx context.Context, name string, stale []str
 	args = append(args, "--addtag", want, p.lvRef(name))
 
 	if _, err := p.runner.Run(ctx, nil, "lvchange", args...); err != nil {
-		return fmt.Errorf("go-blockstore/local: recording %q on %s: %w", want, p.lvRef(name), err)
+		return &LVMError{Op: opRetag, Ref: p.lvRef(name), Tags: []string{want}, Err: err}
 	}
 	return nil
 }
@@ -445,7 +439,7 @@ func (p *Provider) createLV(ctx context.Context, name string, sizeBytes int64) e
 	args = append(args, p.volumeGroup)
 
 	if _, err := p.runner.Run(ctx, nil, "lvcreate", args...); err != nil {
-		return fmt.Errorf("go-blockstore/local: creating %s: %w", p.lvRef(name), err)
+		return &LVMError{Op: opCreate, Ref: p.lvRef(name), Err: err}
 	}
 	return nil
 }
@@ -453,7 +447,7 @@ func (p *Provider) createLV(ctx context.Context, name string, sizeBytes int64) e
 // removeLV destroys a logical volume.
 func (p *Provider) removeLV(ctx context.Context, name string) error {
 	if _, err := p.runner.Run(ctx, nil, "lvremove", "--force", p.lvRef(name)); err != nil {
-		return fmt.Errorf("go-blockstore/local: removing %s: %w", p.lvRef(name), err)
+		return &LVMError{Op: opRemove, Ref: p.lvRef(name), Err: err}
 	}
 	return nil
 }
@@ -468,7 +462,7 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 		if exitErr, ok := asExitError(err); ok && exitErr.Code == blkidNoSignature {
 			return "", nil
 		}
-		return "", fmt.Errorf("go-blockstore/local: probing %s: %w", device, err)
+		return "", &LVMError{Op: opProbe, Ref: device, Err: err}
 	}
 	// A zero exit must carry a TYPE; output without one is an error, not a raw device.
 	var types []string
@@ -482,10 +476,9 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 	case 1:
 		return types[0], nil
 	case 0:
-		return "", fmt.Errorf("go-blockstore/local: blkid identified %s but reported no TYPE", device)
+		return "", &LVMReportError{Tool: toolBlkid, Field: fieldType, Ref: device}
 	default:
-		return "", fmt.Errorf("go-blockstore/local: blkid reported %d TYPE values for %s: %s",
-			len(types), device, strings.Join(types, ", "))
+		return "", &LVMReportError{Tool: toolBlkid, Field: fieldType, Values: types, Ref: device}
 	}
 }
 
