@@ -715,32 +715,50 @@ func (p custodyPackage) isEnclave(t types.Type) bool {
 }
 
 // canBe reports whether t is want, or can be for some type arguments: a generic function
-// is judged once, and not for each of its instances.
+// is judged once, and not for each of its instances. Each type parameter stands for one
+// type in the whole of t.
 func canBe(t, want types.Type) bool {
+	return bindings{}.canBe(t, want)
+}
+
+// bindings holds, for one comparison, the type each type parameter met so far was
+// taken to be. A type parameter is one type wherever it occurs, so its second
+// occurrence must meet the type its first one did. Only a type parameter that was
+// accepted is bound, and each comparison starts with none.
+type bindings map[*types.TypeParam]types.Type
+
+func (b bindings) canBe(t, want types.Type) bool {
 	t, want = types.Unalias(t), types.Unalias(want)
 	switch t := t.(type) {
 	case *types.TypeParam:
+		if bound, ok := b[t]; ok {
+			return types.Identical(bound, want)
+		}
 		constraint, ok := t.Constraint().Underlying().(*types.Interface)
 		// With another type parameter in it, the constraint has no answer of its own.
-		return !ok || mentionsTypeParam(t.Constraint()) || types.Satisfies(want, constraint)
+		if ok && !mentionsTypeParam(t.Constraint()) && !types.Satisfies(want, constraint) {
+			return false
+		}
+		b[t] = want
+		return true
 	case *types.Slice:
 		want, ok := want.(*types.Slice)
-		return ok && canBe(t.Elem(), want.Elem())
+		return ok && b.canBe(t.Elem(), want.Elem())
 	case *types.Signature:
 		want, ok := want.(*types.Signature)
 		return ok && t.Variadic() == want.Variadic() &&
-			canAllBe(t.Params(), want.Params()) && canAllBe(t.Results(), want.Results())
+			b.canAllBe(t.Params(), want.Params()) && b.canAllBe(t.Results(), want.Results())
 	}
 	return types.Identical(t, want)
 }
 
 // canAllBe is canBe for each of a signature's parameters or results.
-func canAllBe(t, want *types.Tuple) bool {
+func (b bindings) canAllBe(t, want *types.Tuple) bool {
 	if t.Len() != want.Len() {
 		return false
 	}
 	for i := range t.Len() {
-		if !canBe(t.At(i).Type(), want.At(i).Type()) {
+		if !b.canBe(t.At(i).Type(), want.At(i).Type()) {
 			return false
 		}
 	}
