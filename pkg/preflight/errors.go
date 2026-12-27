@@ -304,8 +304,6 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityMount, CausePrivilegeOrPolicy}: "mount(2) was refused with EPERM, which means EITHER that CAP_SYS_ADMIN is absent OR that a seccomp filter denies the syscall — the kernel returns the same errno for both, and the capability could not be demonstrated here because the device-mapper control node used to witness it is not reachable. CHECK BOTH: grant CAP_SYS_ADMIN to the storage component (docker: --cap-add SYS_ADMIN) and confirm the seccomp profile permits mount. " + neverPrivileged,
 
-	{CapabilityMountPropagation, CauseMountNotPropagated}: mountPropagationRemedy,
-
 	{CapabilityMountPropagation, CauseIndeterminate}: "The propagation of the mount could not be established, which is reported as a failure rather than assumed to be fine: " +
 		"this check reads /proc/self/mountinfo, and a container that does not have /proc mounted, or has it mounted with hidepid restrictions, cannot answer the question at all. " +
 		"Mount /proc in the storage component. A guard that passed here would be reporting a handoff it never verified, which is the failure it exists to prevent.",
