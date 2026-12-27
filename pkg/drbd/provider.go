@@ -491,35 +491,56 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		return common.Volume{}, err
 	}
 	if spec.SizeBytes <= 0 {
-		return common.Volume{}, fmt.Errorf("%w: size must be positive, got %d", common.ErrInvalidArgument, spec.SizeBytes)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "size",
+			Reason: fmt.Sprintf("size must be positive, got %d", spec.SizeBytes),
+		}
 	}
 	// Refuse sizes whose header and metadata additions would overflow int64.
 	if limit := maxDataBytes(0, p.cfg.Encrypted); spec.SizeBytes > limit {
-		return common.Volume{}, fmt.Errorf("%w: size %d exceeds the largest usable capacity this provider can back, %d (a larger request overflows the backing size once DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added)",
-			common.ErrInvalidArgument, spec.SizeBytes, limit)
+		return common.Volume{}, &common.ArgumentError{
+			Name: "size",
+			Reason: fmt.Sprintf("size %d exceeds the largest usable capacity this provider can back, %d (a larger request overflows the backing size once DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added)",
+				spec.SizeBytes, limit),
+		}
 	}
 	if err := validateFSType(spec.FSType); err != nil {
 		return common.Volume{}, err
 	}
 	// This provider has no storage classes, so a requested class is ErrUnsupported.
 	if spec.StorageClass != "" {
-		return common.Volume{}, fmt.Errorf("%w: the drbd provider has no storage classes; volume group %q backs every volume, and StorageClass %q cannot be honored",
-			common.ErrUnsupported, p.cfg.VG, spec.StorageClass)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("the drbd provider has no storage classes; volume group %q backs every volume, and StorageClass %q cannot be honored",
+				p.cfg.VG, spec.StorageClass),
+			Kind: common.ErrUnsupported,
+		}
 	}
 	// A restore carries the snapshot's filesystem, so FSType must be empty.
 	if spec.SourceSnapshotID != "" && spec.FSType != "" {
-		return common.Volume{}, fmt.Errorf("%w: FSType %q cannot be applied to a restore from %q; the restored volume carries the snapshot's filesystem",
-			common.ErrInvalidArgument, spec.FSType, spec.SourceSnapshotID)
+		return common.Volume{}, &common.ArgumentError{
+			Name: "filesystem type",
+			Reason: fmt.Sprintf("FSType %q cannot be applied to a restore from %q; the restored volume carries the snapshot's filesystem",
+				spec.FSType, spec.SourceSnapshotID),
+		}
 	}
 	// The natural count is two: 0 means two, negative is ErrInvalidArgument, any other count ErrUnsupported.
 	switch {
 	case spec.Replicas < 0:
-		return common.Volume{}, fmt.Errorf("%w: replicas must not be negative, got %d", common.ErrInvalidArgument, spec.Replicas)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "replicas",
+			Reason: fmt.Sprintf("replicas must not be negative, got %d", spec.Replicas),
+		}
 	case spec.Replicas == 0 || spec.Replicas == drbdReplicas:
 		// Unspecified, or exactly what this provider is for.
 	default:
-		return common.Volume{}, fmt.Errorf("%w: the drbd provider replicates across exactly %d nodes, %d requested",
-			common.ErrUnsupported, drbdReplicas, spec.Replicas)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("the drbd provider replicates across exactly %d nodes, %d requested", drbdReplicas, spec.Replicas),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 
 	p.mu.Lock()
@@ -530,10 +551,19 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 	// over the first one's reserved minor and port. Delete clears it.
 	if existing, err := p.readMeta(spec.Name); err == nil {
 		if existing.Incomplete {
-			return common.Volume{}, fmt.Errorf("volume %q was left half-provisioned by an earlier attempt; delete it first: %w",
-				spec.Name, common.ErrAlreadyExists)
+			return common.Volume{}, &VolumeError{
+				Op:     opProvision,
+				Volume: spec.Name,
+				Reason: fmt.Sprintf("volume %q was left half-provisioned by an earlier attempt; delete it first", spec.Name),
+				Err:    common.ErrAlreadyExists,
+			}
 		}
-		return common.Volume{}, fmt.Errorf("volume %q: %w", spec.Name, common.ErrAlreadyExists)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("volume %q", spec.Name),
+			Err:    common.ErrAlreadyExists,
+		}
 	} else if !errors.Is(err, common.ErrNotFound) {
 		return common.Volume{}, err
 	}
@@ -544,7 +574,12 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 	}
 	minor, port, err := p.resolveMinorAndPort(&spec, existing)
 	if err != nil {
-		return common.Volume{}, fmt.Errorf("volume %q: %w", spec.Name, err)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("volume %q", spec.Name),
+			Err:    err,
+		}
 	}
 
 	// Resolve the restore source before anything is created, so a bad snapshot
