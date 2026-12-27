@@ -307,7 +307,10 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 	for k := range settings {
 		if _, ok := known[k]; !ok {
-			return Config{}, fmt.Errorf("%w: unknown setting %q (known: %s)", common.ErrInvalidArgument, k, sortedKeys(known))
+			return Config{}, &common.ArgumentError{
+				Name:   k,
+				Reason: fmt.Sprintf("unknown setting %q (known: %s)", k, sortedKeys(known)),
+			}
 		}
 	}
 
@@ -340,7 +343,11 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	if v := settings[SettingNodeName]; v != "" {
 		cfg.NodeName = v
 	} else if cfg.NodeName, err = os.Hostname(); err != nil {
-		return Config{}, fmt.Errorf("%w: %s not given and the local hostname is unavailable: %w", common.ErrInvalidArgument, SettingNodeName, err)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingNodeName,
+			Reason: fmt.Sprintf("%s not given and the local hostname is unavailable", SettingNodeName),
+			Err:    err,
+		}
 	}
 	if hostErr := validateHostname(SettingNodeName, cfg.NodeName); hostErr != nil {
 		return Config{}, hostErr
@@ -353,7 +360,10 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, hostErr
 	}
 	if cfg.PeerNode == cfg.NodeName {
-		return Config{}, fmt.Errorf("%w: %s %q is the local node: a resource needs two distinct hosts", common.ErrInvalidArgument, SettingPeerNode, cfg.PeerNode)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingPeerNode,
+			Reason: fmt.Sprintf("%s %q is the local node: a resource needs two distinct hosts", SettingPeerNode, cfg.PeerNode),
+		}
 	}
 
 	if cfg.NodeAddress, err = requiredIP(settings, SettingNodeAddress); err != nil {
@@ -363,12 +373,18 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.NodeAddress.Equal(cfg.PeerAddress) {
-		return Config{}, fmt.Errorf("%w: %s and %s are the same address %s", common.ErrInvalidArgument, SettingNodeAddress, SettingPeerAddress, cfg.NodeAddress)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingNodeAddress,
+			Reason: fmt.Sprintf("%s and %s are the same address %s", SettingNodeAddress, SettingPeerAddress, cfg.NodeAddress),
+		}
 	}
 	// A resource writes both addresses into one config file, and DRBD cannot
 	// span address families within a connection.
 	if (cfg.NodeAddress.To4() == nil) != (cfg.PeerAddress.To4() == nil) {
-		return Config{}, fmt.Errorf("%w: %s and %s must be the same address family", common.ErrInvalidArgument, SettingNodeAddress, SettingPeerAddress)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingNodeAddress,
+			Reason: fmt.Sprintf("%s and %s must be the same address family", SettingNodeAddress, SettingPeerAddress),
+		}
 	}
 
 	if cfg.NodeID, cfg.PeerNodeID, err = resolveNodeIDs(settings, cfg.NodeName, cfg.PeerNode); err != nil {
@@ -397,16 +413,20 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	if raw, ok := settings[SettingPreflight]; ok && raw != "" {
 		mode, known := preflight.ParseMode(raw)
 		if !known {
-			return Config{}, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", "))
+			return Config{}, &common.ArgumentError{
+				Name:   SettingPreflight,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", ")),
+			}
 		}
 		cfg.Preflight = mode
 	}
 	if raw, ok := settings[SettingMountPropagation]; ok && raw != "" {
 		policy, known := mountguard.Parse(raw)
 		if !known {
-			return Config{}, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingMountPropagation, raw, strings.Join(mountguard.Spellings(), ", "))
+			return Config{}, &common.ArgumentError{
+				Name:   SettingMountPropagation,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingMountPropagation, raw, strings.Join(mountguard.Spellings(), ", ")),
+			}
 		}
 		cfg.MountPropagation = policy
 	}
@@ -425,15 +445,19 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 	// One file cannot hold both secrets: the replication secret is shared with the peer.
 	if cfg.LUKSKeyFile != "" && cfg.LUKSKeyFile == cfg.ReplicationSecretFile {
-		return Config{}, fmt.Errorf("%w: %s and %s name the same file %q: the peer-authentication secret must not also be the volume passphrase",
-			common.ErrInvalidArgument, SettingLUKSKeyFile, SettingReplicationSecretFile, cfg.LUKSKeyFile)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingLUKSKeyFile,
+			Reason: fmt.Sprintf("%s and %s name the same file %q: the peer-authentication secret must not also be the volume passphrase", SettingLUKSKeyFile, SettingReplicationSecretFile, cfg.LUKSKeyFile),
+		}
 	}
 	// Setting both says two contradictory things about the same resource. The
 	// secret would win, since it is what gets written, so the override would be
 	// a line in a config file asserting something untrue about the deployment.
 	if cfg.ReplicationSecretFile != "" && cfg.AllowUnauthenticatedPeers {
-		return Config{}, fmt.Errorf("%w: %s and %s contradict each other; remove one",
-			common.ErrInvalidArgument, SettingReplicationSecretFile, SettingAllowUnauthenticatedPeers)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingReplicationSecretFile,
+			Reason: fmt.Sprintf("%s and %s contradict each other; remove one", SettingReplicationSecretFile, SettingAllowUnauthenticatedPeers),
+		}
 	}
 
 	return cfg, nil
