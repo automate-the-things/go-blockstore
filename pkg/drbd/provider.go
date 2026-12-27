@@ -1754,7 +1754,12 @@ func (p *Provider) wipe(ctx context.Context, lv string, wasActive bool) error {
 		}
 	}
 	if err := p.blockDevices.ZeroOut(ctx, p.lvPath(lv), 0); err != nil {
-		wipeErr := fmt.Errorf("wiping %s before deleting it: %w", p.lvRef(lv), err)
+		wipeErr := &VolumeError{
+			Op:     opDelete,
+			Volume: lv,
+			Reason: "wiping " + p.lvRef(lv) + " before deleting it",
+			Err:    err,
+		}
 		if wasActive {
 			return wipeErr
 		}
