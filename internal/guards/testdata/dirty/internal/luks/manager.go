@@ -69,13 +69,13 @@ func FileKeyProvider(scope, keyPath string) func(context.Context, string) (encla
 	}
 }
 
-// lentKey stands in for the real one: it forwards the borrow of the enclave it
-// embeds, and that one call is in a window.
+// lentKey stands in for the real one, and its WithBytes is in a window. But the window
+// only forwards: the method may pass its own callback, unchanged, to the WithBytes of
+// the ByteAccess it embeds. Neither of its two declarations does. lentkey_linux.go
+// passes a callback of its own, and lentkey_windows.go assigns to its parameter first.
+// Each file is built for one of the configurations the scan checks, so both are met,
+// and each has the method once.
 type lentKey struct{ enclave.ByteAccess }
-
-func (k lentKey) WithBytes(fn func([]byte) error) error {
-	return k.ByteAccess.WithBytes(fn)
-}
 
 // nestedKey has no WithBytes of its own and gets lentKey's.
 type nestedKey struct{ lentKey }

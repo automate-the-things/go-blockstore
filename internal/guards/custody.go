@@ -99,15 +99,20 @@ type borrowWindow struct {
 	// Why is the reason it borrows, for the reader of this table and for the
 	// finding a call outside every window produces.
 	Why string
+
+	// Forwards limits the window to one kind of borrow: Func is a method that passes
+	// its own function parameter, unchanged, to the WithBytes of the ByteAccess its
+	// receiver embeds. Any other borrow in it is a finding. See forwards.
+	Forwards bool
 }
 
-// borrowWindows lists every function allowed to call WithBytes, with FileKeyProvider as the anchor; (*Manager).withKey is deliberately absent.
+// borrowWindows lists every function allowed to call WithBytes, with FileKeyProvider as the anchor; (*Manager).withKey is deliberately absent. lentKey.WithBytes may only forward.
 var borrowWindows = []borrowWindow{
-	{luksDir, "FileKeyProvider", "a fill borrow: the key file's bytes go from the descriptor into locked pages"},
-	{luksDir, "StaticKeyProvider", "a clone borrow: locked pages are copied into a fresh enclave's locked pages"},
-	{luksDir, "lentKey.WithBytes", "a forwarded borrow: go-luks2's own callback is passed on unopened, and only the error that comes back is looked at"},
-	{"pkg/drbd", "FileSecretProvider", "a fill borrow: the replication secret file's bytes go into locked pages"},
-	{"pkg/drbd", "(*Provider).writeSharedSecret", "the replication secret's read-out window: validated in place and written to the resource file's descriptor"},
+	{luksDir, "FileKeyProvider", "a fill borrow: the key file's bytes go from the descriptor into locked pages", false},
+	{luksDir, "StaticKeyProvider", "a clone borrow: locked pages are copied into a fresh enclave's locked pages", false},
+	{luksDir, "lentKey.WithBytes", "a forwarded borrow: go-luks2's own callback is passed on unopened, and only the error that comes back is looked at", true},
+	{"pkg/drbd", "FileSecretProvider", "a fill borrow: the replication secret file's bytes go into locked pages", false},
+	{"pkg/drbd", "(*Provider).writeSharedSecret", "the replication secret's read-out window: validated in place and written to the resource file's descriptor", false},
 }
 
 // anchorWindow is the borrow window whose presence proves the scanner is
@@ -167,7 +172,11 @@ var custodyBuildConfigs = []struct {
 //     and the table says what each function does: the providers fill and clone
 //     enclaves with the method (the clone borrows from both), lentKey forwards
 //     go-luks2's borrow without seeing the bytes, and pkg/drbd's replication
-//     secret has its own read-out window. Nothing calls lentKey's own WithBytes
+//     secret has its own read-out window. lentKey's window forwards and does
+//     nothing else: its one allowed borrow passes the method's own callback,
+//     unchanged, to the WithBytes of the ByteAccess it embeds. A closure, another
+//     function value, a parameter that is assigned to or whose address is taken,
+//     another enclave and a method value are findings there too. Nothing calls lentKey's own WithBytes
 //     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
@@ -496,6 +505,8 @@ type custodyPackage struct {
 	enclave  *types.Named
 	anchor   *custodyAnchor
 	evidence *custodyEvidence
+	// decl is the top-level function being scanned, or nil outside one.
+	decl *ast.FuncDecl
 }
 
 // file reports every custody finding in one file.
@@ -535,6 +546,7 @@ func (p custodyPackage) line(pos token.Pos) int {
 func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 	var findings []Finding
 	name := funcDeclName(decl)
+	p.decl = decl
 
 	// The anchor's whereabouts, for the count at the end of the scan.
 	if p.dir == anchorWindow.Dir && name == anchorWindow.Func {
@@ -568,7 +580,11 @@ func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 // or in a declaration outside one, and does rule 1's bookkeeping.
 func (p custodyPackage) methodUses(rel string, within ast.Node, enclosing string) []Finding {
 	var findings []Finding
+	calls := map[ast.Expr]*ast.CallExpr{} // by the function called; a call is met before it
 	ast.Inspect(within, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			calls[ast.Unparen(call.Fun)] = call
+		}
 		sel, ok := node.(*ast.SelectorExpr)
 		if !ok {
 			return true
@@ -578,17 +594,18 @@ func (p custodyPackage) methodUses(rel string, within ast.Node, enclosing string
 			return true
 		}
 		if fn, ok := selection.Obj().(*types.Func); ok {
-			findings = append(findings, p.methodUse(rel, sel, fn, enclosing)...)
+			findings = append(findings, p.methodUse(rel, sel, calls[sel], fn, enclosing)...)
 		}
 		return true
 	})
 	return findings
 }
 
-// methodUse applies rules 1 and 2 to one method selection, called or not.
-func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, fn *types.Func, enclosing string) []Finding {
+// methodUse applies rules 1 and 2 to one method selection, called or not: call is
+// the call of it, or nil.
+func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, call *ast.CallExpr, fn *types.Func, enclosing string) []Finding {
 	if p.borrows(fn) {
-		return p.borrow(rel, sel, fn, enclosing)
+		return p.borrow(rel, sel, call, fn, enclosing)
 	}
 
 	recv := receiverNamed(fn)
@@ -776,8 +793,8 @@ func byteAccessOf(pkgs []*types.Package) (*types.Named, error) {
 }
 
 // borrow records one WithBytes site and reports it if it is outside every
-// named window.
-func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, fn *types.Func, enclosing string) []Finding {
+// named window, or in a forwarding window and no forward.
+func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.CallExpr, fn *types.Func, enclosing string) []Finding {
 	site := fmt.Sprintf("%s:%d:%d", rel, p.line(sel.Sel.Pos()), p.fset.Position(sel.Sel.Pos()).Column)
 	if p.anchor.seen == nil {
 		p.anchor.seen = map[string]struct{}{}
@@ -796,6 +813,14 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, fn *types.Func
 		if window == anchorWindow {
 			p.anchor.count++
 		}
+		if window.Forwards && !p.forwards(sel, call) {
+			return []Finding{{
+				File: rel, Line: p.line(sel.Sel.Pos()),
+				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s). "+
+					"This borrow hands the bytes to another function, through another value or from another enclave, and that function can read them.",
+					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
+			}}
+		}
 		return nil
 	}
 
@@ -813,6 +838,67 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, fn *types.Func
 			"route the operation through luks.Manager, which borrows for you — or, if this really is a new place the model must expose bytes, add it to borrowWindows with its reason.",
 			method, p.dir, enclosing, strings.Join(allowed, ", ")),
 	}}
+}
+
+// forwards reports whether call, the call of the borrow sel in the method p.decl, passes
+// that method's own function parameter to the WithBytes of the ByteAccess its receiver
+// embeds, and the method assigns nothing to that parameter and takes no address of it.
+func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
+	decl := p.decl
+	if call == nil || len(call.Args) != 1 || decl == nil || decl.Recv == nil ||
+		len(decl.Recv.List) != 1 || len(decl.Recv.List[0].Names) != 1 {
+		return false
+	}
+	field, ok := ast.Unparen(sel.X).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	recv, ok := ast.Unparen(field.X).(*ast.Ident)
+	own := p.info.Defs[decl.Recv.List[0].Names[0]]
+	if !ok || own == nil || p.info.Uses[recv] != own {
+		return false
+	}
+	embedded, ok := p.info.Selections[field]
+	if !ok || embedded.Kind() != types.FieldVal || len(embedded.Index()) != 1 {
+		return false
+	}
+	if v, ok := embedded.Obj().(*types.Var); !ok || !v.Embedded() || !types.Identical(v.Type(), p.enclave) {
+		return false
+	}
+
+	arg, ok := ast.Unparen(call.Args[0]).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	param := p.info.Uses[arg]
+	isParam := false
+	for _, field := range decl.Type.Params.List {
+		for _, name := range field.Names {
+			isParam = isParam || param != nil && p.info.Defs[name] == param
+		}
+	}
+	return isParam && !p.changes(decl.Body, param)
+}
+
+// changes reports whether body assigns to v, or takes its address, anywhere.
+func (p custodyPackage) changes(body ast.Node, v types.Object) bool {
+	is := func(expr ast.Expr) bool {
+		id, ok := ast.Unparen(expr).(*ast.Ident)
+		return ok && (p.info.Uses[id] == v || p.info.Defs[id] == v)
+	}
+	changed := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.AssignStmt:
+			changed = changed || slices.ContainsFunc(node.Lhs, is)
+		case *ast.RangeStmt:
+			changed = changed || node.Tok == token.ASSIGN && (node.Key != nil && is(node.Key) || node.Value != nil && is(node.Value))
+		case *ast.UnaryExpr:
+			changed = changed || node.Op == token.AND && is(node.X)
+		}
+		return !changed
+	})
+	return changed
 }
 
 // genDecl applies rule 4 to exported interface methods and func types.
