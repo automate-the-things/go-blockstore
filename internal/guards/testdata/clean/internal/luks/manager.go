@@ -97,3 +97,16 @@ func StaticKeyProvider(scope string, stored enclave.ByteAccess) func(context.Con
 		return fresh, err
 	}
 }
+
+// lentKey mirrors the real one: a forwarded borrow, in a window of its own.
+type lentKey struct{ enclave.ByteAccess }
+
+func (k lentKey) WithBytes(fn func([]byte) error) error {
+	return k.ByteAccess.WithBytes(fn)
+}
+
+// lend hands the wrapper on, as the real package does to go-luks2, which does its own
+// borrowing. Nothing is read here.
+func lend(key enclave.ByteAccess, unlock func(key enclave.ByteAccess) error) error {
+	return unlock(lentKey{key})
+}

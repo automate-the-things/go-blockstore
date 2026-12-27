@@ -68,3 +68,35 @@ func FileKeyProvider(scope, keyPath string) func(context.Context, string) (encla
 		return enc, nil
 	}
 }
+
+// lentKey stands in for the real one: it forwards the borrow of the enclave it
+// embeds, and that one call is in a window.
+type lentKey struct{ enclave.ByteAccess }
+
+func (k lentKey) WithBytes(fn func([]byte) error) error {
+	return k.ByteAccess.WithBytes(fn)
+}
+
+// nestedKey has no WithBytes of its own and gets lentKey's.
+type nestedKey struct{ lentKey }
+
+// Below, the bytes are read through the forwarding method, outside a window.
+
+func forwardedCall(enc enclave.ByteAccess) error {
+	return lentKey{enc}.WithBytes(func(b []byte) error { return nil })
+}
+
+func forwardedValue(enc enclave.ByteAccess) error {
+	borrow := lentKey{enc}.WithBytes
+	return borrow(func(b []byte) error { return nil })
+}
+
+func forwardedExpression(enc enclave.ByteAccess) error {
+	return lentKey.WithBytes(lentKey{enc}, func(b []byte) error { return nil })
+}
+
+func forwardedByEmbedding(enc enclave.ByteAccess) error {
+	return nestedKey{lentKey{enc}}.WithBytes(func(b []byte) error { return nil })
+}
+
+var forwardedAtPackageLevel = lentKey.WithBytes

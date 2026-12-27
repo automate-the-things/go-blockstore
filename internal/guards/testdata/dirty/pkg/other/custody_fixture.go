@@ -107,3 +107,34 @@ type Holder struct{}
 func (Holder) Store(key []byte) error { return nil }
 
 type Callback func(secret string) error
+
+// Rule 1 again: the same borrow through other types than ByteAccess.
+
+type relay struct{ enclave.ByteAccess }
+
+func (r *relay) WithBytes(fn func([]byte) error) error {
+	return r.ByteAccess.WithBytes(fn)
+}
+
+func fixtureRelay(enc enclave.ByteAccess) error {
+	return (&relay{enc}).WithBytes(func(b []byte) error { return nil })
+}
+
+type narrowed interface {
+	WithBytes(fn func([]byte) error) error
+}
+
+func fixtureNarrowed(enc enclave.ByteAccess) error {
+	var n narrowed = enc
+	return n.WithBytes(func(b []byte) error { return nil })
+}
+
+type relabeled struct{ enclave.ByteAccess }
+
+func (r relabeled) WithBytes(label string, fn func([]byte) error) error {
+	return nil
+}
+
+func fixtureRelabeled(enc enclave.ByteAccess) error {
+	return relabeled{enc}.WithBytes("", func(b []byte) error { return nil })
+}
