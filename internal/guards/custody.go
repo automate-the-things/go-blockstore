@@ -175,9 +175,8 @@ var custodyBuildConfigs = []struct {
 //     secret has its own read-out window. lentKey's window forwards and does
 //     nothing else: its one allowed borrow passes the method's own callback,
 //     unchanged, to the WithBytes of the ByteAccess it embeds. A closure, another
-//     function value, a parameter or a receiver (or a field of it) that is assigned
-//     to or whose address is taken, another enclave and a method value are findings
-//     there too. Nothing calls lentKey's own WithBytes
+//     function value, another enclave and a method value are findings there too, and
+//     so is any other use of the callback or the receiver in the method's body. Nothing calls lentKey's own WithBytes
 //     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
@@ -818,7 +817,7 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 			return []Finding{{
 				File: rel, Line: p.line(sel.Sel.Pos()),
 				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s). "+
-					"This borrow hands the bytes to another function, through another value or from another enclave, or forwards from a receiver the method changes, and that function can read them.",
+					"This borrow hands the bytes to another function, through another value or from another enclave, or the method uses its callback or its receiver elsewhere, where either can be changed or handed on, and that function can read them.",
 					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
 			}}
 		}
@@ -843,8 +842,7 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 
 // forwards reports whether call, the call of the borrow sel in the method p.decl, passes
 // that method's own function parameter to the WithBytes of the ByteAccess its receiver
-// embeds, and the method assigns nothing to that parameter or to its receiver, or to a
-// field of the receiver, and takes the address of none of them.
+// embeds, and the method uses that parameter and its receiver nowhere else.
 func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
 	decl := p.decl
 	if call == nil || len(call.Args) != 1 || decl == nil || decl.Recv == nil ||
@@ -879,39 +877,28 @@ func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool
 			isParam = isParam || param != nil && p.info.Defs[name] == param
 		}
 	}
-	return isParam && !p.changes(decl.Body, param) && !p.changes(decl.Body, own)
+	return isParam && p.usedOnlyBy(decl.Body, recv, arg)
 }
 
-// changes reports whether body assigns to v or to a field of it, or takes the address of
-// either, anywhere.
-func (p custodyPackage) changes(body ast.Node, v types.Object) bool {
-	is := func(expr ast.Expr) bool {
-		for {
-			switch e := ast.Unparen(expr).(type) {
-			case *ast.SelectorExpr:
-				expr = e.X
-			case *ast.StarExpr:
-				expr = e.X
-			case *ast.Ident:
-				return p.info.Uses[e] == v || p.info.Defs[e] == v
-			default:
-				return false
-			}
-		}
+// usedOnlyBy reports whether body uses what the identifiers in call refer to, the receiver
+// and the callback of a forward, there and nowhere else. Any other use can change them or
+// hand them on: an assignment, an address, a method call or a method value on either or on
+// a field of the receiver (Go takes the address itself for a method on a pointer), passing
+// either on, or a function literal that captures it. A read of the receiver's other fields
+// would be harmless, but no forward needs one, so it is refused as well.
+func (p custodyPackage) usedOnlyBy(body ast.Node, call ...*ast.Ident) bool {
+	objects := map[types.Object]bool{}
+	for _, id := range call {
+		objects[p.info.Uses[id]] = true
 	}
-	changed := false
+	only := true
 	ast.Inspect(body, func(node ast.Node) bool {
-		switch node := node.(type) {
-		case *ast.AssignStmt:
-			changed = changed || slices.ContainsFunc(node.Lhs, is)
-		case *ast.RangeStmt:
-			changed = changed || node.Tok == token.ASSIGN && (node.Key != nil && is(node.Key) || node.Value != nil && is(node.Value))
-		case *ast.UnaryExpr:
-			changed = changed || node.Op == token.AND && is(node.X)
+		if id, ok := node.(*ast.Ident); ok && objects[p.info.Uses[id]] && !slices.Contains(call, id) {
+			only = false
 		}
-		return !changed
+		return only
 	})
-	return changed
+	return only
 }
 
 // genDecl applies rule 4 to exported interface methods and func types.
