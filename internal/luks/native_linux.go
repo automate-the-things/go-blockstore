@@ -577,6 +577,9 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // renamed the mapping. So after a success, and after dmcrypt.ErrNotActive, this package
 // asks device-mapper for the UUID of the device it found under name at first, and returns
 // an error matching dmcrypt.ErrStillLive when something has it, or when there is no answer.
+// It asks the same for the UUID that go-luks2 gives the mapping's integrity layer: go-luks2
+// looks for that layer only under its usual name, so it leaves one that was renamed, or
+// whose mapping was, and returns nil, while the layer still holds the device beneath.
 // This package makes no mapping without a UUID, and such a one could not be asked for, so
 // Close refuses it after the first look, with an error of the kind luks2.ErrInvalidArgument
 // that matches neither dmcrypt.ErrNotActive nor dmcrypt.ErrStillLive, and leaves it. The
@@ -655,9 +658,13 @@ func lookupWhileBusy(ctx context.Context, name string, steps closeSteps) (*dmcry
 }
 
 // stillLive returns an error matching dmcrypt.ErrStillLive unless device-mapper answers
-// that nothing has the UUID of target, as it was looked up before a close. It does not ask
-// sysfs: a container can hide single devices there. What has the UUID can also be a new
-// mapping of the same container under the same name: the plaintext is live then too.
+// that nothing has the UUID of target, as it was looked up before a close, nor the UUID of
+// its integrity layer. It does not ask sysfs: a container can hide single devices there.
+// What has the UUID can also be a new mapping of the same container under the same name:
+// the plaintext is live then too. go-luks2 removes the layer only under the name
+// <name>_dif and takes that name's absence for no layer, so a layer renamed since, or one
+// under a mapping renamed since, is left while its close returns nil; it still holds the
+// device beneath, and only its UUID finds it.
 func stillLive(steps closeSteps, target *dmcrypt.Mapping) error {
 	left, err := steps.status(target.UUID)
 	switch {
@@ -668,7 +675,33 @@ func stillLive(steps closeSteps, target *dmcrypt.Mapping) error {
 		return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, is still there",
 			dmcrypt.ErrStillLive, describe(left), target.UUID)
 	}
+	layer := layerUUIDOf(target.UUID)
+	if layer == "" {
+		return nil
+	}
+	left, err = steps.status(layer)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: whether the integrity layer of the device-mapper device %s, with the UUID %q, is still there is not known: %w",
+			dmcrypt.ErrStillLive, deviceNumber(unix.Mkdev(target.Major, target.Minor)), layer, err)
+	case left != nil:
+		return fmt.Errorf("%w: the integrity layer of the device-mapper device %s, %s with the UUID %q, is still there and holds the device beneath",
+			dmcrypt.ErrStillLive, deviceNumber(unix.Mkdev(target.Major, target.Minor)), describe(left), layer)
+	}
 	return nil
+}
+
+// layerUUIDOf is the UUID that go-luks2, as cryptsetup, gives the integrity layer of the
+// LUKS2 mapping whose UUID is uuid: both are made of the header's UUID and the name at the
+// activation, and cut to what the kernel stores, so the one follows from the other however
+// either device is called now. It is "" for a UUID that is not a LUKS2 mapping's.
+func layerUUIDOf(uuid string) string {
+	rest, ok := strings.CutPrefix(uuid, luks2UUIDPrefix)
+	if !ok {
+		return ""
+	}
+	layer := layerUUIDPrefix + rest + layerNameSuffix
+	return layer[:min(len(layer), longestDMUUID)]
 }
 
 // deviceNumber returns a device's number as sysfs writes it.

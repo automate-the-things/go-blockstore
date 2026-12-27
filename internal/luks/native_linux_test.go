@@ -2094,6 +2094,94 @@ func TestCloseReportsATargetThatIsStillThere(t *testing.T) {
 	}
 }
 
+// go-luks2 removes the integrity layer only under the name <name>_dif, and takes a missing
+// name for no layer at all, so it returns nil when the layer was renamed, or when the
+// mapping on top was, and the layer still holds the device beneath. Device-mapper finds the
+// layer by the UUID it was given, whatever it is called now.
+func TestCloseReportsAnIntegrityLayerLeftUnderAnotherName(t *testing.T) {
+	const header = "0123456789abcdef0123456789abcdef"
+	disk := fakeBlock{kname: "sda", dev: "8:0"}
+	layerOf := func(name string) fakeBlock {
+		return fakeBlock{kname: "dm-2", dev: "252:2", name: name + "_dif", uuid: "CRYPT-SUBDEV-" + header + "-" + name + "_dif", slaves: []string{"sda"}}
+	}
+	targetOf := func(name, slave string) fakeBlock {
+		return fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-" + header + "-" + name, slaves: []string{slave}}
+	}
+	renamed := func(b fakeBlock) fakeBlock { b.name = "renamed"; return b }
+	foreign := renamed(layerOf("bs-vg_vol"))
+	foreign.uuid = strings.Replace(foreign.uuid, header, strings.Repeat("f", 32), 1)
+	for name, tc := range map[string]struct {
+		target fakeBlock
+		layer  *fakeBlock // what is there after the removal, besides the disk
+		hide   bool       // sysfs does not show the layer
+		left   bool       // whether the layer is the mapping's
+	}{
+		"a plain mapping":                    {target: targetOf("bs-vg_vol", "sda")},
+		"its layer, renamed":                 {target: targetOf("bs-vg_vol", "dm-2"), layer: new(renamed(layerOf("bs-vg_vol"))), left: true},
+		"its layer, renamed and hidden":      {target: targetOf("bs-vg_vol", "dm-2"), layer: new(renamed(layerOf("bs-vg_vol"))), hide: true, left: true},
+		"the layer of a renamed mapping":     {target: targetOf("old", "dm-2"), layer: new(layerOf("old")), left: true},
+		"another mapping's layer, renamed":   {target: targetOf("bs-vg_vol", "sda"), layer: new(renamed(layerOf("other")))},
+		"a layer of another header, renamed": {target: targetOf("bs-vg_vol", "sda"), layer: &foreign},
+	} {
+		for result, err := range map[string]error{"success": nil, "not active": &dmcrypt.Error{Kind: dmcrypt.ErrNotActive}} {
+			t.Run(name+"/"+result, func(t *testing.T) {
+				blocks := []fakeBlock{disk, tc.target}
+				if tc.layer != nil {
+					blocks = append(blocks, *tc.layer)
+				}
+				root := newSysfs(t, blocks...)
+				if tc.layer != nil && tc.hide {
+					tc.layer.hide(t, root)
+				}
+				got := closeMapping(context.Background(), tc.target.name, closeSteps{
+					sysfs:  root,
+					status: hostMapper{root: root}.status,
+					lookup: func(_ context.Context, name string) (*dmcrypt.Mapping, error) {
+						return &dmcrypt.Mapping{Name: name, UUID: tc.target.uuid, Major: 252, Minor: 1}, nil
+					},
+					deactivate: func(context.Context, string) error {
+						tc.target.remove(t, root)
+						return err // as go-luks2 does when it finds no <name>_dif
+					},
+				})
+				if !tc.left {
+					if got != err { //nolint:errorlint // the error is to be the same one
+						t.Errorf("closeMapping = %v, want %v as it is", got, err)
+					}
+					return
+				}
+				if !errors.Is(got, dmcrypt.ErrStillLive) || errors.Is(got, dmcrypt.ErrNotActive) {
+					t.Fatalf("closeMapping = %v, want an error that matches ErrStillLive and not ErrNotActive", got)
+				}
+				for _, part := range []string{tc.layer.dev, tc.layer.uuid, tc.layer.name} {
+					if !strings.Contains(got.Error(), part) {
+						t.Errorf("closeMapping = %v, want it to say %s", got, part)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The layer's UUID follows from the mapping's even where the kernel cut both, as go-luks2's
+// integrityUUID and mappingUUID cut them.
+func TestLayerUUIDOf(t *testing.T) {
+	header := strings.Repeat("0", 32)
+	long := strings.Repeat("v", dmcrypt.MaxNameLength)
+	for name, tc := range map[string]struct{ mapping, layer string }{
+		"a short name":     {"CRYPT-LUKS2-" + header + "-vol", "CRYPT-SUBDEV-" + header + "-vol_dif"},
+		"the longest name": {("CRYPT-LUKS2-" + header + "-" + long)[:128], ("CRYPT-SUBDEV-" + header + "-" + long + "_dif")[:128]},
+		"another kind":     {"LVM-abc", ""},
+		"no UUID":          {"", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := layerUUIDOf(tc.mapping); got != tc.layer {
+				t.Errorf("layerUUIDOf(%q) = %q, want %q", tc.mapping, got, tc.layer)
+			}
+		})
+	}
+}
+
 // What could not be looked up is not removed: the removal would be of something that nobody
 // has seen, and nothing would tell afterwards whether it is gone. Nor is a mapping that was
 // not there, though one can have taken its name since.
