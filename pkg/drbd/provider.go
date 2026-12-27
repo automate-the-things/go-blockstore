@@ -1686,7 +1686,12 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	}
 	if len(snaps) > 0 {
 		sort.Strings(snaps)
-		return fmt.Errorf("volume %q: delete %s first: %w", meta.Name, strings.Join(snaps, ", "), common.ErrHasSnapshots)
+		return &VolumeError{
+			Op:     opDelete,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: delete %s first", meta.Name, strings.Join(snaps, ", ")),
+			Err:    common.ErrHasSnapshots,
+		}
 	}
 
 	// An up resource is torn down only when affirmatively Secondary; a resource that is not up is deletable.
@@ -1696,9 +1701,9 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	}
 	if up && role != common.ReplRoleSecondary {
 		if role == common.ReplRolePrimary {
-			return fmt.Errorf("volume %q: demote before deleting: %w", meta.Name, ErrPrimary)
+			return &RoleError{Op: opDelete, Volume: meta.Name, Role: rawRole, Err: ErrPrimary}
 		}
-		return fmt.Errorf("volume %q: drbdsetup reports role %q: %w", meta.Name, rawRole, ErrRoleUnknown)
+		return &RoleError{Op: opDelete, Volume: meta.Name, Role: rawRole, Err: ErrRoleUnknown}
 	}
 
 	if up {
@@ -1733,10 +1738,10 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 		}
 	}
 	if err := os.Remove(p.resPath(meta.Name)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing resource file for %q: %w", meta.Name, err)
+		return &StateError{Op: opRemoveResource, Volume: meta.Name, Err: err}
 	}
 	if err := os.Remove(p.metaPath(meta.Name)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing state for %q: %w", meta.Name, err)
+		return &StateError{Op: opRemoveState, Volume: meta.Name, Err: err}
 	}
 	return nil
 }
