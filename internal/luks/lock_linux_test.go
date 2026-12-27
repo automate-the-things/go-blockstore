@@ -76,7 +76,7 @@ func requireNoDescriptors(t *testing.T, dir string) {
 // acquireTestLock takes the test device's lock file in dir.
 func acquireTestLock(t *testing.T, dir string) *lockFile {
 	t.Helper()
-	l, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(lockWait), openLockFile)
+	l, err := acquireLockFile(context.Background(), dir, testRdev, time.Now(), time.Now().Add(lockWait), openLockFile)
 	if err != nil {
 		t.Fatalf("acquireLockFile: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestLockFileRetriesAReplacedFile(t *testing.T) {
 		}
 		return f, err
 	}
-	l, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(lockWait), replaceFirst)
+	l, err := acquireLockFile(context.Background(), dir, testRdev, time.Now(), time.Now().Add(lockWait), replaceFirst)
 	if err != nil {
 		t.Fatalf("acquireLockFile: %v", err)
 	}
@@ -168,13 +168,13 @@ func TestLockFileWaitIsBounded(t *testing.T) {
 			cancel()
 			return openLockFile(d, name)
 		}
-		_, err := acquireLockFile(ctx, dir, testRdev, time.Now().Add(lockWait), open)
+		_, err := acquireLockFile(ctx, dir, testRdev, time.Now(), time.Now().Add(lockWait), open)
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("acquireLockFile = %v, want context.Canceled", err)
 		}
 	})
 	t.Run("deadline", func(t *testing.T) {
-		_, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(20*time.Millisecond), openLockFile)
+		_, err := acquireLockFile(context.Background(), dir, testRdev, time.Now(), time.Now().Add(20*time.Millisecond), openLockFile)
 		if !errors.Is(err, luks2.ErrLockContended) {
 			t.Errorf("acquireLockFile = %v, want ErrLockContended", err)
 		}
@@ -208,7 +208,7 @@ func TestLockFileFollowsNoLink(t *testing.T) {
 
 	for name, dir := range map[string]string{"directory": linkedDir, "file": linkedFileDir} {
 		t.Run(name, func(t *testing.T) {
-			_, err := acquireLockFile(context.Background(), dir, testRdev, time.Now().Add(lockWait), openLockFile)
+			_, err := acquireLockFile(context.Background(), dir, testRdev, time.Now(), time.Now().Add(lockWait), openLockFile)
 			if !errors.Is(err, luks2.ErrMetadataLockUnavailable) {
 				t.Errorf("acquireLockFile = %v, want ErrMetadataLockUnavailable", err)
 			}
@@ -329,7 +329,7 @@ func TestLockFailuresKeepTheirClass(t *testing.T) {
 	requireRefusal(t, "locking the container", err, &luks2.Error{
 		Op: "Volume.Header", Path: closed.Name(), Kind: luks2.ErrIO, Detail: "could not lock " + closed.Name(),
 	})
-	_, err = acquireLockFile(context.Background(), dir, testRdev, deadline, func(*os.File, string) (*os.File, error) {
+	_, err = acquireLockFile(context.Background(), dir, testRdev, time.Now(), deadline, func(*os.File, string) (*os.File, error) {
 		return closed, nil
 	})
 	if !errors.Is(err, luks2.ErrMetadataLockUnavailable) || !errors.Is(err, unix.EBADF) {
@@ -472,6 +472,55 @@ func TestLockFailuresAreGoLUKS2s(t *testing.T) {
 		t.Errorf("closing the writer: %v", err)
 	}
 	requireNoDescriptors(t, dir)
+}
+
+// TestATimeoutCountsTheWaitForBothLocks: the two locks share one deadline, so a
+// timeout on the second reports the wait for the first too. The first is given up
+// only once the deadline has passed, which leaves the second no wait of its own.
+func TestATimeoutCountsTheWaitForBothLocks(t *testing.T) {
+	const wait = 50 * time.Millisecond
+	dir := t.TempDir()
+	image, lockPath := filepath.Join(dir, "container.img"), filepath.Join(dir, testLockName)
+	var writers [2]*os.File
+	for i, path := range []string{image, lockPath} {
+		writer, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		t.Cleanup(func() { _ = writer.Close() })
+		if held, lockErr := tryFlock(writer, unix.LOCK_EX); lockErr != nil || !held {
+			t.Fatalf("taking the writer's lock on %s = %v, %v", path, held, lockErr)
+		}
+		writers[i] = writer
+	}
+	node, err := os.Open(image)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	l := &containerLock{node: node}
+	defer func() {
+		if releaseErr := l.release(); releaseErr != nil {
+			t.Errorf("release: %v", releaseErr)
+		}
+	}()
+
+	var first time.Duration // how long the first lock was waited for, at least
+	ctx := waitingContext{context.Background(), func() {
+		began := time.Now()
+		time.Sleep(wait)
+		if unlockErr := unix.Flock(int(writers[0].Fd()), unix.LOCK_UN); unlockErr != nil {
+			t.Errorf("giving up the first lock: %v", unlockErr)
+		}
+		first = time.Since(began)
+	}}
+	err = l.acquire(ctx, dir, testRdev, time.Now().Add(wait))
+	var timeout *luks2.LockTimeoutError
+	if !errors.As(err, &timeout) || timeout.Path != lockPath {
+		t.Fatalf("acquire = %v, want a timeout on %s", err, lockPath)
+	}
+	if first == 0 || timeout.Waited < first {
+		t.Errorf("the timeout reports a wait of %v, want at least the %v spent on the first lock", timeout.Waited, first)
+	}
 }
 
 // TestUnusableLockFileNamesTheDevice: cryptsetup's lock file is taken for a block

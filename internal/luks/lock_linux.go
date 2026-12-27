@@ -193,7 +193,8 @@ func descriptorPath(f *os.File) string {
 // A failure is the one Volume.Header gives, go-luks2's first call to take these
 // locks for a caller that holds none: the same Op, Path, Kind and Detail.
 func (l *containerLock) acquire(ctx context.Context, lockDir string, rdev uint64, deadline time.Time) error {
-	err := pollLock(ctx, l.node.Name(), deadline, func() (bool, error) {
+	started := time.Now()
+	err := pollLock(ctx, l.node.Name(), started, deadline, func() (bool, error) {
 		held, err := tryFlock(l.node, unix.LOCK_SH)
 		if err != nil {
 			err = &luks2.Error{Kind: luks2.ErrIO, Detail: "could not lock " + l.node.Name(), Err: err}
@@ -201,7 +202,7 @@ func (l *containerLock) acquire(ctx context.Context, lockDir string, rdev uint64
 		return held, err
 	})
 	if err == nil && rdev != noDevice {
-		l.file, err = acquireLockFile(ctx, lockDir, rdev, deadline, openLockFile)
+		l.file, err = acquireLockFile(ctx, lockDir, rdev, started, deadline, openLockFile)
 	}
 	// Every failure above is made as a *luks2.Error that lacks these two.
 	var refusal *luks2.Error
@@ -240,15 +241,16 @@ type lockFile struct {
 type lockFileOpener func(dir *os.File, name string) (*os.File, error)
 
 // acquireLockFile takes the lock file of the block device rdev in lockDir.
-// open is a parameter so a test can replace the file behind an open descriptor.
-func acquireLockFile(ctx context.Context, lockDir string, rdev uint64, deadline time.Time, open lockFileOpener) (*lockFile, error) {
+// started and deadline are pollLock's. open is a parameter so a test can replace
+// the file behind an open descriptor.
+func acquireLockFile(ctx context.Context, lockDir string, rdev uint64, started, deadline time.Time, open lockFileOpener) (*lockFile, error) {
 	dir, err := openLockDir(lockDir)
 	if err != nil {
 		return nil, err
 	}
 	l := &lockFile{dir: dir, name: fmt.Sprintf("L_%d:%d", unix.Major(rdev), unix.Minor(rdev))}
 
-	err = pollLock(ctx, filepath.Join(lockDir, l.name), deadline, func() (bool, error) {
+	err = pollLock(ctx, filepath.Join(lockDir, l.name), started, deadline, func() (bool, error) {
 		return l.try(open)
 	})
 	if err != nil {
@@ -352,9 +354,9 @@ func tryFlock(f *os.File, mode int) (bool, error) {
 }
 
 // pollLock calls try until it takes the lock, fails, ctx ends or the deadline
-// passes. A lock that is free is taken whatever the deadline.
-func pollLock(ctx context.Context, path string, deadline time.Time, try func() (bool, error)) error {
-	started := time.Now()
+// passes. A lock that is free is taken whatever the deadline. A timeout reports the
+// wait since started, which is before the first of the locks that share a deadline.
+func pollLock(ctx context.Context, path string, started, deadline time.Time, try func() (bool, error)) error {
 	backoff := lockBackoffMin
 	for attempt := 1; ; attempt++ {
 		held, err := try()
