@@ -1755,8 +1755,76 @@ func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
 	}
 }
 
+// go-luks2 finds the target by its name, and takes a name that is gone, or that is another
+// target's by then, for a success or for a mapping that was not active. The target can
+// have been renamed.
+func TestCloseReportsATargetThatIsStillThere(t *testing.T) {
+	disk := fakeBlock{kname: "sda", dev: "8:0"}
+	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-0-bs-vg_vol", slaves: []string{"sda"}}
+	renamed, successor, foreign := target, target, target
+	renamed.name = "renamed"
+	successor.uuid = "CRYPT-LUKS2-1-bs-vg_vol"
+	foreign.kname, foreign.dev, foreign.uuid = "dm-2", "252:2", successor.uuid
+
+	replace := func(blocks ...fakeBlock) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			target.remove(t, root)
+			for _, b := range blocks {
+				b.write(t, root)
+			}
+		}
+	}
+	remove := func(path ...string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			if err := os.RemoveAll(filepath.Join(append([]string{root}, path...)...)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, root string) // while go-luks2 closes
+		live   bool
+	}{
+		"removed":                                {replace(), false},
+		"removed, and its number is another's":   {replace(successor), false},
+		"renamed":                                {replace(renamed), true},
+		"renamed, and its name is another's":     {replace(renamed, foreign), true},
+		"there, and its UUID cannot be read":     {remove("devices", target.kname, "dm", "uuid"), true},
+		"there, and only its name is unreadable": {remove("devices", target.kname, "dm", "name"), true},
+		"no sysfs":                               {remove("dev"), true},
+	} {
+		for result, err := range map[string]error{"success": nil, "not active": &dmcrypt.Error{Kind: dmcrypt.ErrNotActive}} {
+			t.Run(name+"/"+result, func(t *testing.T) {
+				root := newSysfs(t, disk, target)
+				got := closeMapping(context.Background(), target.name, closeSteps{
+					sysfs: root,
+					lookup: func(_ context.Context, name string) (*dmcrypt.Mapping, error) {
+						return &dmcrypt.Mapping{Name: name, UUID: target.uuid, Major: 252, Minor: 1}, nil
+					},
+					deactivate: func(context.Context, string) error {
+						tc.change(t, root)
+						return err
+					},
+				})
+				if !tc.live {
+					if got != err { //nolint:errorlint // the error is to be the same one
+						t.Errorf("closeMapping = %v, want %v as it is", got, err)
+					}
+					return
+				}
+				if !errors.Is(got, dmcrypt.ErrStillLive) || errors.Is(got, dmcrypt.ErrNotActive) {
+					t.Fatalf("closeMapping = %v, want an error that matches ErrStillLive and not ErrNotActive", got)
+				}
+				if text := got.Error(); !strings.Contains(text, target.dev) || !strings.Contains(text, target.uuid) {
+					t.Errorf("closeMapping = %v, want the device %s and the UUID %s in it", got, target.dev, target.uuid)
+				}
+			})
+		}
+	}
+}
+
 // A host can have many mappings. Before a removal, only the target and what is beneath it
-// are read, and nothing more after one that succeeded.
+// are read, and only the target after one that succeeded.
 func TestCloseSearchesSysfsOnlyForWhatIsLeft(t *testing.T) {
 	disk := fakeBlock{kname: "sda", dev: "8:0"}
 	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-0-bs-vg_vol", slaves: []string{"sda"}}
