@@ -1520,6 +1520,25 @@ func TestTargetStatusWithoutAnAnswerIsAnError(t *testing.T) {
 	}
 }
 
+// An activation needs device-mapper too, so without an answer from it nothing is made, and
+// nothing can be left.
+func TestOpenActivatesNothingWhenDeviceMapperDoesNotAnswer(t *testing.T) {
+	errStatus := errors.New("device-mapper does not answer")
+	mapper := &fakeMapper{root: newSysfs(t), err: errStatus}
+	err := openMapping(context.Background(), newFastContainerFile(t), "bs-vg_vol", luksTestPassphrase(t), openSteps{
+		activate: func(context.Context, *luks2.Volume, *luks2.Key, string) (*dmcrypt.Mapping, error) {
+			t.Error("the container was activated")
+			return nil, errors.New("the activation failed")
+		},
+		release: (*containerLock).release,
+		status:  mapper.status,
+		sysfs:   mapper.root,
+	})
+	if !errors.Is(err, errStatus) || errors.Is(err, dmcrypt.ErrStillLive) {
+		t.Errorf("openMapping = %v, want device-mapper's error, and not ErrStillLive", err)
+	}
+}
+
 // go-luks2 rolls a failed activation back by the target's name, and takes a name that
 // is gone for a success. The target can have another name by then, and be live.
 func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
@@ -1554,14 +1573,10 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			m.has(t, by)
 		}
 	}
-	answers := func(err error, targets ...fakeTarget) func(*testing.T, *fakeMapper) {
-		return func(t *testing.T, m *fakeMapper) { m.err = err; m.has(t, targets...) }
-	}
 
 	for name, tc := range map[string]struct {
 		mapping   string // what it is opened as, when not mapping
 		before    []fakeTarget
-		beforeErr error // what device-mapper answers before the activation
 		activate  func(t *testing.T, m *fakeMapper)
 		err       error // what the activation returns, when not errActivate
 		succeeds  bool
@@ -1580,30 +1595,25 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			activate: replaced(tableless), stillLive: []string{"dm-1", own.uuid}},
 		"without a table, in place of another without one": {before: []fakeTarget{tableless},
 			activate: appears(elsewhere), stillLive: []string{"dm-2", own.uuid}},
-		"device-mapper does not answer": {
-			beforeErr: errStatus, stillLive: []string{own.uuid, errStatus.Error()}},
 		"device-mapper does not answer afterwards": {
-			activate: answers(errStatus), stillLive: []string{own.uuid, errStatus.Error()}},
-		"device-mapper did not answer before, and there is one": {beforeErr: errStatus,
-			activate: answers(nil, own), stillLive: []string{"dm-1", own.uuid, errStatus.Error()}},
+			activate:  func(_ *testing.T, m *fakeMapper) { m.err = errStatus },
+			stillLive: []string{own.uuid, errStatus.Error()}},
 
-		"a clean rollback": {},
-		"device-mapper did not answer before, and there is none": {beforeErr: errStatus, activate: answers(nil)},
-		"a mapping that was there before":                        {before: []fakeTarget{own}},
-		"one that was there before, renamed since":               {before: []fakeTarget{own}, activate: appears(renamed)},
-		"one without a table that was there before":              {before: []fakeTarget{tableless}},
-		"another container's mapping":                            {activate: appears(foreign)},
-		"another open of the container was first":                {activate: appears(own), err: errActive},
-		"another open was first, and has no table yet":           {activate: appears(tableless), err: errActive},
+		"a clean rollback":                             {},
+		"a mapping that was there before":              {before: []fakeTarget{own}},
+		"one that was there before, renamed since":     {before: []fakeTarget{own}, activate: appears(renamed)},
+		"one without a table that was there before":    {before: []fakeTarget{tableless}},
+		"another container's mapping":                  {activate: appears(foreign)},
+		"another open of the container was first":      {activate: appears(own), err: errActive},
+		"another open was first, and has no table yet": {activate: appears(tableless), err: errActive},
 		"success": {activate: appears(own), succeeds: true},
-		"success, and device-mapper does not answer": {beforeErr: errStatus, succeeds: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			failure := errActivate
 			if tc.err != nil {
 				failure = tc.err
 			}
-			mapper := &fakeMapper{root: newSysfs(t), err: tc.beforeErr}
+			mapper := &fakeMapper{root: newSysfs(t)}
 			mapper.has(t, tc.before...)
 			under := mapping
 			if tc.mapping != "" {

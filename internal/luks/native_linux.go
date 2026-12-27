@@ -174,7 +174,8 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // no answer, alongside the activation's own error. A target that never got a table is
 // reported too: it carries no plaintext, but it keeps its UUID from the next Open. This
 // package removes nothing: the error names the device. After dmcrypt.ErrActive it does
-// not ask: this call made no target.
+// not ask: this call made no target. It asks before the activation as well, to know what
+// was there already, and without an answer then it activates nothing and returns why.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
@@ -215,7 +216,10 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 			return err
 		}
 		uuid := mappingUUID(header.UUID(), name)
-		before, beforeErr := findTarget(steps, uuid)
+		before, err := findTarget(steps, uuid)
+		if err != nil {
+			return err // the activation needs the same answers, and has made nothing yet
+		}
 		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
 			if errors.Is(err, dmcrypt.ErrActive) {
 				// The name or the UUID was in use, and this call has not created the
@@ -224,7 +228,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 				// was left before: two opens can hold the header's shared lock at once.
 				return err
 			}
-			if left := leftByActivation(steps, uuid, before, beforeErr); left != nil {
+			if left := leftByActivation(steps, uuid, before); left != nil {
 				return errors.Join(err, left)
 			}
 			return err
@@ -244,15 +248,14 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 
 // leftByActivation returns an error matching dmcrypt.ErrStillLive unless device-mapper
 // says that a failed activation left no target with the UUID it gives its own. before is
-// the target that had the UUID just before the activation, or beforeErr why that is not
-// known.
+// the target that had the UUID just before the activation, or nil if there was none.
 //
 // The header's lock is held from before the first look until after the second. It is a
 // shared one: it keeps the header, and so the UUID, from being rewritten, by programs
 // that take it. It does not exclude another activation of the same container, nor the
 // removal or a rename of any target. A target that another activation made in between is
 // reported as well, as nothing tells it from this one's.
-func leftByActivation(steps openSteps, uuid string, before *dmTarget, beforeErr error) error {
+func leftByActivation(steps openSteps, uuid string, before *dmTarget) error {
 	left, err := findTarget(steps, uuid)
 	switch {
 	case err != nil:
@@ -260,9 +263,6 @@ func leftByActivation(steps openSteps, uuid string, before *dmTarget, beforeErr 
 			dmcrypt.ErrStillLive, uuid, err)
 	case left == nil || before != nil && before.isStill(left):
 		return nil
-	case beforeErr != nil:
-		return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, and whether it was there before is not known: %w",
-			dmcrypt.ErrStillLive, left, uuid, beforeErr)
 	}
 	return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, which is not known to have been there before",
 		dmcrypt.ErrStillLive, left, uuid)
