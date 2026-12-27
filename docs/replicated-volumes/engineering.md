@@ -78,7 +78,7 @@ and `encrypted` without a key source.
 `SecretProvider` returns the secret for one resource as an `enclave.ByteAccess`
 (`pkg/drbd/secret.go:55`). The provider takes ownership and destroys it.
 `FileSecretProvider` reads the file on each call. The file may hold at most 4096
-bytes.
+bytes. `New` does not open it, so a missing or bad file shows at the first `Provision`.
 
 One trailing newline (LF or CRLF) is trimmed, whatever the source. The rest must be 1 to 64 printable ASCII bytes, without space, quote or
 backslash. DRBD limits the length, and the other characters would change the
@@ -132,7 +132,7 @@ same `state_dir`. `Status`, `ReplicationState` and `ListSnapshots` take no lock.
 | Operation | Rules |
 |---|---|
 | `Provision` | `Replicas` 0 or 2. No storage class. `FSType` is `ext4`, `xfs` or empty. Run on both nodes. |
-| `Attach` | This node only. Brings the resource up. Idempotent. Returns `/dev/drbd<minor>`, also for an encrypted volume. |
+| `Attach` | This node only. Brings the resource up. Idempotent. Needed after a restart of the node: `New` brings nothing up. Does not activate the logical volume. Returns `/dev/drbd<minor>`, also for an encrypted volume. |
 | `Detach` | This node only. Refused on a Primary, or when the role is unknown. Closes the container, then takes the resource down, which stops replication. Succeeds if the resource is already down. |
 | `Promote` | Idempotent. Creates the container on an empty device, then opens it. If that fails, demotes again unless the node was already Primary. |
 | `Demote` | Closes the container first, then sets the role. Fails while the device is open. |
@@ -142,7 +142,7 @@ same `state_dir`. `Status`, `ReplicationState` and `ListSnapshots` take no lock.
 | `Snapshot` | Primary only. LVM copy-on-write, crash-consistent, local to the node. The ID is `<volume_group>/<volume>.snap.<name>`. |
 | `ListSnapshots` | This node's snapshots of the volume, sorted by name. `SizeBytes` is the space a snapshot uses, not the size of the volume. It is 0 for an inactive snapshot. |
 | `DeleteSnapshot` | This node only. Volumes restored from the snapshot are not affected. |
-| `Delete` | Refused with snapshots present, on a Primary, or when the role is unknown. This node only. If `wipe_on_delete` is set and the overwrite fails, the volume is kept. |
+| `Delete` | Refused with snapshots present, on a Primary, or when the role is unknown. This node only. If `wipe_on_delete` is set and the overwrite fails, the volume is kept, but its resource is already down. Repeat the `Delete`. |
 
 **Snapshot.** On a Secondary, no filesystem orders the writes that reach the backing volume. A
 snapshot there could hold a state that no filesystem ever had, so it is refused. On the Primary, a
@@ -153,7 +153,7 @@ more than that.
 `minor_base` and `port_base` that no record in the local `state_dir` uses. It does not
 see DRBD resources that the library did not create. Two nodes with different histories can pick
 different numbers. Pass the labels `drbd.minor` and `drbd.port`, always together,
-to fix them. A value that another local volume uses is refused. Any other label that starts with `drbd.` is refused.
+to fix them. The minor is 0 to 1048575 and the port 1 to 65535. A value that another local volume uses is refused. Any other label that starts with `drbd.` is refused.
 
 **Rollback.** A failed `Provision` undoes its steps with a separate two-minute
 budget. If it cannot take the resource down, it keeps the backing volume and names
@@ -190,7 +190,7 @@ the peer's copy is not defined or tested.
 `nouuid` lets a restored XFS volume mount beside its source.
 
 **Mount target.** An absolute, clean path to an existing directory. No part of the path may be a
-symbolic link. Not `/`, and no control characters. The check needs Linux 5.6 or newer.
+symbolic link. Not `/`, no control characters, and no part that starts or ends with a space. The check needs Linux 5.6 or newer.
 
 **Names.** For volumes, snapshots and the volume group: `^[a-z0-9][a-z0-9_-]{0,47}$`. Refused: `all`, digits only, the prefix
 `minor-`, the prefixes `snapshot` and `pvmove`, and parts LVM reserves, such as `_tdata` (`pkg/drbd/validate.go:29`).
@@ -203,8 +203,8 @@ symbolic link. Not `/`, and no control characters. The check needs Linux 5.6 or 
 | State | Meaning |
 |---|---|
 | `uptodate` | Connected, and the local disk is up to date |
-| `sync-source` | Connected; this node is sending data |
-| `sync-target` | Connected; this node is receiving data |
+| `sync-source` | Connected; the peer is behind and this node sends it data. Also when the synchronisation is paused |
+| `sync-target` | Connected; this node is behind and receives data. Also when the synchronisation is paused |
 | `inconsistent` | Connected, but the local disk is not up to date |
 | `connecting` | No connection yet, or the connection was lost |
 | `standalone` | Disconnected, and DRBD is not trying to reconnect |
@@ -291,7 +291,7 @@ The suite needs root and reads these variables (`pkg/drbd/integration_test.go`).
 | `GO_BLOCKSTORE_DRBD_CONFIG_DIR` | `config_dir` | no |
 | `GO_BLOCKSTORE_DRBD_STATE_DIR` | `state_dir` | no |
 
-It creates and deletes volumes whose names start with `gobs-integration`. It works on one node only and does not create the volume on the peer. The lifecycle test needs it there: first create `gobs-integration` on the peer with the same size, minor and port. The test overwrites the peer's copy.
+It creates and deletes volumes whose names start with `gobs-integration`. It works on one node only and does not create the volume on the peer. The lifecycle test needs it there: first create `gobs-integration` on the peer with the same size (256 MiB), minor and port. The suite sets no labels, so with an empty `state_dir` and no other base settings it uses minor 0 and port 7789. The test overwrites the peer's copy.
 
 Until a run is recorded, these points are assumptions:
 
