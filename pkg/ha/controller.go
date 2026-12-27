@@ -361,7 +361,7 @@ func (c *Controller) voidPromotion(v *volume, lease common.Lease, promoteErr err
 // fence marks the volume fenced and gives the role back; cancel runs first to reach work in flight.
 func (c *Controller) fence(v *volume, cancel context.CancelFunc) {
 	cancel()
-	reason := fmt.Errorf("%w: %q", ErrFenced, v.volID)
+	reason := &VolumeError{VolumeID: v.volID, Sentinel: ErrFenced}
 	c.cfg.Logger.Warn("fenced: primary lease lost",
 		"node", c.cfg.NodeID, "volume", v.volID, "key", v.key, "epoch", v.epoch())
 	v.fenced(reason)
