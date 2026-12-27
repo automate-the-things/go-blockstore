@@ -298,10 +298,12 @@ const mapperControl = "/dev/mapper/control"
 func liveStatus(uuid string) (*unix.DmIoctl, error) { return targetStatus(mapperControl, uuid) }
 
 // targetStatus asks device-mapper, through the file control, for the target whose UUID is
-// uuid. It returns nil only when the kernel answered that there is none.
+// uuid. It returns nil only when the kernel answered that there is none. It opens control
+// only for reading, as go-luks2's own requests do (the pinned devmapper.go uses os.Open): a
+// status writes nothing, and a host that allows only that must not fail here.
 func targetStatus(control, uuid string) (*unix.DmIoctl, error) {
 	// #nosec G304 -- mapperControl, or a test's own file.
-	file, err := os.OpenFile(control, os.O_RDWR, 0)
+	file, err := os.Open(control)
 	if err != nil {
 		return nil, fmt.Errorf("opening device-mapper's control device: %w", err)
 	}
