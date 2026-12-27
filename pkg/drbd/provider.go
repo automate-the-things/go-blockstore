@@ -1004,9 +1004,9 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 	}
 	if role != common.ReplRoleSecondary {
 		if role == common.ReplRolePrimary {
-			return fmt.Errorf("volume %q: demote before detaching: %w", meta.Name, ErrPrimary)
+			return &RoleError{Op: opDetach, Volume: meta.Name, Role: rawRole, Err: ErrPrimary}
 		}
-		return fmt.Errorf("volume %q: drbdsetup reports role %q: %w", meta.Name, rawRole, ErrRoleUnknown)
+		return &RoleError{Op: opDetach, Volume: meta.Name, Role: rawRole, Err: ErrRoleUnknown}
 	}
 
 	// Close any mapping left open before taking the resource down.
