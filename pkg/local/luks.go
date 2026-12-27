@@ -51,8 +51,10 @@ type mappingInfo = luks.MappingInfo
 type KeyProvider = luks.KeyProvider
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
-// re-reading it on each call so a rotated key file takes effect without
-// restarting the process.
+// re-reading it on each call, so a changed key file is presented from the next
+// operation on, without restarting the process. Changing the file does not
+// re-key a container that already exists: it still opens only with the
+// passphrase its keyslot holds.
 func FileKeyProvider(path string) KeyProvider { return luks.FileKeyProvider(errScope, path) }
 
 // StaticKeyProvider returns a KeyProvider backed by a fixed passphrase, held in

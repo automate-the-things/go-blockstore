@@ -80,9 +80,11 @@ const (
 	SettingEncrypted = "encrypted"
 
 	// SettingLUKSKeyFile is the path to a file holding the LUKS passphrase. It
-	// is read on every operation that needs one, so a rotated file takes effect
-	// without restarting the process; the file's bytes are the passphrase,
-	// trailing newline included.
+	// is read on every operation that needs one, so a changed file is presented
+	// from the next operation on, without restarting the process. Changing the
+	// file does not re-key a container that already exists: it still opens only
+	// with the passphrase its keyslot holds. The file's bytes are the
+	// passphrase, trailing newline included.
 	//
 	// It must be an absolute path in cleaned form, and it must NOT be the file
 	// named by SettingReplicationSecretFile: that secret authenticates the peer
