@@ -89,7 +89,7 @@ func newLoopContainer(t *testing.T) loopContainer {
 	runLVM(t, "lvcreate", "--yes", "--name", volume, "--extents", "100%FREE", "--setautoactivation", "n", vg)
 
 	c := loopContainer{
-		device:  filepath.Join("/dev", vg, volume),
+		device:  fmt.Sprintf("/dev/%s/%s", vg, volume),
 		mapping: fmt.Sprintf("bs-%s_%s", vg, volume),
 	}
 	if err := (Native{}).Format(context.Background(), c.device, luksTestPassphrase(t)); err != nil {
@@ -115,10 +115,10 @@ func runLVM(t *testing.T, name string, args ...string) {
 // that is free when it should be held.
 func writeLockIsFree(path string) (free bool, err error) {
 	var device unix.Stat_t
-	if err := unix.Stat(path, &device); err != nil {
+	if err = unix.Stat(path, &device); err != nil {
 		return false, fmt.Errorf("stat %s: %w", path, err)
 	}
-	if err := unix.Mkdir("/run/cryptsetup", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+	if err = unix.Mkdir("/run/cryptsetup", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
 		return false, fmt.Errorf("creating /run/cryptsetup: %w", err)
 	}
 	lock := fmt.Sprintf("/run/cryptsetup/L_%d:%d", unix.Major(device.Rdev), unix.Minor(device.Rdev))

@@ -315,7 +315,7 @@ func TestLockFailuresKeepTheirClass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := closed.Close(); err != nil {
+	if err = closed.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	deadline := time.Now().Add(lockWait)
