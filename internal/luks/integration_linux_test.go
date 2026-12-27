@@ -160,7 +160,11 @@ func requireDevTidiedByHost(t *testing.T) {
 	t.Helper()
 	pid := strconv.Itoa(os.Getpid())
 	name, uuid := "bs-bsit"+pid+"x0_probe", "BSIT-PROBE-"+pid // pkg/local counts from 1
+	remove := func() (removal, error) { return removeTarget(uuid, name) }
+	target := name + " with the UUID " + uuid
+	const interval = 50 * time.Millisecond
 	err := probeDevTidying(devProbe{
+		target: target,
 		create: func() (uint64, error) {
 			if err := devmapper.Create(name, uuid); err != nil {
 				return 0, err
@@ -176,8 +180,8 @@ func requireDevTidiedByHost(t *testing.T) {
 				err = errors.New("device-mapper has no target with the UUID " + uuid + " after making it")
 			}
 			if err != nil {
-				_, removal := removeTarget(uuid, name)
-				return 0, errors.Join(err, removal)
+				_, cleanup := removeOrRetry(remove, target, interval)
+				return 0, errors.Join(err, cleanup)
 			}
 			return status.Dev, nil
 		},
@@ -189,9 +193,9 @@ func requireDevTidiedByHost(t *testing.T) {
 			}
 			return true
 		},
-		remove:   func() (bool, error) { return removeTarget(uuid, name) },
+		remove:   remove,
 		patience: 10 * time.Second, // more than go-luks2's own wait
-		interval: 50 * time.Millisecond,
+		interval: interval,
 	})
 	if err != nil {
 		t.Fatalf("this host cannot run the test: the files of a removed target would stay in /dev, "+
@@ -350,7 +354,8 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 }
 
 // removeTarget removes the target whose device-mapper UUID is uuid, whatever its
-// name, and reports whether there was one. The kernel finds and removes it in one
+// name, and reports what became of it. When that is mayBeLive, the error is why it was not
+// removed; otherwise the target is gone, and an error is about its files in /dev. The kernel finds and removes it in one
 // call, so no other target can be removed in its place: a removal by name would
 // take whichever has the name by then.
 //
@@ -361,10 +366,10 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 // where udev does not, and they would stay after a removal that is not go-luks2's, and
 // lead to the next device that gets the number; so newLoopContainer refuses such a host
 // before anything is created (requireDevTidiedByHost).
-func removeTarget(uuid, made string) (bool, error) {
+func removeTarget(uuid, made string) (removal, error) {
 	control, err := os.OpenFile(mapperControl, os.O_RDWR, 0)
 	if err != nil {
-		return false, fmt.Errorf("opening device-mapper's control device: %w", err)
+		return mayBeLive, fmt.Errorf("opening device-mapper's control device: %w", err)
 	}
 	defer func() { _ = control.Close() }()
 
@@ -383,12 +388,12 @@ func removeTarget(uuid, made string) (bool, error) {
 		}
 		switch {
 		case errno == 0:
-			return true, errors.Join(unknown, requireEntriesGone(entries))
+			return wasRemoved, errors.Join(unknown, requireEntriesGone(entries))
 		case errno == unix.ENXIO: // there was none, or it went away after it was seen here
-			return false, errors.Join(unknown, requireEntriesGone(entries))
+			return wasGone, errors.Join(unknown, requireEntriesGone(entries))
 		case errno == unix.EINTR, errno == unix.EBUSY && time.Now().Before(deadline):
 		default:
-			return false, fmt.Errorf("removing the target with the UUID %s: %w", uuid, errno)
+			return mayBeLive, fmt.Errorf("removing the target with the UUID %s: %w", uuid, errno)
 		}
 	}
 }
