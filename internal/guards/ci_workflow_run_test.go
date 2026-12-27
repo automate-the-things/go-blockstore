@@ -16,6 +16,7 @@
 package guards
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -54,7 +55,7 @@ type ciScenario struct {
 	name string
 
 	event      string
-	labels     []string
+	labels     string // the pull request's, in JSON; empty when the event has none
 	base, head string // the pull request's commits; empty for other events
 	repo       string // what the checkout step would provide
 
@@ -62,6 +63,8 @@ type ciScenario struct {
 	canceled      bool     // the run is stopped when the jobs that need none are over
 	env           []string // more environment for the steps
 	unset         string   // a variable that the steps do not have
+
+	given map[string]string // a variable of the classify step, instead of what its expression gives
 
 	results map[string]string // a job's result, instead of the simulated one
 	outputs map[string]string // an output of `changes`, instead of the real one
@@ -335,6 +338,17 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"output the job output reads", "changes", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
 		{"event the step reads", "changes", "EVENT: ${{", "EVENTX: ${{", docsOnly},
 		{"label the step reads", "changes", "CI_FULL_LABEL: ${{", "CI_FULL_LABELX: ${{", docsOnly},
+		{"labels the step reads", "changes", " LABELS: ${{", " LABELSX: ${{", docsOnly},
+		{"no check of the labels", "changes", "elif ! named=$(", "elif false && ! named=$(", "the event has no labels"},
+		{"missing labels taken for an empty list", "changes", "| fromjson |", "| fromjson // [] |", "the event has no labels"},
+		{"names of the labels in place of the labels", "changes", "toJSON(github.event.pull_request.labels)", "toJSON(github.event.pull_request.labels.*.name)", "the event has no labels"},
+		{"labels that are no array", "changes", `type == "array" and `, "", "the labels are no array, but have names"},
+		{"a label without a name", "changes", `type == "string" and . != ""`, `. == null or type == "string" and . != ""`, "a label has no name"},
+		{"a name that is not text", "changes", `type == "string" and . != ""`, `. != null and . != ""`, "the name of a label is a number"},
+		{"a name that is empty", "changes", ` and . != ""`, "", "the name of a label is empty"},
+		{"status of reading the labels", "changes", "2>&1) || [", "2>&1 || :) || [", "jq fails after it answered"},
+		{"an answer about the labels that nobody reads", "changes", ` || [ "$named" != true ]`, "", "a label has no name"},
+		{"what jq says printed as it is", "changes", `show "jq said" "$named"`, `echo "$named"`, "jq complains with a command"},
 		{"label the checkout reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'", "docs only with the label ci:full"},
 		{"event the checkout reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'", docsOnly},
 		{"checkout id", "changes", "id: checkout", "id: checkoutX", docsOnly},
@@ -446,7 +460,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 	// pull is a pull request, without the label, that needs these jobs.
 	pull := func(name string, p ciPull, docsOnly bool) ciScenario {
 		sc := ciScenario{
-			name: name, event: "pull_request", base: p.base, head: p.head, repo: p.dir,
+			name: name, event: "pull_request", labels: "[]", base: p.base, head: p.head, repo: p.dir,
 			wantDocsOnly: "false", wantCheckout: true, wantRan: ciJobsAll, wantGate: "success",
 		}
 		if docsOnly {
@@ -672,11 +686,58 @@ func ciScenarios(t *testing.T) []ciScenario {
 	late.wantDocsOnly, late.wantGate = "true", "failure"
 	scenarios = append(scenarios, silent, late)
 
-	labeled := pull("docs only with the label ci:full", docs, false)
-	labeled.labels, labeled.wantCheckout = []string{"docs", "ci:full"}, false
-	other := pull("docs only with another label", docs, true)
-	other.labels = []string{"docs", "ci:fullest"}
-	scenarios = append(scenarios, labeled, other)
+	// labeled is the documentation-only pull request with these labels.
+	labeled := func(name, labels string, docsOnly bool) ciScenario {
+		sc := pull(name, docs, docsOnly)
+		sc.labels = labels
+		return sc
+	}
+	full := labeled("docs only with the label ci:full", `[{"name": "docs"}, {"name": "ci:full"}]`, false)
+	upper := labeled("docs only with the label CI:Full", `[{"name": "CI:Full"}]`, false)
+	full.wantCheckout, upper.wantCheckout = false, false
+	scenarios = append(scenarios, full, upper,
+		labeled("docs only with another label", `[{"name": "docs"}, {"name": "ci:fullest"}]`, true),
+		labeled("docs only with a command in a label", `[{"name": "\n::error::a"}, {"name": "$(exit 1) ##[error]b"}]`, true),
+		labeled("the list of labels is empty", "[]", true),
+
+		// No list that can be read: nobody knows whether it holds ci:full.
+		labeled("the event has no labels", "", false),
+		labeled("the labels are null", "null", false),
+		labeled("the labels are text", `"docs"`, false),
+		labeled("the labels are no array, but have names", `{"a": {"name": "docs"}}`, false),
+		labeled("a label is null", `[{"name": "docs"}, null]`, false),
+		labeled("a label is text", `[{"name": "docs"}, "docs"]`, false),
+		labeled("a label has no name", `[{"name": "docs"}, {"id": 1}]`, false),
+		labeled("the name of a label is null", `[{"name": "docs"}, {"name": null}]`, false),
+		labeled("the name of a label is a number", `[{"name": "docs"}, {"name": 1}]`, false),
+		labeled("the name of a label is a list", `[{"name": "docs"}, {"name": ["ci:full"]}]`, false),
+		labeled("the name of a label is empty", `[{"name": "docs"}, {"name": ""}]`, false),
+		replacing("jq is not there", docs, "jq", `echo "jq: command not found" >&2; return 127`),
+		replacing("jq says nothing", docs, "jq", "return 0"),
+		replacing("jq fails after it answered", docs, "jq", `command jq "$@"; return 1`),
+		replacing("jq complains with a command", docs, "jq", `echo "::error::said by jq" >&2; return 5`))
+
+	// Each value that the step reads, when the host hands over nothing for it.
+	noEvent := pull("the event has no name", docs, false)
+	noEvent.event, noEvent.wantCheckout = "", false
+	noBase := pull("the event names no base", docs, false)
+	noBase.base = ""
+	noBaseHead := pull("the head is checked out, the event names no base", onHead, false)
+	noBaseHead.base = ""
+	noCommits := pull("the event names no base and no head", docs, false)
+	noCommits.base, noCommits.head = "", ""
+	scenarios = append(scenarios, noEvent, noBase, noBaseHead, noCommits)
+	for _, given := range []struct{ name, variable, value string }{
+		{"the labels are not handed over", "LABELS", ""},
+		{"the labels do not parse", "LABELS", `[{"name": "docs"}`},
+		{"the labels are two lists", "LABELS", "[] []"},
+		{"no answer whether the label is there", "CI_FULL_LABEL", ""},
+		{"no outcome of the checkout", "CHECKOUT", ""},
+	} {
+		sc := pull(given.name, docs, false)
+		sc.given = map[string]string{given.variable: given.value}
+		scenarios = append(scenarios, sc)
+	}
 
 	on := func(event string) ciScenario {
 		return ciScenario{
@@ -876,14 +937,41 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 }
 
 // context holds the event's values. The pull request's are empty, but known,
-// for another event.
+// for another event. As on the host, labels that are missing are null, and their
+// names are the same empty list as those of an empty one.
 func (sc *ciScenario) context() map[string]any {
+	var labels any
+	if sc.labels != "" {
+		if err := json.Unmarshal([]byte(sc.labels), &labels); err != nil {
+			breakf("labels %q: %v", sc.labels, err)
+		}
+	}
 	return map[string]any{
 		"github.event_name":                       sc.event,
 		"github.event.pull_request.base.sha":      sc.base,
 		"github.event.pull_request.head.sha":      sc.head,
-		"github.event.pull_request.labels.*.name": sc.labels,
+		"github.event.pull_request.labels":        labels,
+		"github.event.pull_request.labels.*.name": ciNames(labels),
 	}
+}
+
+// ciNames is what `.*.name` finds: it passes over an entry without a name, and
+// finds nothing in what has no entries. A name that is not text is left out too:
+// it equals no text.
+func ciNames(value any) []string {
+	entries, _ := value.([]any)
+	if object, ok := value.(map[string]any); ok {
+		entries = slices.Collect(maps.Values(object))
+	}
+	names := []string{} // in JSON a list, and not null
+	for _, entry := range entries {
+		if object, ok := entry.(map[string]any); ok {
+			if name, ok := object["name"].(string); ok {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 // runCISteps runs the steps of one job and returns its result. Until the
@@ -950,7 +1038,11 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		if step.has("env") {
 			env := step.child("env")
 			for _, key := range env.keys {
-				cmd.Env = append(cmd.Env, key+"="+ciInterpolate(env.scalar(key), context))
+				value := ciInterpolate(env.scalar(key), context)
+				if given, instead := sc.given[key]; instead && job.name() == "changes" {
+					value = given
+				}
+				cmd.Env = append(cmd.Env, key+"="+value)
 			}
 		}
 		printed, err := cmd.CombinedOutput()
@@ -1190,6 +1282,15 @@ func (e *ciExpression) call(function string) any {
 	if status, known := e.context[function+"()"]; known { // see ciCondition
 		e.expect(")")
 		return status
+	}
+	if function == "toJSON" {
+		value := e.or()
+		e.expect(")")
+		text, err := json.MarshalIndent(value, "", "  ")
+		if err != nil {
+			breakf("expression %q: %v", e.text, err)
+		}
+		return string(text)
 	}
 	if function == "contains" {
 		list := e.or()
