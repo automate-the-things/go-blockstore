@@ -293,6 +293,15 @@ func TestMountPropagationVocabulary(t *testing.T) {
 		t.Error("the remedy does not carry the --privileged warning")
 	}
 
+	// Kubernetes accepts Bidirectional only on a privileged container, so a
+	// blanket warning would contradict the fix the same remedy gives.
+	if strings.Contains(remedy, neverPrivileged) {
+		t.Error("the remedy requires privileged: true and then forbids it without an exception")
+	}
+	if !strings.Contains(remedy, "only exception") {
+		t.Error("the remedy does not say that privileged: true for Bidirectional is an exception")
+	}
+
 	// And the rendered error names what was actually looked at.
 	if !strings.Contains(err.Error(), "/mnt/data") {
 		t.Errorf("the finding does not name the mount: %v", err)

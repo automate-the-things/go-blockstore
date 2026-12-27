@@ -241,9 +241,12 @@ func (e *CapabilityError) Is(target error) bool {
 //
 // It is looked up per (capability, cause) first and falls back to a per-cause
 // answer, so a new capability inherits something useful rather than nothing.
-// NOTHING here ever suggests --privileged: that grants every capability, drops
-// the seccomp profile AND the LSM confinement, and exposes every host device,
-// which is the opposite of the deployment this package is guarding.
+// No remedy suggests --privileged as a way around a refusal: that grants every
+// capability, drops the seccomp profile AND the LSM confinement, and exposes
+// every host device, which is the opposite of the deployment this package is
+// guarding. The one exception is the mount propagation remedy: Kubernetes
+// accepts mountPropagation: Bidirectional only on a container with privileged:
+// true, so that remedy names it, for the storage component alone.
 func (e *CapabilityError) Remedy() string {
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
 		return specific
@@ -319,7 +322,10 @@ var mountPropagationRemedy = "The mount succeeded and is PRIVATE, so it exists o
 	"Docker — the host directory must itself be a shared mount (mount --make-rshared <dir> on the node, once) " +
 	"and the bind must carry the propagation: --mount type=bind,source=<dir>,target=<dir>,bind-propagation=rshared. " +
 	"Note that -v <dir>:<dir> WITHOUT :rshared produces exactly this finding. " +
-	"Verify with: findmnt -o TARGET,PROPAGATION <dir>, or the shared: field in /proc/self/mountinfo. " + neverPrivileged
+	"Verify with: findmnt -o TARGET,PROPAGATION <dir>, or the shared: field in /proc/self/mountinfo. " +
+	"privileged: true for Bidirectional is the only exception to the rule against privileged containers: " +
+	"Kubernetes refuses that propagation without it. Set it on the storage component's container and nowhere else. " +
+	"Do NOT use --privileged with Docker, where the shared bind above is enough, and never make the workload privileged."
 
 // causeRemedies is the per-cause fallback, used when no (capability, cause) row
 // is more specific.
