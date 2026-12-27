@@ -14,6 +14,7 @@
 package guards
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
 	"os"
@@ -252,6 +253,74 @@ func borrowers(result Result) []string {
 		from = append(from, name)
 	}
 	return from
+}
+
+// TestCustodyJudgesASharedFileInEveryConfiguration: a borrow in a file of every platform is
+// judged with the types each one gives it, and is counted and reported once.
+func TestCustodyJudgesASharedFileInEveryConfiguration(t *testing.T) {
+	const (
+		imports  = "import \"github.com/jeremyhahn/go-enclave\"\n\n"
+		embedded = "package luks\n\n" + imports + "type lentKey struct{ enclave.ByteAccess }\n"
+		named    = "package luks\n\n" + imports + "type lentKey struct{ ByteAccess enclave.ByteAccess }\n"
+		forward  = "package luks\n\nfunc (k lentKey) WithBytes(fn func([]byte) error) error {\n\treturn k.ByteAccess.WithBytes(fn)\n}\n"
+
+		promoted = "package p\n\n" + imports + "type sealed struct{ enclave.ByteAccess }\n"
+		declared = promoted + "\nfunc (s sealed) WithBytes(fn func([]byte) error) error { return nil }\n"
+		read     = "package p\n\nfunc read(s sealed) error {\n\treturn s.WithBytes(nil)\n}\n"
+	)
+	luks := func(linux, windows string) map[string]string {
+		return map[string]string{
+			"internal/luks/lent.go":         forward,
+			"internal/luks/lent_linux.go":   linux,
+			"internal/luks/lent_windows.go": windows,
+		}
+	}
+	const forwarding = "internal/luks.lentKey.WithBytes is a forwarding window"
+	for name, tc := range map[string]struct {
+		files map[string]string
+		seen  int    // how often the forwarding window is counted
+		at    string // where the one finding is; none if empty
+		says  string
+	}{
+		"a forward on both":         {files: luks(embedded, embedded), seen: 1},
+		"a forward on the first":    {files: luks(embedded, named), seen: 1, at: "internal/luks/lent.go:4", says: forwarding},
+		"a forward on the second":   {files: luks(named, embedded), seen: 1, at: "internal/luks/lent.go:4", says: forwarding},
+		"a forward on neither":      {files: luks(named, named), seen: 1, at: "internal/luks/lent.go:4", says: forwarding},
+		"outside every window":      {files: map[string]string{"pkg/p/p.go": read, "pkg/p/p_linux.go": promoted, "pkg/p/p_windows.go": declared}, at: "pkg/p/p.go:4", says: "is called from pkg/p.read"},
+		"outside, the other way":    {files: map[string]string{"pkg/p/p.go": read, "pkg/p/p_linux.go": declared, "pkg/p/p_windows.go": promoted}, at: "pkg/p/p.go:4", says: "is called from pkg/p.read"},
+		"outside, the same on both": {files: map[string]string{"pkg/p/p.go": read, "pkg/p/p_linux.go": promoted, "pkg/p/p_windows.go": promoted}, at: "pkg/p/p.go:4", says: "is called from pkg/p.read"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTree(t, root, map[string]string{"internal/luks/key.go": anchorOnly})
+			writeTree(t, root, tc.files)
+
+			result, evidence, err := scanCustody(root)
+			if err != nil {
+				t.Fatalf("scanCustody: %v", err)
+			}
+			// More than one borrow in the anchor would be a finding, so it is counted once too.
+			if got := evidence.windowsSeen["internal/luks:lentKey.WithBytes"]; got != tc.seen {
+				t.Errorf("the forwarding window was counted %d times, want %d", got, tc.seen)
+			}
+			if got := evidence.windowsSeen["internal/luks:FileKeyProvider"]; got != 1 {
+				t.Errorf("the anchor was counted %d times, want 1", got)
+			}
+			if tc.at == "" {
+				if len(result.Findings) != 0 {
+					t.Errorf("want no finding, got %v", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 {
+				t.Fatalf("want one finding, got %d: %v", len(result.Findings), result.Findings)
+			}
+			found := result.Findings[0]
+			if at := fmt.Sprintf("%s:%d", found.File, found.Line); at != tc.at || !strings.Contains(found.Message, tc.says) {
+				t.Errorf("the finding is %v, want one at %s that says %q", found, tc.at, tc.says)
+			}
+		})
+	}
 }
 
 // TestCustodyFindsABorrowInAPackageUnrelatedToTheEnclave: a package can read an enclave
