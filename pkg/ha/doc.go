@@ -30,10 +30,12 @@
 // A replicated volume is guarded by two mechanisms that compose, at different
 // scopes:
 //
-//   - The providers' per-volume flock is HOST-LOCAL lifecycle serialization.
-//     It keeps two processes on the same machine from running overlapping
-//     lifecycle operations against one volume. It says nothing about any other
-//     host.
+//   - The provider's own lock is HOST-LOCAL lifecycle serialization. It keeps
+//     overlapping lifecycle operations off one volume and says nothing about
+//     any other host. How far it reaches on this one depends on the provider:
+//     the local provider takes a per-volume flock, which holds between
+//     processes, and the drbd provider takes a mutex, which holds only between
+//     callers of one Provider value.
 //   - The Coordinator lease is CROSS-NODE ownership. It says which node of the
 //     pair may hold the primary role. It says nothing about what else is
 //     running on that node.
@@ -132,19 +134,19 @@
 // which is why [Config.Validate] requires RenewInterval*3 <= LeaseTTL and why
 // the default is LeaseTTL/3.
 //
-// What that buys, counted exactly: renewals are attempted at T/3, 2T/3 and T
-// for a deadline at T, so TWO of them land strictly before the deadline — a
-// first attempt and one retry. The third is already at the deadline and is the
-// one the contract says will report the lease as lost rather than extend it. A
-// deployment that wants more than one retry sets RenewInterval below LeaseTTL/3
-// rather than assuming the default provides it.
+// What that buys, for a deadline at T and renewals that fail at once: attempts
+// at T/3 and 2T/3, and then, because the wait is never more than half of what
+// remains (see below), at 5T/6, 11T/12 and so on up to the deadline. A renewal
+// that is slow to fail uses up that room itself, so a deployment that wants
+// more attempts early in the lease sets RenewInterval below LeaseTTL/3.
 //
 // The cadence is measured against the DEADLINE, not against the moment the last
 // call returned, and the two differ exactly when it matters. An acquire or renew
 // that consumed most of the TTL leaves the controller with far less than a full
 // interval of lease; waiting one anyway would let it expire without a single
 // attempt to keep it. So the wait is the interval or HALF of what remains,
-// whichever is smaller. Halving rather than clamping to a fixed lead time is
+// whichever is smaller, but at least 20ms while that much of the lease is
+// left. Halving rather than clamping to a fixed lead time is
 // what keeps a struggling lease from becoming a busy loop: every attempt leaves
 // as much room as it consumed, so the delays shrink toward the deadline instead
 // of collapsing to zero against a backend that is already slow.
@@ -169,10 +171,13 @@
 // before the promotion did — which is exactly when a promotion started under it
 // would outlive it.
 //
-// It is checked twice per reconcile for that second reason. The guard is itself
-// a check-then-act, and the act is the promotion, so the authoritative check is
-// the one immediately before it; the earlier one only avoids issuing a read
-// whose answer could not be acted on anyway.
+// A reconcile that promotes checks it twice for that second reason. The guard
+// is itself a check-then-act, and the act is the promotion, so the
+// authoritative check is the one immediately before it. The earlier one comes
+// before the replication-state read, so it applies to a copy that is already
+// primary too. A refusal by either withdraws a standing primary announcement
+// and reports [ErrLeaseTooShort]; it demotes nothing, and the next reconcile
+// decides again.
 //
 // A failed renewal does not fence. Done is the authority on whether the lease
 // still exists, not the spelling of an error, so a renewal error is recorded
@@ -185,8 +190,9 @@
 // without qualification: it initiates no promotion until it is elected again.
 //
 // "Immediately" has to reach work already in flight, not just the next
-// iteration of a loop, so every provider call the controller makes while
-// leading is issued with a context that is canceled the moment Done closes.
+// iteration of a loop, so every replication-state read and every promotion is
+// issued with a context that is canceled the moment Done closes. Only the
+// demotes run on a context of their own.
 // A promotion in progress when the lease dies is aborted rather than allowed
 // to complete, and if it completed anyway the controller treats it as void:
 // it drops its primary announcement, whatever the call reported.
@@ -199,13 +205,14 @@
 //
 // That demote is best-effort and is REPORTED, never assumed. DRBD refuses to
 // demote a device that is open, which is the provider refusing to pull a live
-// device out from under its user; a fenced controller whose demote failed says
-// so in its Status rather than claiming the node was fenced.
+// device out from under its user; a fenced controller whose demote failed adds
+// [ErrRoleNotYielded] to the fence in Status.Err, and keeps it there while it
+// campaigns again.
 //
-// When a lease ends in the same instant the manager is stopped, fencing wins
-// the tie deliberately. Both exits demote, so nothing unsafe turns on it, but
-// only one of them records that this node was fenced — and on a node that was,
-// that is the fact an investigation turns on.
+// When a lease ends in the same instant the manager is stopped, either exit may
+// be taken. Both demote, and both record that this node was fenced: the
+// shutdown path checks the lease again after its demote. On a node that was
+// fenced, that is the fact an investigation turns on.
 //
 // # This is a control-plane fence, not a data-plane fence
 //
@@ -302,12 +309,11 @@
 //
 // # Roles, not filesystems: the settled composition
 //
-// The controller drives Promote and Demote. It does not Mount, Unmount,
-// format, or open a LUKS mapping, and it will not grow those. Mounting is the
-// workload orchestrator's step, taken after the controller reports that this
-// node is primary.
+// The controller drives Promote and Demote. It does not call Mount or Unmount,
+// and it will not grow those. Mounting is the workload orchestrator's step,
+// taken after the controller reports that this node is primary.
 //
-// Four reasons, in the order they bite:
+// Three reasons, in the order they bite:
 //
 //  1. Role and namespace have different owners and different lifetimes. The
 //     lease decides which node may write. What is written, and where it appears
@@ -320,15 +326,29 @@
 //  3. It keeps the fenced path cheap and total. On lease loss the controller
 //     has a single role to hand back, not a stack to unwind under a deadline
 //     that has already passed.
-//  4. It decides LUKS layering in advance: when the drbd provider grows it,
-//     luksOpen goes with Mount, because a LUKS
-//     mapping is a namespace object with the mount's lifetime, not the role's,
-//     so it belongs with Mount on the workload side. Promote stays the one
-//     operation whose success means "this node may write".
 //
-// The seam that makes this usable is Config.Observer: the controller reports
-// every phase transition, so an orchestrator mounts when it is told the node
-// became primary and unmounts when it is told the node was fenced.
+// A LUKS mapping goes with the role and not with the mount. DRBD denies every
+// open of a Secondary's device, so an encrypted drbd volume has its container
+// opened by the provider's Promote and closed by its Demote. The controller
+// sees neither step, but a container that cannot be opened is a failed
+// promotion, and one that cannot be closed is a failed demote.
+//
+// The seam that makes this usable is Config.Observer: it is called whenever the
+// phase, Status.Primary or the text of Status.Err changes, so an orchestrator
+// mounts when Primary turns true and unmounts when it is told the node was
+// fenced. Primary can also turn false while the phase stays leading, on a
+// refusal or a failed promotion; that withdraws the announcement and demotes
+// nothing.
+//
+// A graceful stop gives no such notice: Primary stays true until the shutdown
+// demote has returned. An orchestrator therefore unmounts BEFORE it cancels the
+// context passed to [Controller.Manage], because a device still mounted makes
+// that demote fail.
+//
+// [Controller.Status] answers the same question on request, for a volume that
+// is managed at that moment. It is not where a shutdown's outcome is read: once
+// Manage has returned it reports [ErrNotManaged], so the last Status reaches
+// only the Observer.
 //
 // The lease holder therefore promotes but does not mount. Reason 2 above
 // settles it: the controller would own an operation it could not
@@ -344,14 +364,16 @@
 // Canceling the context passed to [Controller.Manage] stops the loop. While
 // leading, the controller HOLDS the lease across the demote — renewing it until
 // the demote returns, the lease ends, or Config.ActionTimeout elapses — and
-// releases it only if the demote succeeded, so the peer takes over at once.
+// releases it only if the demote succeeded, so the peer takes over at its next
+// attempt, at most one Config.RetryInterval later.
 //
 // The alternative, when the demote fails, is to leave the lease to expire, and
 // it is worth knowing what that costs. The peer waits out whatever remains of
 // the last acknowledged lease, which at a ttl/3 cadence is between two thirds
 // of the TTL and all of it — 10 to 15 seconds for the defaults, averaging about
 // 12.5 — plus up to one Config.RetryInterval before it tries again. Releasing
-// cleanly costs none of that, which is why the demote is attempted first.
+// cleanly costs only the second part, which is why the demote is attempted
+// first.
 //
 // Holding it is the difference between the planned case and the crash. A demote
 // can take longer than the lease has left, and letting it lapse mid-demote
