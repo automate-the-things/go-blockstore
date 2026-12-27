@@ -321,7 +321,7 @@ func TestCIWorkflowStructure(t *testing.T) {
 			change{name: step + ", its own error with a name", job: "security", step: where, old: "KILLED by", changed: "KILLED in $(ls) by"})
 	}
 	changes = append(changes, change{
-		name: "a new error of a step while the commands are stopped", job: "test",
+		name: "a new error of a step while the commands are stopped", job: "test", step: "name: Run tests with coverage\n",
 		old: "            exit 1\n", changed: "            echo \"::error::too little coverage\"\n            exit 1\n",
 	})
 	for _, change := range changes {

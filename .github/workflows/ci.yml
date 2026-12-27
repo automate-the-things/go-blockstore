@@ -294,9 +294,14 @@ jobs:
           echo "::stop-commands::${token//[[:space:]]/}"
           set -euo pipefail
           # A runner can use a workspace again. What is left there goes first, before
-          # git could read a setting in it. The slash follows a symbolic link.
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
           cd "${GITHUB_WORKSPACE:?}"
-          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -547,9 +552,14 @@ jobs:
           echo "::stop-commands::${token//[[:space:]]/}"
           set -euo pipefail
           # A runner can use a workspace again. What is left there goes first, before
-          # git could read a setting in it. The slash follows a symbolic link.
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
           cd "${GITHUB_WORKSPACE:?}"
-          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -627,9 +637,14 @@ jobs:
           echo "::stop-commands::${token//[[:space:]]/}"
           set -euo pipefail
           # A runner can use a workspace again. What is left there goes first, before
-          # git could read a setting in it. The slash follows a symbolic link.
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
           cd "${GITHUB_WORKSPACE:?}"
-          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
@@ -845,9 +860,14 @@ jobs:
           echo "::stop-commands::${token//[[:space:]]/}"
           set -euo pipefail
           # A runner can use a workspace again. What is left there goes first, before
-          # git could read a setting in it. The slash follows a symbolic link.
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
           cd "${GITHUB_WORKSPACE:?}"
-          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
           git init --quiet
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and

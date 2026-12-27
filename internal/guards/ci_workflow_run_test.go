@@ -348,6 +348,10 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 // ciUsedName is the scenario of a workspace with the files of an older run.
 const ciUsedName = "a workspace used before"
 
+// ciLinkName is the scenario of a workspace that is a symbolic link to a directory
+// with a file.
+const ciLinkName = "the workspace is a symbolic link"
+
 // ciStuckName is the scenario of a file that cannot be removed.
 const ciStuckName = "find names files with a command and fails"
 
@@ -377,6 +381,7 @@ type ciCheckoutCase struct {
 	commit string // the commit that the host starts the run for
 
 	noToken bool // the run has no token
+	link    bool // the workspace is a symbolic link
 
 	used func(workspace *ciRepo) // leaves there what an older run left
 	env  []string                // more environment
@@ -412,6 +417,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	const (
 		fetch    = `"${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null`
 		checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
+		linked   = `if [ -L "${GITHUB_WORKSPACE%/}" ]; then` + "\n"
 	)
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
@@ -419,6 +425,8 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	mistakes := []mistake{
 		{"the old files stay", " -delete\n", "\n", ciUsedName, "the files that differ from the commit"},
 		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
+		{"a workspace that is a link", linked, "if false; then\n", ciLinkName, "the step passed"},
+		{"the files behind a link go", linked, `find "$GITHUB_WORKSPACE/" -mindepth 1 -delete` + "\n" + ciStepIndent + linked, ciLinkName, "the directory behind the link holds []"},
 		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
 		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
 		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
@@ -475,6 +483,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 				workspace.t.Fatal(err)
 			}
 		}},
+		{name: ciLinkName, repo: p.dir, commit: commit, link: true, fails: "the workspace is a symbolic link"},
 		// A stand-in, because root can remove every file.
 		{name: ciStuckName, repo: p.dir, commit: commit, fails: strings.TrimSpace(ciPrinted), env: []string{"SAYS=" + ciPrinted,
 			`BASH_FUNC_find%%=() { builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 1; }`}},
@@ -512,6 +521,16 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 
 	if c.used != nil {
 		c.used(workspace)
+	}
+	target := &ciRepo{t: t, dir: filepath.Join(work, "target")}
+	if c.link {
+		target.write("kept", "not of a run\n")
+		if err := os.Remove(workspace.dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target.dir, workspace.dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	var stdout, stderr string
@@ -553,6 +572,12 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	for _, text := range []string{ciSecret, "x-access-token"} {
 		if held, err := ciHolding(work, text); err != nil || len(held) > 0 {
 			wrongf("files that hold %q: %q, %w", text, held, err)
+		}
+	}
+	if c.link {
+		// Not a file less, and not one more.
+		if held, err := ciHolding(target.dir, ""); err != nil || !slices.Equal(held, []string{"kept"}) {
+			wrongf("the directory behind the link holds %q, %w, want the file that was there", held, err)
 		}
 	}
 	switch {
