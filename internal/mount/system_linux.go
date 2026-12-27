@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
 // The MS_* bits the option table names, aliased so the table itself compiles on
@@ -63,8 +65,9 @@ func pinDirectory(path string) (int, error) {
 		return -1, fmt.Errorf("go-blockstore/mount: resolving %q needs openat2, which this kernel does not provide; "+
 			"Linux 5.6 or newer is required to mount safely: %w", path, err)
 	case errors.Is(err, unix.ELOOP):
-		return -1, fmt.Errorf("go-blockstore/mount: %q, or a directory above it, is a symbolic link; "+
-			"a mount target must be a real directory: %w", path, err)
+		// The path itself is what is wrong, so this is invalid input and not a failed mount.
+		return -1, fmt.Errorf("go-blockstore/mount: %w: %q, or a directory above it, is a symbolic link; "+
+			"a mount target must be a real directory: %w", common.ErrInvalidArgument, path, err)
 	default:
 		return -1, fmt.Errorf("go-blockstore/mount: resolving %q: %w", path, err)
 	}
