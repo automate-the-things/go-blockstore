@@ -100,7 +100,10 @@ var plantedViolations = map[string][]Finding{
 		{File: "pkg/other/custody_fixture.go", Line: 129}, // through a narrower interface
 		{File: "pkg/other/custody_fixture.go", Line: 139}, // a wrapper whose WithBytes has another signature
 		// Rule 1 in the forwarding window: what it passes on is not its own callback.
-		{File: "internal/luks/lentkey_linux.go", Line: 8},   // a callback of its own
+		{File: "internal/luks/lentkey_linux.go", Line: 14},  // its receiver, replaced
+		{File: "internal/luks/lentkey_linux.go", Line: 17},  // its embedded ByteAccess, replaced
+		{File: "internal/luks/lentkey_linux.go", Line: 21},  // the same, through its address
+		{File: "internal/luks/lentkey_linux.go", Line: 23},  // a callback of its own
 		{File: "internal/luks/lentkey_windows.go", Line: 9}, // its parameter, assigned to first
 		// Rule 2: each key-taking Backend method, called from outside internal/luks.
 		{File: "pkg/other/custody_fixture.go", Line: 33}, // b.Format
@@ -244,6 +247,10 @@ func (k lentKey) WithBytes(fn func([]byte) error) error {
 		"the parameter, by its address": {"\tp := &fn\n\t*p = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"another enclave":               {"\treturn other.WithBytes(fn)\n", true},
 		"a method value":                {"\tborrow := k.ByteAccess.WithBytes\n\treturn borrow(fn)\n", true},
+		"the receiver, assigned first":  {"\tk = lentKey{other}\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the field, assigned first":     {"\tk.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, by its address":  {"\tp := &k\n\tp.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the field, by its address":     {"\tp := &k.ByteAccess\n\t*p = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
