@@ -1462,6 +1462,7 @@ func requireOwnUUID(t *testing.T, device, name string) string {
 func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 	device := newFastContainerFile(t)
 	errActivate := errors.New("the activation failed")
+	errActive := &dmcrypt.Error{Op: "Activate", Kind: dmcrypt.ErrActive}
 	const mapping = "bs-vg_vol"
 	long := strings.Repeat("x", dmcrypt.MaxNameLength) // its UUID is cut
 	own := fakeBlock{kname: "dm-1", dev: "252:1", name: mapping, uuid: requireOwnUUID(t, device, mapping)}
@@ -1494,6 +1495,7 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 		before    []fakeBlock
 		blind     bool // sysfs is unreadable before the activation
 		activate  func(t *testing.T, root string)
+		err       error // what the activation returns, when not errActivate
 		succeeds  bool
 		stillLive []string // what the error says of the target; none if it is the activation's alone
 	}{
@@ -1528,10 +1530,15 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 		"a mapping that was there before":            {before: []fakeBlock{own}},
 		"one that was there before, renamed since":   {before: []fakeBlock{own}, activate: appears(renamed)},
 		"another container's mapping":                {activate: appears(foreign)},
-		"success":                                    {activate: appears(own), succeeds: true},
-		"success, with sysfs unreadable":             {blind: true, succeeds: true},
+		"another open of the container was first":    {activate: appears(own), err: errActive},
+		"success":                        {activate: appears(own), succeeds: true},
+		"success, with sysfs unreadable": {blind: true, succeeds: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			failure := errActivate
+			if tc.err != nil {
+				failure = tc.err
+			}
 			root := newSysfs(t, tc.before...)
 			if tc.blind {
 				blind(t, root)
@@ -1548,7 +1555,7 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 					if tc.succeeds {
 						return &dmcrypt.Mapping{Name: name}, nil
 					}
-					return nil, errActivate
+					return nil, failure
 				},
 				release: (*containerLock).release,
 				sysfs:   root,
@@ -1559,7 +1566,7 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, errActivate) {
+			if !errors.Is(err, failure) {
 				t.Fatalf("openMapping = %v, want it to match the activation's error", err)
 			}
 			if got, want := errors.Is(err, dmcrypt.ErrStillLive), tc.stillLive != nil; got != want {
@@ -1570,7 +1577,7 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 					t.Errorf("openMapping = %v, want it to say %s", err, part)
 				}
 			}
-			if want := device + ": " + errActivate.Error(); tc.stillLive == nil && err.Error() != want {
+			if want := device + ": " + failure.Error(); tc.stillLive == nil && err.Error() != want {
 				t.Errorf("openMapping = %q, want %q as it was", err, want)
 			}
 		})
