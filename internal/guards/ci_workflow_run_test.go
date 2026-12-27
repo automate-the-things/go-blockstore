@@ -1637,10 +1637,6 @@ func computesMerges(t *testing.T, p ciPull) bool {
 	return false
 }
 
-// ciWeaker says that this host shows less than the tests can show, for want of a
-// newer tool. The caller checks what there is to see here, and that is enough on a
-// desk. In CI it is a failure, or the full check could end there and nobody would
-// know. Both hosts of the workflow set CI.
 // ciPrivate serves the directory of a repository over HTTP to whoever has ciSecret,
 // and returns the address. It answers anybody else as both hosts do for a private
 // repository. The address is empty where git comes without its server.
@@ -1683,6 +1679,10 @@ func ciHolding(dir, text string) ([]string, error) {
 	return held, err
 }
 
+// ciWeaker says that this host shows less than the tests can show, for want of a
+// newer tool. The caller checks what there is to see here, and that is enough on a
+// desk. In CI it is a failure, or the full check could end there and nobody would
+// know. Both hosts of the workflow set CI.
 func ciWeaker(t *testing.T, what, remedy string) {
 	t.Helper()
 	if os.Getenv("CI") == "true" {
