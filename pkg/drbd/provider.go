@@ -1998,7 +1998,12 @@ func (p *Provider) ReplicationState(ctx context.Context, volID string) (common.R
 	}
 	state, ok := rs.replState()
 	if !ok {
-		return common.ReplState{}, fmt.Errorf("volume %q has no peer connection: %w", meta.Name, common.ErrNotReplicated)
+		return common.ReplState{}, &VolumeError{
+			Op:     opReplication,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q has no peer connection", meta.Name),
+			Err:    common.ErrNotReplicated,
+		}
 	}
 	return state, nil
 }
