@@ -862,7 +862,7 @@ func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool
 	if !ok || embedded.Kind() != types.FieldVal || len(embedded.Index()) != 1 {
 		return false
 	}
-	if v, ok := embedded.Obj().(*types.Var); !ok || !v.Embedded() || !types.Identical(v.Type(), p.enclave) {
+	if v, isVar := embedded.Obj().(*types.Var); !isVar || !v.Embedded() || !types.Identical(v.Type(), p.enclave) {
 		return false
 	}
 
@@ -872,8 +872,8 @@ func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool
 	}
 	param := p.info.Uses[arg]
 	isParam := false
-	for _, field := range decl.Type.Params.List {
-		for _, name := range field.Names {
+	for _, params := range decl.Type.Params.List {
+		for _, name := range params.Names {
 			isParam = isParam || param != nil && p.info.Defs[name] == param
 		}
 	}
