@@ -130,26 +130,44 @@ func validateTarget(target string) error {
 // provider accepts from configuration or from a caller.
 func validateAbsPath(kind, target string) error {
 	if target == "" {
-		return fmt.Errorf("%w: %s is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s is empty", kind),
+		}
 	}
 	// Control characters are refused; a space is allowed and round-trips through mountinfo.
 	for i := 0; i < len(target); i++ {
 		if c := target[i]; c < 0x20 || c == 0x7f {
-			return fmt.Errorf("%w: %s %q contains control character %#x", common.ErrInvalidArgument, kind, target, c)
+			return &common.ArgumentError{
+				Name:   kind,
+				Reason: fmt.Sprintf("%s %q contains control character %#x", kind, target, c),
+			}
 		}
 	}
 	if !filepath.IsAbs(target) {
-		return fmt.Errorf("%w: %s %q is not absolute", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is not absolute", kind, target),
+		}
 	}
 	if filepath.Clean(target) != target {
-		return fmt.Errorf("%w: %s %q is not a clean path", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is not a clean path", kind, target),
+		}
 	}
 	// Leading or trailing whitespace is refused: it cannot be matched against the mount table afterwards.
 	if strings.TrimSpace(target) != target {
-		return fmt.Errorf("%w: %s %q has leading or trailing whitespace", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q has leading or trailing whitespace", kind, target),
+		}
 	}
 	if target == "/" {
-		return fmt.Errorf("%w: %s %q is the root filesystem", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is the root filesystem", kind, target),
+		}
 	}
 	return nil
 }
