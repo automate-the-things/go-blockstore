@@ -503,8 +503,11 @@ func (c *Controller) releaseLease(ctx context.Context, lease common.Lease) error
 func (c *Controller) guardRemaining(v *volume) error {
 	remaining := v.deadline().Sub(c.cfg.Clock.Now())
 	if remaining < c.cfg.PromoteGuard {
-		return fmt.Errorf("%w: %q has %s left, guard is %s",
-			ErrLeaseTooShort, v.volID, remaining, c.cfg.PromoteGuard)
+		return &VolumeError{
+			VolumeID: v.volID,
+			Detail:   " has " + remaining.String() + " left, guard is " + c.cfg.PromoteGuard.String(),
+			Sentinel: ErrLeaseTooShort,
+		}
 	}
 	return nil
 }
