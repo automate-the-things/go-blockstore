@@ -150,6 +150,8 @@ func TestParseConfigRejections(t *testing.T) {
 		{"snapshot percent above 100", func(s map[string]string) { s[SettingSnapshotSizePercent] = "101" }},
 		{"config dir is relative", func(s map[string]string) { s[SettingConfigDir] = "etc/drbd.d" }},
 		{"state dir is uncleaned", func(s map[string]string) { s[SettingStateDir] = "/var/lib/../lib/bs" }},
+		{"replication secret file is relative", func(s map[string]string) { s[SettingReplicationSecretFile] = "etc/secret" }},
+		{"luks key file is uncleaned", func(s map[string]string) { s[SettingLUKSKeyFile] = "/etc/../etc/key" }},
 		{"node name is not a hostname", func(s map[string]string) { s[SettingNodeName] = "node a" }},
 	}
 
