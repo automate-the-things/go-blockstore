@@ -141,7 +141,10 @@ func validateFSType(fsType string) error {
 		return nil
 	}
 	if _, ok := supportedFilesystems[fsType]; !ok {
-		return fmt.Errorf("%w: filesystem type %q is not supported (want one of %s)", common.ErrInvalidArgument, fsType, sortedKeys(supportedFilesystems))
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: fmt.Sprintf("filesystem type %q is not supported (want one of %s)", fsType, sortedKeys(supportedFilesystems)),
+		}
 	}
 	return nil
 }
