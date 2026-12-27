@@ -1,6 +1,6 @@
 # Local volumes: engineering
 
-> **Status: NORMATIVE** · Scope: local-volumes · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: local-volumes · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 The shared contract is in [volume-provider](../volume-provider/engineering.md). This document covers what the local provider adds or narrows.
@@ -56,22 +56,24 @@ A nil field means the system implementation. In the default preflight mode, the 
 | `DefaultLockDir` | The default of `LockDir` |
 | `Setting...` constants | One per settings key (`pkg/local/settings.go:29`) |
 | `Provider.NodeID()` | The node identity in use. It is the host name if you set none |
+| `KeyProvider`, `FileKeyProvider`, `StaticKeyProvider` | Passphrase sources. See [volume-encryption](../volume-encryption/engineering.md) |
+| `InspectMappings`, `Orphaned`, `RunReaper`, `Posture`, `LivenessOracle` and their types | Reports on open mappings and on guards. See [mount-guards](../mount-guards/engineering.md) |
 
 ## Configuration
 
 | Key | Default | Values |
 |---|---|---|
 | `volume_group` | none, required | An existing volume group, named as [Validation](#validation) allows |
-| `node_id` | System hostname | A node identity |
+| `node_id` | System hostname | A node identity. Use letters, digits and `-._+` only: any other character cannot be written to the ownership tag |
 | `encrypted` | `false` | A boolean. `true` needs `luks_key_file` |
-| `luks_key_file` | none | Path to a passphrase file. Never the passphrase |
+| `luks_key_file` | none | Absolute, clean path to a passphrase file. Never the passphrase. Checked at attach and mount, not at startup |
 | `snapshot_cow_percent` | `20` | `1` to `100`. An explicit `0` is refused |
 | `wipe_on_delete` | `false` | A boolean |
 | `lock_dir` | `/run/lock/go-blockstore` | An absolute path to a local directory, the same for every provider on the volume group |
 | `preflight` | `configured` | `configured`, `all`, `off`. See [privilege-preflight](../privilege-preflight/engineering.md) |
 | `mount_propagation` | `unchecked` | `unchecked`, `shared`. See [mount-guards](../mount-guards/engineering.md) |
 
-An unknown key or a malformed value returns `ErrInvalidArgument`. Settings are the only source: the provider reads no environment variables or files of its own for configuration.
+An unknown key or a malformed value returns `ErrInvalidArgument`. An empty value counts as unset. Settings are the only source: the provider reads no environment variables or files of its own for configuration.
 
 ## Validation
 
@@ -98,7 +100,7 @@ Any other flag is refused, including `nofail`.
 
 ### Provision
 
-- Runs `lvcreate`, formats and opens the container if encrypting, runs `mkfs`, then closes and deactivates.
+- Runs `lvcreate`, formats and opens the container if encrypting, runs `mkfs`, then closes and deactivates. An empty `FSType` skips `mkfs` and leaves a raw device.
 - Sizes round up to whole extents. Encryption adds its header on top of `SizeBytes`.
 - A non-empty `StorageClass` or `Replicas` above 1 returns `ErrUnsupported`. A negative `Replicas` returns `ErrInvalidArgument`.
 - A failure removes the logical volume.
@@ -127,7 +129,7 @@ Any other flag is refused, including `nofail`.
 - A symlink anywhere in the target path is refused.
 - Unmount pins the parent directory of the target and passes `UMOUNT_NOFOLLOW`. A descriptor on the target itself would keep the filesystem busy.
 - A mount that fails a check made after mounting is undone.
-- `Unmount` returns nil when the target is not a mountpoint or holds a different device. It acts only in a mount namespace where the volume is visible.
+- `Unmount` returns nil when the volume is not attached, or is not the filesystem visible at the target. That includes a target covered by another mount. It acts only in a mount namespace where the volume is visible.
 
 ### Resize
 
@@ -136,6 +138,7 @@ Any other flag is refused, including `nofail`.
 | Plaintext ext2, ext3, ext4 | Device and filesystem grow, mounted or not. An unmounted filesystem is checked with `e2fsck` first |
 | Plaintext XFS, mounted | Device and filesystem grow |
 | Plaintext XFS, not mounted | Only the device grows. Mount it and repeat the call |
+| No filesystem, or a type other than ext2, ext3, ext4 and XFS | Only the device grows, and the call succeeds |
 | Encrypted, attached | Refused with `ErrResizeWhileAttached` before anything grows |
 | Encrypted ext2, ext3, ext4, detached | The container is opened for the operation, the filesystem grows, and the container is closed again |
 | Encrypted XFS, detached | Only the device grows, and repeating the call cannot finish the job: XFS must be mounted, and a mounted encrypted volume is refused. Attach and mount it, then run `xfs_growfs <target>` by hand |
@@ -159,7 +162,7 @@ A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded 
 
 - `available`, `attached` or `mounted`. `SizeBytes` is the usable size.
 - An active encrypted volume with no open mapping reports `available`.
-- For an active encrypted volume, a header tag that disagrees with the container is an error. Attach the volume to correct the tag.
+- For an active encrypted volume, a header tag that disagrees with the container is an error. So is a header tag on an active volume that is not a container. Attach the volume to correct or remove the tag.
 - For a detached volume, a header tag that cannot be read is an error.
 
 ## Invariants
@@ -167,8 +170,9 @@ A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded 
 - State-changing operations hold the volume's lock. `Status` and `ListSnapshots` do not, so their result can be out of date when it arrives.
 - Several locks are taken in sorted order, so two restores cannot deadlock.
 - A snapshot has no lock of its own. Creating or deleting one holds the lock of its origin.
-- Logical volumes are created with autoactivation off, which needs LVM 2.03.12 or later.
+- Volumes are created with autoactivation off, which needs LVM 2.03.12 or later.
   Otherwise udev or a boot could activate a detached volume again, and `Status` would report it as attached.
+  LVM refuses the option for a snapshot, whose activation follows its origin.
 - Commands run with `LC_ALL=C` and `LANG=C`, so output parses the same on every host.
 
 ## Error semantics
@@ -190,10 +194,10 @@ Beyond the shared sentinels:
 |---|---|
 | Volumes and snapshots | LVM metadata |
 | Container header size | Tag `blockstore.luks-header=<bytes>` |
-| Which node and boot opened a mapping | Tag `blockstore.unlocked-by=<node>:<boot>` |
+| Which node and boot opened a mapping | Tag `blockstore.unlocked-by=<node>:<boot>`, written when possible and removed when the mapping closes |
 | Locks | `<lock_dir>/<vg>_<volume>.lock`, mode `0600` in a `0700` directory |
 
-Lock files are advisory and hold no data. A lock is released when its process exits.
+Lock files are advisory and hold no data. A lock is released when the operation ends or its process exits; the file stays. Waiting for a lock stops with the context's error when the context ends.
 
 ### Compatibility
 
@@ -212,10 +216,10 @@ A release older than 0.4.0-alpha does not read or write the tags. If you go back
 
 | Target | Covers | Needs |
 |---|---|---|
-| `make test` | Unit tests over fakes | Nothing |
+| `make test` | Unit tests over fakes | A C compiler, for the race detector. No root |
 | `make integration-test-local` | Real LVM, encryption and filesystems | Root and the variable below |
 | `make integration-clean-local` | Removes what an aborted run left | Root, `dmsetup`, `losetup` and the LVM tools |
-| `make integration-test-cryptsetup` | A volume formatted by `cryptsetup` still opens | As above, plus `cryptsetup` |
+| `make integration-test-cryptsetup` | The whole local suite, and that a volume formatted by `cryptsetup` still opens | Root, the variable below and `cryptsetup` |
 | `make test-kernel-keypath` | Key-file containment on a real kernel | Unprivileged user namespaces |
 
 Run the integration suite:
@@ -226,7 +230,7 @@ sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-local
 
 - The tests carry the `local_integration` build tag. Each builds its own volume group on a loopback file and does not touch existing groups.
 - Without root or the variable the suite fails. It does not skip.
-- The host needs the LVM tools, `dmsetup`, `truncate`, and the ext tools. The suite attaches its loop device with ioctls and does not need `losetup`. `make integration-clean-local` does.
+- The host needs the LVM tools, `blkid`, `blockdev`, `dmsetup`, the ext tools, and `cat`, `df` and `truncate`. The suite attaches its loop device with ioctls and does not need `losetup`. `make integration-clean-local` does.
 - `make ci` does not run this suite.
 - XFS is not covered by the integration suite. Only unit tests exercise the XFS paths.
 
