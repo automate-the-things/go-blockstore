@@ -14,8 +14,6 @@
 package local
 
 import (
-	"sort"
-
 	"github.com/jeremyhahn/go-blockstore/internal/posture"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
@@ -45,27 +43,10 @@ var guardNames = map[preflight.Capability]string{
 // It is derived from the configuration the provider was built with, so it
 // describes this Provider rather than what the package can do in general.
 func (p *Provider) Posture() Posture {
-	report := Posture{Component: "local"}
-
-	// The startup checks, named individually.
-	checked := make(map[preflight.Capability]struct{}, len(p.preflightChecked))
-	for _, capability := range p.preflightChecked {
-		checked[capability] = struct{}{}
-	}
-
-	all := make([]preflight.Capability, 0, len(guardNames))
-	for capability := range guardNames {
-		all = append(all, capability)
-	}
-	sort.Slice(all, func(i, j int) bool { return guardNames[all[i]] < guardNames[all[j]] })
-
-	for _, capability := range all {
-		_, active := checked[capability]
-		report.Guards = append(report.Guards, GuardStatus{
-			Name:   guardNames[capability],
-			Active: active,
-			Detail: preflightDetail(active),
-		})
+	report := Posture{
+		Component: "local",
+		// The startup checks, named individually.
+		Guards: posture.CapabilityGuards(guardNames, p.preflightChecked, SettingPreflight),
 	}
 
 	report.Guards = append(report.Guards,
@@ -94,14 +75,6 @@ func (p *Provider) Posture() Posture {
 		},
 	)
 	return report
-}
-
-// preflightDetail says why a startup check is or is not running.
-func preflightDetail(active bool) string {
-	if active {
-		return "verified at startup"
-	}
-	return "not required by this configuration, or preflight is off (" + SettingPreflight + ")"
 }
 
 // propagationDetail says what the propagation guard will do, or what turns it

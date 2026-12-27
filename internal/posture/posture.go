@@ -40,7 +40,12 @@
 // type.
 package posture
 
-import "strings"
+import (
+	"sort"
+	"strings"
+
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
+)
 
 // Posture is one provider's guards, checked or not.
 type Posture struct {
@@ -65,6 +70,37 @@ type GuardStatus struct {
 	// Detail says what turns it on, or what it will do, in one clause. It is
 	// the part that makes the line actionable rather than merely informative.
 	Detail string
+}
+
+// CapabilityGuards returns one line per capability in names, sorted by report
+// name. A capability is active when it is in checked; one that is in checked but
+// not in names has no line. setting is the provider's preflight setting, which an
+// inactive line names.
+func CapabilityGuards(names map[preflight.Capability]string, checked []preflight.Capability, setting string) []GuardStatus {
+	active := make(map[preflight.Capability]struct{}, len(checked))
+	for _, capability := range checked {
+		active[capability] = struct{}{}
+	}
+
+	guards := make([]GuardStatus, 0, len(names))
+	for capability, name := range names {
+		_, on := active[capability]
+		guards = append(guards, GuardStatus{
+			Name:   name,
+			Active: on,
+			Detail: preflightDetail(on, setting),
+		})
+	}
+	sort.Slice(guards, func(i, j int) bool { return guards[i].Name < guards[j].Name })
+	return guards
+}
+
+// preflightDetail says why a startup check is or is not running.
+func preflightDetail(active bool, setting string) string {
+	if active {
+		return "verified at startup"
+	}
+	return "not required by this configuration, or preflight is off (" + setting + ")"
 }
 
 // String renders the whole posture, one guard per line, for a component to print
