@@ -33,7 +33,7 @@ on a loop device. An operator starts it by hand.
 | [volume-provider](docs/volume-provider/) | The interfaces, the shared errors and the registry that builds a provider by name |
 | [local-volumes](docs/local-volumes/) | LVM volumes on one node, with snapshots |
 | [volume-encryption](docs/volume-encryption/) | LUKS2 encryption for both providers, without the `cryptsetup` program |
-| [replicated-volumes](docs/replicated-volumes/) | Volumes kept identical on two nodes with DRBD. Tested with fakes only |
+| [replicated-volumes](docs/replicated-volumes/) | Volumes with a second copy on another node, using DRBD. Tested with fakes only |
 | [volume-failover](docs/volume-failover/) | One lease per volume decides which node may be primary. Tested with fakes only |
 | [privilege-preflight](docs/privilege-preflight/) | Checks the needed kernel privileges when a provider is built |
 | [mount-guards](docs/mount-guards/) | Finds mounts other containers cannot see, misplaced key files and leftover encrypted mappings |
@@ -153,7 +153,7 @@ skip.
 | `make integration-test-local` | Root and `GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/local-volumes/engineering.md#test-strategy) |
 | `make integration-test-cryptsetup` | The same, and `cryptsetup`. [Creates and destroys real volumes](docs/volume-encryption/engineering.md#test-strategy) |
 | `make integration-test-drbd` | Root, a real DRBD pair and `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/replicated-volumes/engineering.md#test-strategy) |
-| `make preflight-matrix` | [Docker and `/dev/mapper/control`](docs/privilege-preflight/engineering.md#the-preflight-matrix) |
+| `make preflight-matrix` | [Docker, Go and `/dev/mapper/control`](docs/privilege-preflight/engineering.md#the-preflight-matrix) |
 | `make test-kernel-mountinfo`, `make test-kernel-keypath`, `make test-kernel-dm` | [A suitable live kernel](docs/mount-guards/engineering.md#test-strategy) |
 
 ## License
@@ -162,3 +162,5 @@ go-blockstore is available under either of two licenses:
 
 - [GNU Affero General Public License v3.0](LICENSE)
 - [Commercial license](LICENSE-COMMERCIAL.md)
+
+[NOTICE](NOTICE) lists the third-party components and their licenses.

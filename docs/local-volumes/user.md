@@ -9,7 +9,8 @@ This guide is for whoever configures and runs a program that stores its volumes 
 
 - Linux 5.6 or later.
 - LVM 2.03.12 or later, and `blkid`.
-- `mkfs`, `e2fsck` and `resize2fs` for ext filesystems. `mkfs.xfs` and `xfs_growfs` for XFS.
+- For ext filesystems: `mkfs.ext2`, `mkfs.ext3` or `mkfs.ext4`, whichever you use, with `e2fsck` and `resize2fs`.
+- For XFS: `mkfs.xfs` and `xfs_growfs`.
 - An LVM volume group with free space. Its name may hold only letters, digits and hyphens.
 - An existing directory for each mount target. The library does not create it.
 - Privileges to manage storage. See [privilege-preflight](../privilege-preflight/user.md).
@@ -67,6 +68,70 @@ Watch how full snapshots are in the `Data%` column of `sudo lvs`. A full snapsho
 
 Create a new volume from the snapshot, at least as large as the original was when the snapshot was taken. It is a full copy, so it needs that much free space. Afterwards you can delete the snapshot and the original.
 
+### Back up a volume
+
+A snapshot is not a backup. It is in the same volume group and is lost with the disk.
+Use it to get a stable copy, then store the files on another machine.
+
+1. Pause the application, or make it write its data to disk. Without this step the
+   snapshot looks like the disk after a power cut. The filesystem can recover from that,
+   but the application may not.
+2. Take a snapshot. Let the application continue.
+3. [Create a new volume from the snapshot](#restore-a-snapshot). You cannot attach a
+   snapshot itself.
+4. Attach the new volume and mount it read-only at an empty directory. If it is XFS and
+   the original is mounted on the same machine, add the mount flag `nouuid`.
+   Not tested with this library.
+5. Copy the files to another machine with your usual backup tool. Check the result.
+6. Unmount, detach and delete the new volume, then delete the snapshot. Deleting
+   **destroys the data on what you delete**. Check each name first: you want the copy and
+   its snapshot, not the original.
+
+The group needs free space for the snapshot and for a full copy of the volume. If it does
+not have that, stop the application and copy the files from the mounted volume.
+
+If the volume is encrypted, the copied files are **not**. Encrypt the backup yourself.
+
+Also keep these on another machine:
+
+| What | Why |
+|---|---|
+| Your program's configuration | It names the volume group and the settings |
+| The passphrase file and the header of each encrypted volume | See [volume-encryption](../volume-encryption/user.md#back-up-the-passphrase-and-the-header) |
+| The volume group's layout | Needed only if LVM's own records on the disk are damaged |
+
+Save the layout after you create, grow or delete volumes. Not tested with this library:
+
+```sh
+sudo vgcfgbackup -f <backup-dir>/vg0.conf vg0
+```
+
+This file holds names, sizes, positions and tags. It holds none of your data. The local
+provider has no other state to back up.
+
+### Restore a volume from a backup
+
+Use this after you lost a volume, a disk or the whole machine. The library cannot import
+a volume image. Restore the files into a new volume:
+
+1. If the disk is gone, prepare a volume group as in the [first run](#first-run).
+2. Create a new volume with a filesystem type. Make it large enough for the files.
+3. Attach it, mount it and copy the files from the backup.
+4. Check the files, then start the application.
+
+Use a new name if the old volume still exists. Keep the old volume until you have checked
+the new one. If a snapshot of the volume still exists and is good,
+[restore that](#restore-a-snapshot) instead.
+
+### If LVM cannot read the volume group
+
+Stop every program that uses the group. Do not create, change or repair anything in it.
+
+If you have a backup of the files, prepare a new volume group with a new name on another
+disk and [restore the files](#restore-a-volume-from-a-backup). If you do not, copy the disks
+first and get help from someone who knows LVM recovery. A saved layout can help them, but an
+outdated one destroys data.
+
 ### Delete a volume securely
 
 Deleting frees the space without erasing it. Choose one:
@@ -83,8 +148,8 @@ Give both the same `lock_dir`, on a local filesystem. With different directories
 | Symptom | Cause | Action |
 |---|---|---|
 | `invalid argument` at startup | Misspelled setting or bad value | Compare your settings with [the list](engineering.md#configuration) |
-| `invalid argument` when creating a volume | The name is not allowed | Use letters, digits and hyphens, at most 56 characters |
-| `invalid argument` when mounting | The volume has no filesystem, or a mount flag is not allowed | Create it with a filesystem type, or remove the flag |
+| `invalid argument` when creating a volume | The name is not allowed | Use letters, digits and hyphens, at most 56 characters. Do not start the name with a hyphen, `snapshot` or `pvmove` |
+| `invalid argument` when mounting | The volume has no filesystem, or a mount flag is not allowed | Remove the flag. If the volume is new, create it with a filesystem type. If it has ever held data, stop: do not format it or delete it |
 | `invalid argument` naming the volume group | The group's name has an underscore, dot or plus sign | Use a group named with letters, digits and hyphens |
 | Mount fails with `no such file or directory` | The target directory does not exist | Create it |
 | Mount refused on a valid path | Part of the path is a symlink | Use the real path |
@@ -93,3 +158,4 @@ Give both the same `lock_dir`, on a local filesystem. With different directories
 | Filesystem is smaller than the volume | XFS was resized while unmounted | Mount it and repeat the resize. If it is encrypted, run `sudo xfs_growfs <target>` instead |
 | An operation hangs | Another process holds the volume's lock | Wait for it, or stop it. The lock is freed when it exits |
 | Status reports a header tag mismatch | The recorded size is wrong | Attach the volume |
+| Delete fails with `volume is mounted beneath another filesystem` | Something else is mounted over the volume's directory | Unmount the filesystem on top, then delete again |

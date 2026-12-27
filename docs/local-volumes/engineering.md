@@ -33,7 +33,29 @@ Defined at `pkg/local/provider.go:148`.
 | `Runner` | Runs commands. Replace it in tests | none |
 | `Mounter` | Mounts and unmounts. Replace it in tests | none |
 | `MountTable` | Reads the mount table. Replace it in tests | none |
-| `BlockDevices` | Copies, zeroes and measures devices. Replace it in tests | none |
+| `BlockDevices` | Copies and zeroes devices. Replace it in tests | none |
+
+### Replaceable parts
+
+A nil field means the system implementation. In the default preflight mode, the check for a part you replace is skipped. The device-mapper check still runs if encryption is on.
+
+| Interface | Methods | An implementation must |
+|---|---|---|
+| `CommandRunner` | `Run(ctx, stdin []byte, name string, args ...string) ([]byte, error)` | Run the program without a shell. Not keep `stdin`. Return a non-zero exit as `*ExitError` |
+| `Mounter` | `Mount(ctx, source, target, fsType string, flags uintptr, data string) error`, `Unmount(ctx, target string) error` | Behave like `mount(2)` and `umount(2)` |
+| `MountTable` | `MountPointsFor(ctx, device string) ([]string, error)`, `VisibleMountPointsFor(ctx, device string) ([]string, error)` | Return every mount point, covered ones included, from the first. Return only those where the device is visible from the second. No mounts is not an error |
+| `MountPropagationReader` | `PropagationOf(ctx, device, mountPoint string) (id uint32, propagates bool, spelling string, err error)` | Be implemented by the same value as `MountTable`. With `mount_propagation` set to `shared`, `New` refuses a table without it |
+| `BlockDevices` | `Copy(ctx, src, dst string) error`, `ZeroOut(ctx, device string, offset int64) error` | Copy the whole source and flush it. Zero from the offset to the end. A discard is not enough |
+
+### Constants and other names
+
+| Name | Values or use |
+|---|---|
+| `PreflightMode` | `PreflightConfigured` (default), `PreflightAll`, `PreflightOff` |
+| `MountPropagationPolicy` | `MountPropagationUnchecked` (default), `MountPropagationShared`. Any other value is refused |
+| `DefaultLockDir` | The default of `LockDir` |
+| `Setting...` constants | One per settings key (`pkg/local/settings.go:29`) |
+| `Provider.NodeID()` | The node identity in use. It is the host name if you set none |
 
 ## Configuration
 
@@ -59,7 +81,7 @@ Rules are in `pkg/local/validate.go`.
 |---|---|
 | Volume and snapshot name | At most 56 characters. ASCII letters, digits and hyphens. No leading hyphen, no underscore. Must not start with `snapshot` or `pvmove`, which LVM reserves |
 | Volume group name | The same rule as a volume name. A group whose name has an underscore, dot or plus sign is refused |
-| Lock directory | Absolute and clean, not `/` |
+| Lock directory | Absolute and clean, not `/`. No control characters, and no space at the start or end |
 | Filesystem | `ext2`, `ext3`, `ext4`, `xfs` |
 | Mount target | Absolute and clean, not `/`, no control characters, no leading or trailing whitespace. Spaces inside are allowed |
 | Mount flags | The allowlist below. `rw` with `ReadOnly` is refused |
@@ -78,13 +100,13 @@ Any other flag is refused, including `nofail`.
 
 - Runs `lvcreate`, formats and opens the container if encrypting, runs `mkfs`, then closes and deactivates.
 - Sizes round up to whole extents. Encryption adds its header on top of `SizeBytes`.
-- A non-empty `StorageClass` or `Replicas` above 1 returns `ErrUnsupported`.
+- A non-empty `StorageClass` or `Replicas` above 1 returns `ErrUnsupported`. A negative `Replicas` returns `ErrInvalidArgument`.
 - A failure removes the logical volume.
 
 ### Restore from a snapshot
 
 - Set `SourceSnapshotID` and leave `FSType` empty. Setting both returns `ErrInvalidArgument`, because the copy already has its filesystem.
-- The size must be at least the origin's usable size when the snapshot was taken.
+- The size must be at least the origin's usable size when the snapshot was taken. A smaller size returns `ErrUnsupported`.
 - A plaintext snapshot restored by an encrypting provider is encrypted in a new container.
 - An encrypted snapshot is copied as it is. See [volume-encryption](../volume-encryption/engineering.md#restored-volumes) for what the copy shares with its source.
 - An encrypted snapshot needs a key provider. The key it returns for the new volume's ID must open the snapshot's container. Otherwise the call returns `ErrInvalidArgument` before creating anything.
@@ -103,6 +125,7 @@ Any other flag is refused, including `nofail`.
 - The target directory must already exist. The provider does not create it.
 - The filesystem is probed when `MountOptions.FSType` is empty. A device with no filesystem returns `ErrInvalidArgument`.
 - A symlink anywhere in the target path is refused.
+- Unmount pins the parent directory of the target and passes `UMOUNT_NOFOLLOW`. A descriptor on the target itself would keep the filesystem busy.
 - A mount that fails a check made after mounting is undone.
 - `Unmount` returns nil when the target is not a mountpoint or holds a different device. It acts only in a mount namespace where the volume is visible.
 
@@ -117,7 +140,7 @@ Any other flag is refused, including `nofail`.
 | Encrypted ext2, ext3, ext4, detached | The container is opened for the operation, the filesystem grows, and the container is closed again |
 | Encrypted XFS, detached | Only the device grows, and repeating the call cannot finish the job: XFS must be mounted, and a mounted encrypted volume is refused. Attach and mount it, then run `xfs_growfs <target>` by hand |
 
-A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded size, so repeating a completed resize does nothing.
+A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded size, so repeating a completed resize is safe. The repeat checks and grows the filesystem again.
 
 ### Snapshots
 
@@ -143,7 +166,9 @@ A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded 
 
 - State-changing operations hold the volume's lock. `Status` and `ListSnapshots` do not, so their result can be out of date when it arrives.
 - Several locks are taken in sorted order, so two restores cannot deadlock.
+- A snapshot has no lock of its own. Creating or deleting one holds the lock of its origin.
 - Logical volumes are created with autoactivation off, which needs LVM 2.03.12 or later.
+  Otherwise udev or a boot could activate a detached volume again, and `Status` would report it as attached.
 - Commands run with `LC_ALL=C` and `LANG=C`, so output parses the same on every host.
 
 ## Error semantics
@@ -154,7 +179,7 @@ Beyond the shared sentinels:
 |---|---|---|
 | `ErrResizeWhileAttached` | Resize of an attached encrypted volume | Detach, resize, attach |
 | `ErrMountedBeneathAnother` | Another mount covers one of the volume's mounts | Unmount the covering filesystem |
-| `ErrKeyFileInsideVolume`, `ErrKeyFileUnresolvable` | The key file is on the volume it unlocks, or that could not be ruled out | See [mount-guards](../mount-guards/engineering.md) |
+| `ErrKeyFileInsideVolume`, `ErrKeyFileUnresolvable` | The key file is inside a mounted volume of this provider or below the mount target, or that could not be ruled out | See [mount-guards](../mount-guards/engineering.md) |
 | `*ExitError` (`pkg/local/runner.go:63`) | A command failed. Carries `Name`, `Args`, `Code`, `Stderr`, `Stdout` | Read `Stderr` and `Stdout`. `resize2fs` puts its reason on `Stdout` |
 
 `internal/blkdev` reports copy, zero and size failures as `CopyError`, `ZeroOutError` and `SizeError`. They are internal types, so callers outside this module cannot match them.
@@ -169,6 +194,19 @@ Beyond the shared sentinels:
 | Locks | `<lock_dir>/<vg>_<volume>.lock`, mode `0600` in a `0700` directory |
 
 Lock files are advisory and hold no data. A lock is released when its process exits.
+
+### Compatibility
+
+Nothing has to be migrated when you upgrade. The library stores no version number.
+
+- **Encrypted volumes made before 0.4.0-alpha have no header tag.** While such a volume is detached, `Status` reports the size of the logical volume, which includes the header. The next `Attach` adds the tag, and the size is then right.
+- **They have no ownership tag either.** An open mapping without the tag is reported as `unattributable` until the next `Attach` writes it.
+- **The header size is read from the container.** A container whose header is not 16 MiB therefore still opens and reports the right size.
+- **The two tags belong to the library.** Do not write or copy them by hand. Other LVM tags on the volume are left alone.
+- **`encrypted` applies to new volumes only.** An existing container is found by reading the device, whatever the setting says. It still needs a key provider to open.
+- **`lock_dir` is part of the contract between processes.** Change it only when every process that uses the volume group is stopped.
+
+A release older than 0.4.0-alpha does not read or write the tags. If you go back to one and then return, attach each encrypted volume once.
 
 ## Test strategy
 

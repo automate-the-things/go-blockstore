@@ -14,7 +14,7 @@ It must not promote both.
 `pkg/ha` runs a controller on each node. For every volume, the controllers compete
 for one lease in a shared coordinator. The holder promotes its node if its copy is
 `uptodate`, which requires a working replication link. A node that loses the lease
-demotes itself.
+tries once to demote itself.
 
 **A dead primary is not replaced automatically.** Its peer gets the lease but not the
 primary role. See [Known limits](#known-limits).
@@ -42,6 +42,9 @@ primary role. See [Known limits](#known-limits).
 | Force a promotion when the copy is behind | It discards data. That is an operator decision. |
 | Fence as soon as one renewal fails | A short coordinator outage would stop a healthy volume. The end of the lease decides. |
 | Mount and unmount in the controller | Mounting depends on the workload. The deployment does it in the Observer. |
+| Publish a separate "current owner" key | It would outlive a holder that dies. The lease and `ReplicationState` already say who holds the role. |
+| Arbitrate with compare-and-swap when the coordinator has no leases | It would be a second gatekeeper on the promotion path, and a configuration could select it by mistake. |
+| Watch the lease key instead of retrying | A deleted key does not mean that this node can take the lease. A new request answers that. |
 
 ## Component boundaries
 
@@ -59,9 +62,9 @@ The controller never attaches, mounts, unmounts or forces.
 1. The controller requests the lease. When it holds it, it reads the replication state.
 2. If the copy is `uptodate`, it promotes the volume.
 3. It announces the volume as primary. The Observer mounts and starts the workload.
-4. It renews the lease every third of its lifetime.
+4. It renews the lease, by default every third of its lifetime.
 5. When the lease ends, it first announces that the volume is no longer primary.
-   Then it demotes the node and competes again.
+   Then it tries once to demote the node, and competes again.
 
 ## What the lease does and does not fence
 
@@ -129,7 +132,8 @@ Fencing follows `Done`.
   link, and it promotes only from `uptodate`. Do not rely on the short time before
   DRBD notices the lost link, in which the state still reads `uptodate`. The
   [user guide](user.md#recover-when-the-active-node-has-died) has the steps.
-- A controller that does not hold the lease never demotes its node. A node that is
+- A controller demotes its node only right after it loses the lease, or at shutdown while
+  it holds the lease. A node that is
   already primary when its controller starts stays primary, even if the other node
   holds the lease.
 - The controller has been tested only against fakes: an in-process coordinator and a

@@ -1,0 +1,56 @@
+go-blockstore
+Copyright (c) 2025 Jeremy Hahn
+Copyright (c) 2025 Automate The Things, LLC
+
+This software is dual-licensed:
+
+1. GNU Affero General Public License v3.0 (AGPL-3.0)
+   See LICENSE file for full license text
+   https://www.gnu.org/licenses/agpl-3.0.html
+
+2. Commercial License
+   Contact: licensing@automatethethings.com
+   See LICENSE-COMMERCIAL.md file for details
+
+---
+
+THIRD-PARTY COMPONENTS
+
+This software uses the following open-source components:
+
+## Go Standard Library
+Copyright (c) 2009 The Go Authors
+License: BSD 3-Clause
+https://golang.org/LICENSE
+
+## golang.org/x/sys
+Copyright 2009 The Go Authors
+License: BSD 3-Clause
+https://github.com/golang/sys
+
+## golang.org/x/crypto
+Copyright 2009 The Go Authors
+License: BSD 3-Clause
+https://github.com/golang/crypto
+
+## anatol/devmapper.go
+Copyright (c) 2021 Anatol Pomazau
+License: MIT License
+https://github.com/anatol/devmapper.go
+
+## google/uuid
+Copyright (c) 2009,2014 Google Inc.
+License: BSD 3-Clause
+https://github.com/google/uuid
+
+---
+
+TRADEMARKS
+
+DRBD and LINBIT are trademarks of LINBIT.
+Linux is a registered trademark of Linus Torvalds.
+
+---
+
+For licensing inquiries, contact:
+licensing@automatethethings.com
