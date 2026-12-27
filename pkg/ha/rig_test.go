@@ -29,9 +29,13 @@ import (
 type logRecorder struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
+
+	// changed signals each write.
+	changed *signal
 }
 
 func (l *logRecorder) Write(p []byte) (int, error) {
+	defer l.changed.notify()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.Write(p)
@@ -129,13 +133,14 @@ type rig struct {
 func newRig(t *testing.T, prov *fakeProvider, mutate func(*Config)) *rig {
 	t.Helper()
 
+	clock := newTestClock()
 	r := &rig{
 		t:     t,
-		clock: newTestClock(),
+		clock: clock,
 		coord: newFakeCoordinator(),
 		prov:  prov,
 		obs:   &observerLog{},
-		logs:  &logRecorder{},
+		logs:  &logRecorder{changed: clock.changed},
 	}
 
 	cfg := Config{NodeID: testNode, Clock: r.clock}
@@ -183,7 +188,7 @@ func (r *rig) stop() {
 	r.cancel = nil
 }
 
-// stopPumpingTheClock cancels the manager and advances the clock in the background until it drains.
+// stopPumpingTheClock cancels the manager and, until it returns, advances the clock whenever a timer is pending.
 func (r *rig) stopPumpingTheClock() {
 	r.t.Helper()
 	r.cancel()
@@ -193,13 +198,22 @@ func (r *rig) stopPumpingTheClock() {
 	go func() {
 		defer close(pumped)
 		for {
+			next := r.clock.changed.next()
+			if r.clock.pending() {
+				r.clock.Advance(r.ctrl.Config().RenewInterval)
+				// A fired timer frees its waiter, which registers the next one or returns.
+				select {
+				case <-stop:
+					return
+				default:
+					continue
+				}
+			}
 			select {
 			case <-stop:
 				return
-			default:
+			case <-next:
 			}
-			r.clock.Advance(r.ctrl.Config().RenewInterval)
-			time.Sleep(pollInterval)
 		}
 	}()
 
@@ -230,7 +244,7 @@ func (r *rig) status(volID string) Status {
 func (r *rig) awaitPhase(volID string, phase Phase) Status {
 	r.t.Helper()
 	var last Status
-	waitFor(r.t, func() bool {
+	waitFor(r.t, r.clock.changed, func() bool {
 		s, err := r.ctrl.Status(volID)
 		if err != nil {
 			return false
@@ -245,7 +259,7 @@ func (r *rig) awaitPhase(volID string, phase Phase) Status {
 func (r *rig) awaitPrimary(volID string, want bool) Status {
 	r.t.Helper()
 	var last Status
-	waitFor(r.t, func() bool {
+	waitFor(r.t, r.clock.changed, func() bool {
 		s, err := r.ctrl.Status(volID)
 		if err != nil {
 			return false
