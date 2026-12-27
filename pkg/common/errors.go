@@ -17,30 +17,30 @@ import "errors"
 
 var (
 	// ErrNotFound is returned when a requested volume does not exist.
-	ErrNotFound = errors.New("not found")
+	ErrNotFound = errors.New("common: not found")
 
 	// ErrAlreadyExists is returned when provisioning a volume, or snapshotting
 	// under a name, that already exists.
-	ErrAlreadyExists = errors.New("already exists")
+	ErrAlreadyExists = errors.New("common: already exists")
 
 	// ErrSnapshotNotFound is returned when an operation names a snapshot that
 	// does not exist — deleting one, or provisioning from a VolumeSpec whose
 	// SourceSnapshotID names no snapshot. It is distinct from ErrNotFound so a
 	// caller can tell a missing snapshot from a missing volume.
-	ErrSnapshotNotFound = errors.New("snapshot not found")
+	ErrSnapshotNotFound = errors.New("common: snapshot not found")
 
 	// ErrNotAttached is returned when an operation requires the volume to be
 	// attached on the local node and it is not, such as mounting a volume that
 	// was never attached. It marks a sequencing mistake rather than a failure
 	// of the operation itself: the caller attaches first and retries.
-	ErrNotAttached = errors.New("not attached")
+	ErrNotAttached = errors.New("common: not attached")
 
 	// ErrUnsupported is returned when a provider does not implement an
 	// optional operation — shrinking on Resize, or snapshots on a backend that
 	// has none. The request is well-formed; this backend simply cannot serve
 	// it, so retrying or reconfiguring is pointless without choosing another
 	// provider.
-	ErrUnsupported = errors.New("operation not supported by provider")
+	ErrUnsupported = errors.New("common: operation not supported by provider")
 
 	// ErrInvalidArgument is the portable sentinel for hostile or malformed input
 	// rejected by a provider's own validation — a volume or snapshot name
@@ -64,11 +64,11 @@ var (
 	// Returning the bare sentinel passes the caller a rejection with nothing to
 	// act on — which value, and why — and validation errors are read by whoever
 	// has to correct the input.
-	ErrInvalidArgument = errors.New("invalid argument")
+	ErrInvalidArgument = errors.New("common: invalid argument")
 
 	// ErrNotReplicated is returned when a replication operation is requested for
 	// a volume that is not replicated.
-	ErrNotReplicated = errors.New("not replicated")
+	ErrNotReplicated = errors.New("common: not replicated")
 
 	// ErrNotPrimary is returned when an operation needs the local node to hold
 	// the primary role for a replicated volume and it does not.
@@ -83,7 +83,7 @@ var (
 	// one says the request is fine and the volume is simply in the wrong role
 	// at the moment. A controller holding the volume's primary lease acts on
 	// the difference.
-	ErrNotPrimary = errors.New("not primary on this node")
+	ErrNotPrimary = errors.New("common: not primary on this node")
 
 	// ErrHasSnapshots is returned by Delete when snapshots of the volume still
 	// exist.
@@ -93,11 +93,11 @@ var (
 	// destroying a restore point is not something to do as a side effect of
 	// destroying something else. Callers that mean it delete the snapshots
 	// first, which is one more call and an explicit one.
-	ErrHasSnapshots = errors.New("volume has snapshots")
+	ErrHasSnapshots = errors.New("common: volume has snapshots")
 
 	// ErrProviderNotRegistered is returned when a provider is requested by a
 	// name that has not been registered.
-	ErrProviderNotRegistered = errors.New("provider not registered")
+	ErrProviderNotRegistered = errors.New("common: provider not registered")
 
 	// ErrLeaseHeld is returned by Coordinator.AcquireLease when the key is
 	// already held by another live lease. It is the expected, non-fatal outcome
@@ -116,5 +116,5 @@ var (
 	// errors.As still recovers the backend error and the detail it carries —
 	// the contended key, in the case of go-qrdb's *sdk.LeaseHeldError. Return
 	// the bare sentinel and that key is lost to logs and diagnostics.
-	ErrLeaseHeld = errors.New("lease already held")
+	ErrLeaseHeld = errors.New("common: lease already held")
 )
