@@ -362,6 +362,13 @@ const (
 // is not, the checkout fails too, and nobody can tell which of the two ended the step.
 const ciHalfFetch = "git fetches everything and fails"
 
+// ciOthersName is the scenario of a workspace that belongs to another user, as it can
+// in a container, and ciOthers makes git believe it. See refusesOthers.
+const (
+	ciOthersName = "a workspace of another user"
+	ciOthers     = "GIT_TEST_ASSUME_DIFFERENT_OWNER=1"
+)
+
 // ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
 type ciCheckoutCase struct {
 	name   string
@@ -426,6 +433,11 @@ func TestCIWorkflowCheckout(t *testing.T) {
 			mistake{"no helper", `-c "credential.$SERVER.helper=$helper" `, "", ciPrivateName, "terminal prompts disabled"},
 			mistake{"the token for a helper of the host", "-c credential.helper= ", "", ciPrivateName, "files that hold"})
 	}
+	if has(ciOthersName) {
+		mistakes = append(mistakes,
+			mistake{"a fetch in the workspace of another user", "-c safe.directory='*' -c credential.helper=", "-c credential.helper=", ciOthersName, "dubious ownership"},
+			mistake{"a checkout in the workspace of another user", "-c safe.directory='*' checkout", "checkout", ciOthersName, "dubious ownership"})
+	}
 	for _, m := range mistakes {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -477,6 +489,10 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			// git got an answer, and did not ask at a terminal for a better one.
 			ciCheckoutCase{name: "the repository is private, and the run has no token", repo: p.dir, server: server, commit: commit,
 				noToken: true, fails: "Authentication failed"})
+		// Over HTTP, because git would refuse a repository in a directory too.
+		if refusesOthers(t, r) {
+			cases = append(cases, ciCheckoutCase{name: ciOthersName, repo: p.dir, server: server, commit: commit, env: []string{ciOthers}})
+		}
 	}
 	return cases
 }
@@ -1911,6 +1927,23 @@ func ciStoring(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return "GIT_CONFIG_GLOBAL=" + config
+}
+
+// refusesOthers reports whether git, told by ciOthers that a repository belongs to
+// another user, refuses to work in it. One from before 2.35.2 does not.
+func refusesOthers(t *testing.T, r *ciRepo) bool {
+	t.Helper()
+	cmd := exec.Command("git", "rev-parse", "--git-dir")
+	cmd.Dir, cmd.Env = r.dir, append(ciCleanEnv(filepath.Dir(r.dir)), ciOthers)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		ciWeaker(t, "this git works in the repository of another user, so nothing shows that the workflow can", "install git 2.35.2 or newer")
+		return false
+	}
+	if !strings.Contains(string(out), "safe.directory") {
+		t.Fatalf("git rev-parse: %v\n%s", err, out)
+	}
+	return true
 }
 
 // ciHolding lists the files under a directory that hold a text.
