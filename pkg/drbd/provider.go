@@ -1549,8 +1549,7 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 		return "", err
 	}
 	if !up || role != common.ReplRolePrimary {
-		return "", fmt.Errorf("volume %q must be primary on this node to snapshot its backing device (role %s): %w",
-			meta.Name, role, common.ErrNotPrimary)
+		return "", &RoleError{Op: opSnapshot, Volume: meta.Name, Role: string(role), Err: common.ErrNotPrimary}
 	}
 
 	snapLV := snapshotLV(meta.LV, name)
@@ -1559,7 +1558,13 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 		return "", err
 	}
 	if _, exists := findLV(lvs, snapLV); exists {
-		return "", fmt.Errorf("snapshot %q of volume %q: %w", name, meta.Name, common.ErrAlreadyExists)
+		return "", &VolumeError{
+			Op:       opSnapshot,
+			Volume:   meta.Name,
+			Snapshot: name,
+			Reason:   fmt.Sprintf("snapshot %q of volume %q", name, meta.Name),
+			Err:      common.ErrAlreadyExists,
+		}
 	}
 
 	if err := p.lvCreateSnapshot(ctx, meta.LV, snapLV); err != nil {
