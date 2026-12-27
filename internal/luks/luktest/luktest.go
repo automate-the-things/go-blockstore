@@ -30,7 +30,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"testing"
 )
@@ -103,7 +102,7 @@ const maxHeaderSize = 4 << 20
 func declaredHeaderSize(field []byte) (int, error) {
 	size := binary.BigEndian.Uint64(field)
 	if size < binaryHeaderLen || size > maxHeaderSize {
-		return 0, fmt.Errorf("the header declares %d bytes, not a LUKS2 header size", size)
+		return 0, &HeaderSizeError{Declared: size, Reason: ReasonNotHeaderSize}
 	}
 	return int(size), nil
 }
@@ -113,7 +112,7 @@ func declaredHeaderSize(field []byte) (int, error) {
 func JSONArea(raw []byte, headerOffset int) ([]byte, error) {
 	// hdr_size covers the binary header plus the JSON area.
 	if len(raw) < headerOffset+binaryHeaderLen {
-		return nil, fmt.Errorf("the container is %d bytes, too small to hold a header", len(raw))
+		return nil, &HeaderSizeError{Container: len(raw), Reason: ReasonTooSmall}
 	}
 	headerSize, err := declaredHeaderSize(raw[headerOffset+8 : headerOffset+16])
 	if err != nil {
@@ -121,8 +120,11 @@ func JSONArea(raw []byte, headerOffset int) ([]byte, error) {
 	}
 	end := headerOffset + headerSize
 	if end > len(raw) {
-		return nil, fmt.Errorf("the header declares %d bytes, past the end of a %d-byte container",
-			headerSize, len(raw))
+		return nil, &HeaderSizeError{
+			Declared:  uint64(headerSize), // #nosec G115 -- declaredHeaderSize bounds it
+			Container: len(raw),
+			Reason:    ReasonPastEnd,
+		}
 	}
 	area := raw[headerOffset+binaryHeaderLen : end]
 	if nul := bytes.IndexByte(area, 0); nul >= 0 {
