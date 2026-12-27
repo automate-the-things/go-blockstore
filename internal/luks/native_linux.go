@@ -441,8 +441,163 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 }
 
 // Close removes the plaintext mapping.
+//
+// After it has removed a mapping, go-luks2 looks for the dm-integrity device beneath
+// it, for every mapping, and returns dmcrypt.ErrStillLive when that lookup fails. This
+// package opens no container with integrity, and a caller told of a failure would keep
+// the volume attached although its plaintext is gone. So that one error is dropped, but
+// only when sysfs proved before the removal that the mapping had no such device beneath
+// it, and proves after it that nothing of the mapping is left. Every other error, and
+// this one without that proof, is returned as it is.
 func (Native) Close(ctx context.Context, name string) error {
-	return dmcrypt.Deactivate(ctx, name)
+	return closeMapping(ctx, name, closeSteps{
+		lookup:     dmcrypt.Lookup,
+		deactivate: dmcrypt.Deactivate,
+		sysfs:      sysfsRoot,
+	})
+}
+
+// closeSteps are the parts of Close that need device-mapper, and the root of the
+// sysfs that describes it. They are a parameter so tests can supply their own.
+type closeSteps struct {
+	lookup     func(ctx context.Context, name string) (*dmcrypt.Mapping, error)
+	deactivate func(ctx context.Context, name string) error
+	sysfs      string
+}
+
+// closeMapping is Close with its steps given.
+func closeMapping(ctx context.Context, name string, steps closeSteps) error {
+	uuid, plain := plainTarget(ctx, name, steps)
+	err := steps.deactivate(ctx, name)
+	if plain && onlyLayerUnknown(err) && nothingLeft(steps.sysfs, name, uuid) {
+		return nil
+	}
+	return err
+}
+
+// The device-mapper UUIDs of cryptsetup's targets, which go-luks2 gives its own, and
+// the suffix of the name of an integrity layer.
+const (
+	cryptUUIDPrefix  = "CRYPT-"
+	luks2UUIDPrefix  = cryptUUIDPrefix + "LUKS2-"
+	layerUUIDPrefix  = cryptUUIDPrefix + "SUBDEV-"
+	layerNameSuffix  = "_dif"
+	longestDMUUID    = 128 // the kernel's DM_UUID_LEN without its NUL
+	dmKernelNameHead = "dm-"
+)
+
+// onlyLayerUnknown reports whether err is what go-luks2 returns when it has removed the
+// mapping and then failed to look for, or to remove, its integrity layer. It returns
+// this kind of error from a close in no other case. Only err itself counts: joined to
+// another error or beneath one, something else went wrong too.
+func onlyLayerUnknown(err error) bool {
+	failure, ok := err.(*dmcrypt.Error)                                 //nolint:errorlint // see above
+	return ok && failure != nil && failure.Kind == dmcrypt.ErrStillLive //nolint:errorlint // see above
+}
+
+// plainTarget returns the UUID of the LUKS2 mapping called name, and whether sysfs
+// proves that it is stacked on one device which is no integrity layer. Any other target
+// of cryptsetup's beneath it counts as one: an integrity layer is told by its UUID, as
+// its name can have been changed.
+func plainTarget(ctx context.Context, name string, steps closeSteps) (uuid string, plain bool) {
+	target, err := steps.lookup(ctx, name)
+	if err != nil || !strings.HasPrefix(target.UUID, luks2UUIDPrefix) {
+		return "", false
+	}
+	devices, err := dmDevices(steps.sysfs)
+	if err != nil {
+		return "", false
+	}
+	number := fmt.Sprintf("%d:%d", target.Major, target.Minor)
+	at := slices.IndexFunc(devices, func(d dmDevice) bool { return d.number == number && d.uuid == target.UUID })
+	if at < 0 {
+		return "", false // this sysfs does not describe the mapping, so its silence afterwards proves nothing
+	}
+
+	class := filepath.Join(steps.sysfs, "class", "block")
+	beneath, err := os.ReadDir(filepath.Join(class, devices[at].kname, "slaves"))
+	if err != nil || len(beneath) != 1 {
+		return "", false
+	}
+	kname := beneath[0].Name()
+	if at := slices.IndexFunc(devices, func(d dmDevice) bool { return d.kname == kname }); at >= 0 {
+		below := devices[at].uuid
+		return target.UUID, below != "" && !strings.HasPrefix(below, cryptUUIDPrefix)
+	}
+	_, err = os.Stat(filepath.Join(class, kname))
+	return target.UUID, err == nil && !strings.HasPrefix(kname, dmKernelNameHead)
+}
+
+// nothingLeft reports whether sysfs proves that no device has the UUID of the mapping
+// that was called name, under whatever name, and that none is an integrity layer of a
+// mapping of that name. The layer can be of another container: a mapping that took the
+// name just before the removal is the one that was removed.
+func nothingLeft(sysfs, name, uuid string) bool {
+	devices, err := dmDevices(sysfs)
+	return err == nil && !slices.ContainsFunc(devices, func(d dmDevice) bool {
+		return d.uuid == uuid || d.name == name+layerNameSuffix || isLayerUUID(d.uuid, name)
+	})
+}
+
+// isLayerUUID reports whether uuid is that of an integrity layer made for a mapping
+// called name, CRYPT-SUBDEV-<container>-<name>_dif, cut to what the kernel stores.
+func isLayerUUID(uuid, name string) bool {
+	rest, ok := strings.CutPrefix(uuid, layerUUIDPrefix)
+	if !ok {
+		return false
+	}
+	_, layer, _ := strings.Cut(rest, "-")
+	return layer == name+layerNameSuffix ||
+		len(uuid) == longestDMUUID && strings.HasPrefix(name+layerNameSuffix, layer)
+}
+
+// dmDevice is a device-mapper device as sysfs describes it.
+type dmDevice struct {
+	kname  string // dm-<minor>
+	number string // <major>:<minor>
+	name   string
+	uuid   string // empty if it was made without one
+}
+
+// dmDevices returns every device-mapper device in sysfs. A target that never got a
+// table can be missing there, and has no data to give away. A device that disappears
+// during the reading is left out; one that is there and cannot be read is an error.
+func dmDevices(sysfs string) ([]dmDevice, error) {
+	class := filepath.Join(sysfs, "class", "block")
+	entries, err := os.ReadDir(class)
+	if err != nil {
+		return nil, err
+	}
+	var devices []dmDevice
+	for _, entry := range entries {
+		dir := filepath.Join(class, entry.Name())
+		if !strings.HasPrefix(entry.Name(), dmKernelNameHead) {
+			continue
+		}
+		device := dmDevice{kname: entry.Name()}
+		err := errors.Join(
+			readAttribute(filepath.Join(dir, "dev"), &device.number),
+			readAttribute(filepath.Join(dir, "dm", "name"), &device.name),
+			readAttribute(filepath.Join(dir, "dm", "uuid"), &device.uuid),
+		)
+		if err == nil {
+			devices = append(devices, device)
+			continue
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return devices, nil
+}
+
+// readAttribute reads a sysfs file of one line into value.
+func readAttribute(path string, value *string) error {
+	// #nosec G304 -- the path is built from a sysfs root this package owns and names
+	// the kernel gave; nothing a caller supplies reaches it.
+	raw, err := os.ReadFile(path)
+	*value = strings.TrimSuffix(string(raw), "\n")
+	return err
 }
 
 // TestKey checks a passphrase against the container's keyslots without
