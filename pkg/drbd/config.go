@@ -25,6 +25,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // Setting keys accepted by New, in snake_case; any other key is rejected. Some are spelled as in pkg/local, but node_id is not the same setting: there it names the host, here it is DRBD's numeric node id.
@@ -394,10 +395,10 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if raw, ok := settings[SettingPreflight]; ok && raw != "" {
-		mode, known := preflightModeNames[raw]
+		mode, known := preflight.ParseMode(raw)
 		if !known {
 			return Config{}, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflightModeSpellings(), ", "))
+				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", "))
 		}
 		cfg.Preflight = mode
 	}
