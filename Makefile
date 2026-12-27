@@ -356,6 +356,9 @@ integration-clean-local:
 # drift from what this module declares.
 GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
 
+# The name `make test-container` gives the image it builds.
+TEST_IMAGE := $(PROJECT_NAME)-test:go$(GO_VERSION)
+
 .PHONY: test-container
 ## test-container: Run the unit suite inside a container, where CI runs it
 # NOT redundant with `make test`, and this target exists because the difference
@@ -373,15 +376,22 @@ GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
 # ran untagged and never compiled pkg/drbd at all, while printing ok for
 # everything it did compile.
 #
-# The module cache is mounted read-only; nothing is fetched.
+# Two steps. The first builds the image: golang:$(GO_VERSION) and a pinned jq,
+# which the tests in internal/guards need. It fetches the base image and jq,
+# once; after that docker answers from its cache. The second runs the tests, and
+# there nothing is fetched: GOPROXY is off, and the module cache and the source
+# are mounted read-only. The build reads its Dockerfile from stdin, so nothing
+# of the checkout is sent to it.
 test-container:
+	@echo "$(CYAN)$(BOLD)→ Building the image of the container suite...$(RESET)"
+	docker build --build-arg GO_VERSION=$(GO_VERSION) -t $(TEST_IMAGE) - < scripts/test-container.Dockerfile
 	@echo "$(CYAN)$(BOLD)→ Running the unit suite inside a container...$(RESET)"
 	docker run --rm \
 		-v "$(CURDIR):/src:ro" -v "$$(go env GOMODCACHE):/gomod:ro" \
 		-w /src --user 0 \
 		-e GOFLAGS=-mod=mod -e GOPATH=/tmp/gopath -e GOMODCACHE=/gomod \
 		-e GOPROXY=off -e GOCACHE=/tmp/gocache \
-		golang:$(GO_VERSION) go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
+		$(TEST_IMAGE) go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
 	@echo "$(GREEN)✓ Container suite complete$(RESET)"
 
 .PHONY: integration-test-cryptsetup
@@ -433,9 +443,10 @@ guards:
 # Behind the kernel_mountinfo tag because these three tests re-exec themselves
 # in a user + mount namespace, and a host that will not create one cannot run
 # them. They used to SKIP there instead — measured 2026-09-04: inside
-# golang:$(GO_VERSION), the image `make test-container` uses, all three skipped
-# and the package printed ok in 0.002s, so the only tests checking this package
-# against a real kernel had silently stopped running in the shape CI runs in.
+# golang:$(GO_VERSION), the base of the `make test-container` image, all three
+# skipped and the package printed ok in 0.002s, so the only tests checking this
+# package against a real kernel had silently stopped running in the shape CI
+# runs in.
 #
 # Selecting the tag is a statement that this host provides the capability, so a
 # refusal is now a hard failure (conventions/testing-guidelines.md
