@@ -208,25 +208,43 @@ func mountFlagsAreClassified() (string, bool) {
 // validateMountTarget requires an absolute, clean path with no control characters and no whitespace at a component edge.
 func validateMountTarget(target string) error {
 	if target == "" {
-		return fmt.Errorf("%w: mount target is empty", common.ErrInvalidArgument)
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: "mount target is empty",
+		}
 	}
 	for _, r := range target {
 		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: mount target %q contains a control character (%#U)", common.ErrInvalidArgument, target, r)
+			return &common.ArgumentError{
+				Name:   "mount target",
+				Reason: fmt.Sprintf("mount target %q contains a control character (%#U)", target, r),
+			}
 		}
 	}
 	if !filepath.IsAbs(target) {
-		return fmt.Errorf("%w: mount target %q must be an absolute path", common.ErrInvalidArgument, target)
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: fmt.Sprintf("mount target %q must be an absolute path", target),
+		}
 	}
 	if filepath.Clean(target) != target {
-		return fmt.Errorf("%w: mount target %q must be in cleaned form (%q)", common.ErrInvalidArgument, target, filepath.Clean(target))
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: fmt.Sprintf("mount target %q must be in cleaned form (%q)", target, filepath.Clean(target)),
+		}
 	}
 	if target == "/" {
-		return fmt.Errorf("%w: mount target must not be the root filesystem", common.ErrInvalidArgument)
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: "mount target must not be the root filesystem",
+		}
 	}
 	for _, component := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
 		if component != strings.TrimSpace(component) {
-			return fmt.Errorf("%w: mount target %q has leading or trailing whitespace in component %q", common.ErrInvalidArgument, target, component)
+			return &common.ArgumentError{
+				Name:   "mount target",
+				Reason: fmt.Sprintf("mount target %q has leading or trailing whitespace in component %q", target, component),
+			}
 		}
 	}
 	return nil
