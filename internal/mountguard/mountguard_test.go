@@ -291,6 +291,99 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 // work at all in the case it is most likely to run: the caller's context already
 // dead. Reusing it would fail the mount-table read instantly and leave behind
 // exactly the mount this exists to remove.
+// recoveringTable fails its first propagation read and answers the later ones,
+// and lists the paths the device is mounted at.
+type recoveringTable struct {
+	readerTable
+
+	firstErr error
+	laterErr error
+	paths    []string
+	pathsErr error
+}
+
+func (r *recoveringTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	r.err = r.laterErr
+	if r.calls == 0 {
+		r.err = r.firstErr
+	}
+	if r.err != nil {
+		r.calls++
+		return 0, false, "", r.err
+	}
+	return r.readerTable.PropagationOf(ctx, device, target)
+}
+
+func (r *recoveringTable) MountPointsFor(context.Context, string) ([]string, error) {
+	return r.paths, r.pathsErr
+}
+
+// TestUnwindAfterVerifyCouldNotReadTheTable covers a refusal that carries no
+// mount identity: the mount goes when it is the device's only one at the
+// target, and stays, with the reason reported, when that is not certain.
+func TestUnwindAfterVerifyCouldNotReadTheTable(t *testing.T) {
+	unreadable := errors.New("reading the mount table failed once")
+	covered := errors.New("another device is visible at the target")
+	unlisted := errors.New("listing the mount points failed")
+
+	for name, tc := range map[string]struct {
+		table       *recoveringTable
+		wantErr     error
+		wantUnmount bool
+	}{
+		"the only mount of the device at the target": {
+			table:       &recoveringTable{paths: []string{"/mnt/other", "/mnt/x"}},
+			wantUnmount: true,
+		},
+		"two mounts of the device at the target": {
+			table:   &recoveringTable{paths: []string{"/mnt/x", "/mnt/x"}},
+			wantErr: ErrMountUnidentified,
+		},
+		"the mount left between the two reads": {
+			table:   &recoveringTable{paths: []string{"/mnt/other"}},
+			wantErr: ErrMountUnidentified,
+		},
+		"another device is visible at the target": {
+			table:   &recoveringTable{laterErr: covered, paths: []string{"/mnt/x"}},
+			wantErr: covered,
+		},
+		"the mount points could not be listed": {
+			table:   &recoveringTable{pathsErr: unlisted},
+			wantErr: unlisted,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.table.id, tc.table.firstErr = 7, unreadable
+			guard := Guard{Policy: Shared, Table: tc.table}
+
+			id, finding := guard.Verify(context.Background(), "/dev/x", "/mnt/x")
+			if id != UnknownID || !errors.Is(finding, unreadable) {
+				t.Fatalf("Verify = %d, %v; want UnknownID and the read failure", id, finding)
+			}
+
+			var unmounted []string
+			err := guard.Unwind(context.Background(), "/dev/x", "/mnt/x", id, finding,
+				func(_ context.Context, target string) error {
+					unmounted = append(unmounted, target)
+					return nil
+				})
+
+			if !errors.Is(err, unreadable) {
+				t.Errorf("Unwind = %v, want the guard's finding carried through", err)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("Unwind = %v, want it to also report %v", err, tc.wantErr)
+			}
+			if errors.Is(err, ErrTargetTakenOver) {
+				t.Errorf("Unwind = %v, which claims a takeover nobody observed", err)
+			}
+			if got := len(unmounted) == 1 && unmounted[0] == "/mnt/x"; got != tc.wantUnmount || len(unmounted) > 1 {
+				t.Errorf("unmounted = %v, want the target unmounted: %v", unmounted, tc.wantUnmount)
+			}
+		})
+	}
+}
+
 func TestUnwindRunsOnItsOwnContext(t *testing.T) {
 	table := &readerTable{id: 5}
 	ctx, cancel := context.WithCancel(context.Background())
