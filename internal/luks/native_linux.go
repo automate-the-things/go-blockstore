@@ -677,12 +677,15 @@ func readDMDevice(dir string) (dmDevice, error) {
 	device := dmDevice{}
 	info, err := os.Stat(dir)
 	device.dir = info
-	return device, errors.Join(
+	// Not in the return statement: whether device is copied before these calls fill it or
+	// after them is not specified there.
+	err = errors.Join(
 		err,
 		readAttribute(filepath.Join(dir, "dev"), &device.number),
 		readAttribute(filepath.Join(dir, "dm", "name"), &device.name),
 		readAttribute(filepath.Join(dir, "dm", "uuid"), &device.uuid),
 	)
+	return device, err
 }
 
 // dmDevices returns every device-mapper device in sysfs. A target that never got a
