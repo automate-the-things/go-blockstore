@@ -995,7 +995,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Pay a deferred grow after mounting, where ext4 and XFS both grow online; see FSGrowPending.
-	if meta.FSGrowPending {
+	// A read-only mount cannot be grown, so the grow stays owed to the next writable one.
+	if meta.FSGrowPending && !opts.ReadOnly {
 		if err := p.payDeferredGrow(ctx, &meta, target); err != nil {
 			return err
 		}
