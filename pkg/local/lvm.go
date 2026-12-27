@@ -416,7 +416,9 @@ func (p *Provider) deleteHeaderTags(ctx context.Context, name string, tags []str
 	return nil
 }
 
-// retagLUKSHeader sets the header tag to want in one lvchange (--deltag then --addtag), so the volume is never untagged or double-tagged.
+// retagLUKSHeader replaces the stale tags with want in one lvchange (--deltag
+// then --addtag), so the volume is never untagged or double-tagged. It serves
+// any tag: the header tag and the ownership record both go through it.
 func (p *Provider) retagLUKSHeader(ctx context.Context, name string, stale []string, want string) error {
 	args := make([]string, 0, 2*len(stale)+3)
 	for _, tag := range stale {
