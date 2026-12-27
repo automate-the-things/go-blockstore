@@ -231,7 +231,7 @@ func (m *Manager) Format(ctx context.Context, volID, device string) error {
 		return m.backend.Format(ctx, device, key)
 	})
 	if err != nil {
-		return fmt.Errorf("%s: formatting LUKS container on %s: %w", m.errScope, device, err)
+		return &ManagerError{Scope: m.errScope, Op: opFormat, Device: device, Err: err}
 	}
 	return nil
 }
