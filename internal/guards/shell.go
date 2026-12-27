@@ -14,8 +14,6 @@
 package guards
 
 import (
-	"bufio"
-	"os"
 	"strings"
 )
 
@@ -62,58 +60,20 @@ func FailOpenShell() Scanner {
 		Name: "no-unexplained-fail-open",
 		What: "a swallowed exit status makes a failing command look like a clean one",
 		Scan: func(root string) (Result, error) {
-			files, err := walk(root, func(rel string) bool {
-				if _, managed := fleetManagedFiles[rel]; managed {
-					return false
-				}
-				return hasExt(rel, ".sh", ".yml", ".yaml") ||
-					rel == "Makefile" || strings.HasSuffix(rel, "/Makefile")
-			})
-			if err != nil {
-				return Result{}, err
-			}
-
-			result := Result{Examined: files}
-			for _, rel := range files {
-				findings, err := scanShellForFailOpen(root, rel)
-				if err != nil {
-					return Result{}, err
-				}
-				result.Findings = append(result.Findings, findings...)
-			}
-			return result, nil
+			return scanFiles(root, func(rel string) bool {
+				_, managed := fleetManagedFiles[rel]
+				return !managed && isShellBearing(rel)
+			}, scanShellForFailOpen)
 		},
 	}
 }
 
 // scanShellForFailOpen reads one file and reports unexplained exit-swallows.
 func scanShellForFailOpen(root, rel string) ([]Finding, error) {
-	// #nosec G304 -- rel comes from walk over the repository tree.
-	handle, err := os.Open(filepathJoin(root, rel))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = handle.Close() }()
-
-	var (
-		findings []Finding
-		previous string
-		number   int
-	)
-
-	scanner := bufio.NewScanner(handle)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		number++
-
-		if !isFailOpen(line) {
-			previous = line
-			continue
-		}
-		if strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
-			previous = line
-			continue
+	var findings []Finding
+	err := scanLines(root, rel, func(number int, previous, line string) {
+		if !isFailOpen(line) || strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
+			return
 		}
 		findings = append(findings, Finding{
 			File: rel, Line: number,
@@ -122,9 +82,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 				"Either handle the failure, or keep it and say why with a `# " + failOpenMarker + " <reason>` " +
 				"comment on this line or the one above.",
 		})
-		previous = line
-	}
-	if err := scanner.Err(); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 	return findings, nil
@@ -132,19 +91,39 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 
 // isFailOpen reports whether a line swallows an exit status in a command position; comments do not count.
 func isFailOpen(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if strings.HasPrefix(trimmed, "#") {
-		return false
-	}
-	// A Makefile recipe comment, and a shell comment after a command, both put
-	// the construction beyond the "#". Only what precedes it is executed.
-	if hash := strings.Index(trimmed, "#"); hash >= 0 {
-		trimmed = trimmed[:hash]
-	}
+	code := stripShellComment(line)
 	for _, pattern := range failOpenPatterns {
-		if strings.Contains(trimmed, pattern) {
+		if strings.Contains(code, pattern) {
 			return true
 		}
 	}
 	return false
+}
+
+// stripShellComment returns the part of a line that is executed: everything
+// before a "#" that starts a word outside quotes. Any other "#", as in "$#",
+// "${#list[@]}" or a quoted string, is part of the command.
+//
+// It sees one line at a time. A quote left open on the line hides a later
+// comment, so the error is on the side of reporting.
+func stripShellComment(line string) string {
+	var quote byte
+	wordStart := true
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && quote != '\'':
+			i++ // the next character is literal
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '#' && wordStart:
+			return line[:i]
+		}
+		wordStart = quote == 0 && strings.IndexByte(" \t;&|()<>", c) >= 0
+	}
+	return line
 }

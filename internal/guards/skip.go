@@ -53,7 +53,7 @@ var skipReceivers = map[string]struct{}{
 // # Why this parses Go instead of matching text
 //
 // A textual scanner fires on its own documentation. This file names t.Skip in
-// prose half a dozen times, the convention document names it, and the testing
+// prose, the convention document names it, and the testing
 // guidelines quote it — so a grep-based version would report its own reasons
 // for existing as violations, and the only way to ship it would be to weaken
 // it. Parsing sees calls and nothing else.
@@ -67,22 +67,9 @@ func SkipGuards() Scanner {
 		Name: "no-runtime-skip",
 		What: "a test that skips at run time reports success without having run",
 		Scan: func(root string) (Result, error) {
-			files, err := walk(root, func(rel string) bool {
+			return scanFiles(root, func(rel string) bool {
 				return hasExt(rel, ".go")
-			})
-			if err != nil {
-				return Result{}, err
-			}
-
-			result := Result{Examined: files}
-			for _, rel := range files {
-				findings, err := scanGoForSkips(root, rel)
-				if err != nil {
-					return Result{}, err
-				}
-				result.Findings = append(result.Findings, findings...)
-			}
-			return result, nil
+			}, scanGoForSkips)
 		},
 	}
 }
