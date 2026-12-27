@@ -353,7 +353,7 @@ func (p *Provider) Config() Config {
 func (p *Provider) status(ctx context.Context) ([]resourceStatus, error) {
 	out, err := p.runner.Run(ctx, binDRBDSetup, "status", "--json")
 	if err != nil {
-		return nil, fmt.Errorf("reading drbd status: %w", err)
+		return nil, &VolumeError{Op: opReadStatus, Err: err}
 	}
 	return parseStatus(out)
 }
