@@ -20,10 +20,8 @@ import "strings"
 // mount(2) takes the generic options as bits in its flags argument and the
 // filesystem-specific ones as a comma-separated data string, and getting the
 // split wrong is silent: a security option like nosuid handed over as data is
-// simply not applied. Classifying every option here rather than at the call site
-// makes an unclassified one impossible — the allowlist and the classification
-// are the same table, so a token cannot be permitted without saying where it
-// goes.
+// simply not applied. The table that classifies the options is also the one
+// Lookup answers from, so Lookup permits no token without saying where it goes.
 type Option struct {
 	// Flag is the MS_* bit this option sets, or 0 for a data option and for the
 	// options that name a kernel default and therefore set nothing.
@@ -89,13 +87,15 @@ var flagTable = map[string]Option{
 
 // Arguments turns validated options into the two things mount(2) takes.
 //
-// A read-only request becomes MS_RDONLY here rather than a "ro" token, so it
-// cannot be lost among the data options; a caller's validation has already
-// refused an "rw" alongside it.
+// A read-only request becomes MS_RDONLY, and so does a "ro" flag; the two
+// together are the same as either alone. Kernel flags only add up, so a flag
+// naming a default, "rw" included, does not undo one already set: refusing "rw"
+// alongside a read-only request is the caller's validation. Data options are
+// passed on in order, repeats and contradictions included.
 //
-// An option absent from the table contributes nothing, which is safe only
-// because every caller validates against Lookup first — an unvetted token
-// reaching here would be silently dropped rather than applied.
+// An option absent from the table contributes nothing and is not reported: a
+// caller must have refused it already, through Lookup or through a list of its
+// own that is a subset of the table.
 func Arguments(readOnly bool, flags []string) (uintptr, string) {
 	var out uintptr
 	if readOnly {
@@ -114,10 +114,10 @@ func Arguments(readOnly bool, flags []string) (uintptr, string) {
 }
 
 // Lookup reports how an option reaches the kernel, and whether it is permitted
-// at all. A provider may accept a subset of these — it validates with Lookup
-// and refuses what it does not want — but never a superset: an option outside
-// the table has no classification, and applying one unclassified is how a
-// security option like nosuid gets passed as data and quietly not applied.
+// at all. A provider may accept a subset of these, by refusing some that Lookup
+// permits or by keeping a list of its own, but never a superset: an option
+// outside the table has no classification, and Arguments drops it, so a security
+// option like nosuid would quietly not be applied.
 func Lookup(name string) (Option, bool) {
 	option, ok := flagTable[name]
 	return option, ok

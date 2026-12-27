@@ -1085,9 +1085,6 @@ func TestClassifyNetAdmin(t *testing.T) {
 		"refused, and the socket could not even be created": {
 			unix.EPERM, answering(errors.New("socket: operation not permitted")), false, CauseSyscallBlocked,
 		},
-		"refused, with no witness to attribute it": {
-			unix.EPERM, nil, false, CausePrivilegeOrPolicy,
-		},
 		"an errno neither case explains": {
 			unix.EIO, answering(unix.EOPNOTSUPP), false, CauseIndeterminate,
 		},

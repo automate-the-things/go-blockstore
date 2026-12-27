@@ -29,8 +29,7 @@ import (
 
 // DeviceMapperControl is the control node every device-mapper ioctl goes
 // through. It is exported because an operator reading a refusal needs the exact
-// path to pass into the container, and because the deployment documentation and
-// the probe must not be able to drift apart.
+// path to pass into the container.
 const DeviceMapperControl = "/dev/mapper/control"
 
 // deviceMapperSteps is the device-mapper probe split into its three operations, so tests can drive each refusal.
@@ -524,17 +523,6 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	}
 
 	if errors.Is(err, unix.EPERM) {
-		if witness == nil {
-			// No witness means the refusal cannot be attributed, and the two
-			// candidates have opposite fixes. Reported as the ambiguity rather
-			// than resolved by assuming the likelier one.
-			return &CapabilityError{
-				Capability: CapabilityNetAdmin,
-				Cause:      CausePrivilegeOrPolicy,
-				Probe:      probe + ", with no witness available to say whether the ioctl path is reachable",
-				Err:        err,
-			}
-		}
 		if !isEthtoolReachable(witness()) {
 			return &CapabilityError{
 				Capability: CapabilityNetAdmin,
