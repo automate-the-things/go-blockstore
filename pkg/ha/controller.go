@@ -53,10 +53,10 @@ type Controller struct {
 // configuration that could not hold a lease safely.
 func New(provider common.ReplicatedProvider, coord common.Coordinator, cfg Config) (*Controller, error) {
 	if provider == nil {
-		return nil, fmt.Errorf("%w: a common.ReplicatedProvider is required", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "provider", Reason: "a common.ReplicatedProvider is required"}
 	}
 	if coord == nil {
-		return nil, fmt.Errorf("%w: a common.Coordinator is required", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "coord", Reason: "a common.Coordinator is required"}
 	}
 	cfg = cfg.withDefaults()
 	if err := cfg.Validate(); err != nil {
