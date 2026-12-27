@@ -245,6 +245,15 @@ jobs:
       # and their place are checked by internal/guards/ci_workflow_test.go.
       - name: Guards
         run: |
+          # The commands of this step print names from the tree, and a name can
+          # hold a command for the host: `::error::` after a newline, or
+          # `##[error]`. From here to the end of the step the host obeys none, but
+          # for the token, which nobody can guess. Into one stream, because the
+          # host can read stderr ahead of stdout. Every step below that prints
+          # names starts with the same three lines.
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           go run ./internal/guards/cmd/guards
           # …and prove the scanners can still fire, against fixtures that hold
           # each violation. The line above only asks whether the tree is clean;
@@ -254,15 +263,20 @@ jobs:
 
       - name: Check formatting
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           # Both streams: gofmt names a file it cannot parse on stderr.
           if ! UNFORMATTED=$(gofmt -l . 2>&1) || [ -n "${UNFORMATTED}" ]; then
-            # Quoted, on one line: see `show` in the changes job.
-            printf -v UNFORMATTED '%q' "${UNFORMATTED}"
-            echo "Files not formatted, or gofmt failed: ${UNFORMATTED//'##['/'##\['}"; exit 1
+            echo "Files not formatted, or gofmt failed: ${UNFORMATTED}"; exit 1
           fi
 
       - name: Vet
-        run: go vet -tags="${BUILD_TAGS}" ./...
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          go vet -tags="${BUILD_TAGS}" ./...
 
       # PREFER THE BAKED BINARY; NEVER INSTALL OVER IT (#30).
       #
@@ -344,7 +358,11 @@ jobs:
       # tags from `run.build-tags` in that file, not from BUILD_TAGS: the two
       # must be kept in step by hand when a provider tag is added.
       - name: golangci-lint
-        run: golangci-lint run --timeout=5m ./...
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          golangci-lint run --timeout=5m ./...
 
       # devops.md §4 puts actionlint in `make lint`, and this job is the gate
       # that `make lint` mirrors — without it the workflows themselves are the
@@ -410,7 +428,11 @@ jobs:
         run: ./scripts/install-shellcheck.sh "$(go env GOPATH)/bin"
 
       - name: actionlint
-        run: actionlint
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          actionlint
 
   build:
     name: Build

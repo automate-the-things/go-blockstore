@@ -57,9 +57,40 @@ var ciTriggers = map[string]map[string][]string{
 // ciCanceled is the result of a job that was stopped, as GitHub spells it.
 const ciCanceled = "cancelled" //nolint:misspell // the host's word: with one l the gate cases test a result no job has
 
+// ciStop begins a step that prints names from the tree: from there on the host
+// takes no line for a command, on either stream.
+var ciStop = []string{
+	"exec 2>&1",
+	"token=$(od -An -N16 -tx1 /dev/urandom)",
+	`echo "::stop-commands::${token//[[:space:]]/}"`,
+}
+
+// ciStopLines is ciStop as it stands in the workflow.
+var ciStopLines = ciStepIndent + strings.Join(ciStop, "\n"+ciStepIndent) + "\n"
+
+// ciStepIndent is the indent of the shell of a step.
+const ciStepIndent = "          "
+
+// ciPrints are the steps of lint that print names from the tree, each with the
+// command that does. ciSilent are the others, which need their own `::error::`.
+var (
+	ciPrints = map[string]string{
+		"Guards":           "go",
+		"Check formatting": "gofmt",
+		"Vet":              "go",
+		"golangci-lint":    "golangci-lint",
+		"actionlint":       "actionlint",
+	}
+	ciSilent = map[string]string{
+		"Provide golangci-lint": "asks for a version, or installs a module that is not this one",
+		"Provide actionlint":    "asks for a version, or installs a module that is not this one",
+		"Install shellcheck":    "reads its own download, and nothing of the tree",
+	}
+)
+
 // ciGuards are the commands that scan the tree, Markdown too, and that prove the
 // scanners can fire. A documentation-only pull request still needs them.
-var ciGuards = []string{"go run ./internal/guards/cmd/guards", "go test -count=1 ./internal/guards/"}
+var ciGuards = slices.Concat(ciStop, []string{"go run ./internal/guards/cmd/guards", "go test -count=1 ./internal/guards/"})
 
 // ciReads is what the token of a job may do, and ciRights the jobs that differ:
 // a job runs the code of a pull request, and that code can use the token.
@@ -97,7 +128,9 @@ func TestCIWorkflowJobs(t *testing.T) {
 	t.Parallel()
 	source := readCIWorkflow(t)
 	scenarios := ciScenarios(t)
-	before, lint, after := cutCIJob(t, source, "lint")
+	// Without the comments, so that this is also what the mistakes start from.
+	bare := ciBare(source)
+	before, lint, after := cutCIJob(t, bare, "lint")
 	moved := strings.Replace(before+after, "\njobs:\n", "\njobs:\n"+lint, 1)
 	if err := checkCIStructure(moved); err != nil {
 		t.Errorf("lint above changes: %v", err)
@@ -122,7 +155,7 @@ func TestCIWorkflowJobs(t *testing.T) {
 	}
 	t.Run("a mistake in the wiring fails", func(t *testing.T) {
 		t.Parallel()
-		testCIWiringMistakes(t, source, scenarios)
+		testCIWiringMistakes(t, bare, scenarios)
 	})
 }
 
@@ -132,24 +165,33 @@ func TestCIWorkflowStructure(t *testing.T) {
 	if err := checkCIStructure(source); err != nil {
 		t.Error(err)
 	}
+	bare := ciBare(source)
+	if err := checkCIStructure(bare); err != nil {
+		t.Errorf("without its comments: %v", err)
+	}
 
 	const (
-		workflow = "name: CI\n\non:\n"
+		workflow = "name: CI\non:\n"
 		push     = "    branches: [main]\n  pull_request:\n" // the end of push
 		pull     = "  pull_request:\n    branches: [main]\n"
 		queue    = "  merge_group:\n    types: [checks_requested]\n"
-		dispatch = "  workflow_dispatch: "
+		dispatch = "  workflow_dispatch:\n"
 		gate     = "    name: CI Gate\n    runs-on: ubuntu-latest\n"
 		tests    = "      - name: Run tests with coverage\n"
-		reads    = "\npermissions:\n  contents: read\n"
-		uploads  = "      security-events: write "
+		reads    = "permissions:\n  contents: read\n"
+		uploads  = "      security-events: write\n"
 		guards   = "      - name: Guards\n"
-		setup    = "      # The whole-tree scanners (#47)." // where the Guards step begins
+		checkout = "uses: actions/checkout@"
+		depth    = "          fetch-depth: 0\n"
+		noToken  = "          persist-credentials: false\n"
 	)
-	for _, change := range []struct {
-		name, old, changed string
-		fine               bool
-	}{
+	type change struct {
+		name         string
+		job, step    string // where the text is, once; empty for anywhere
+		old, changed string
+		fine         bool
+	}
+	changes := []change{
 		{name: "no pull request", old: pull},
 		{name: "pull requests, but not for Markdown", old: pull, changed: pull + "    paths-ignore: ['**.md']\n"},
 		{name: "pull requests with Go files only", old: pull, changed: pull + "    paths: ['**.go']\n"},
@@ -170,7 +212,7 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "pushes of tags only", old: push, changed: "    tags: [v1]\n  pull_request:\n"},
 		{name: "every push", old: push, changed: "  pull_request:\n", fine: true},
 
-		{name: "a run by hand that asks for an input", old: dispatch, changed: "  workflow_dispatch:\n    inputs:\n      why:\n        required: true\n  # "},
+		{name: "a run by hand that asks for an input", old: dispatch, changed: dispatch + "    inputs:\n      why:\n        required: true\n"},
 		{name: "an event the scenarios do not know", old: queue, changed: queue + "  pull_request_target:\n"},
 		{name: "no merge queue", old: queue},
 		{name: "another type of queue event", old: queue, changed: "  merge_group:\n    types: [destroyed]\n"},
@@ -181,7 +223,7 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "every type of queue event", old: queue, changed: "  merge_group:\n", fine: true},
 		{name: "a queue of main", old: queue, changed: queue + "    branches: [release, main]\n", fine: true},
 
-		{name: "another workflow name", old: workflow, changed: "name: Checks\n\non:\n"},
+		{name: "another workflow name", old: workflow, changed: "name: Checks\non:\n"},
 		{name: "one run stops another", old: workflow, changed: "concurrency: ci\n" + workflow},
 		{name: "another shell for every step", old: workflow, changed: "defaults:\n  run:\n    shell: sh\n" + workflow},
 		{name: "a variable every step sees", old: "  BUILD_TAGS: 'drbd'\n", changed: "  BUILD_TAGS: 'drbd'\n  PATH: /nowhere\n"},
@@ -193,15 +235,15 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "a job that succeeds when it fails", old: "    name: Test\n", changed: "    name: Test\n    continue-on-error: true\n"},
 		{name: "a step that succeeds when it fails", old: tests, changed: tests + "        continue-on-error: true\n"},
 		{name: "every job may write findings", old: reads, changed: reads + "  security-events: write\n"},
-		{name: "every job may write everything", old: reads, changed: "\npermissions: write-all\n"},
-		{name: "every job may write the repository", old: reads, changed: "\npermissions:\n  contents: write\n"},
+		{name: "every job may write everything", old: reads, changed: "permissions: write-all\n"},
+		{name: "every job may write the repository", old: reads, changed: "permissions:\n  contents: write\n"},
 		{name: "every job has one more right", old: reads, changed: reads + "  id-token: write\n"},
-		{name: "no default rights", old: reads, changed: "\n"},
+		{name: "no default rights", old: reads},
 		{name: "test may write findings", old: "    name: Test\n", changed: "    name: Test\n    permissions:\n      contents: read\n      security-events: write\n"},
 		{name: "test may write everything", old: "    name: Test\n", changed: "    name: Test\n    permissions: write-all\n"},
-		{name: "the gate has the rights of the others", old: "    permissions: {} "},
-		{name: "security may not write its findings", old: uploads, changed: "      # "},
-		{name: "security has one more right", old: uploads, changed: "      actions: write\n" + uploads},
+		{name: "the gate has the rights of the others", job: "ci-gate", old: "    permissions: {}\n"},
+		{name: "security may not write its findings", job: "security", old: uploads},
+		{name: "security has one more right", job: "security", old: uploads, changed: "      actions: write\n" + uploads},
 
 		{name: "guards on some events only", old: guards, changed: guards + "        if: github.event_name != 'pull_request'\n"},
 		{name: "guards that may fail", old: guards, changed: guards + "        continue-on-error: true\n"},
@@ -209,29 +251,35 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "guards in another directory", old: guards, changed: guards + "        working-directory: docs\n"},
 		{name: "guards with a variable", old: guards, changed: guards + "        env:\n          GOFLAGS: -run=NONE\n"},
 		{name: "a variable for all of lint", old: "    name: Lint\n", changed: "    name: Lint\n    env:\n      GOFLAGS: -run=NONE\n"},
-		{name: "a step before the guards", old: setup, changed: "      - run: echo GOFLAGS=-run=NONE >> \"$GITHUB_ENV\"\n" + setup},
-		{name: "guards twice", old: "        run: actionlint\n", changed: "        run: |\n          actionlint\n          go run ./internal/guards/cmd/guards || true\n"},
-		{name: "lint keeps the token", old: "        with:\n          persist-credentials: false  # no step below needs the token\n"},
-		{name: "lint keeps the token, and says so", old: "          persist-credentials: false  # no", changed: "          persist-credentials: true  # no"},
-		{name: "security keeps the token", old: "        with:\n          persist-credentials: false  # as in lint, and this token can write findings\n"},
-		{name: "test keeps the token", old: "        with:\n          persist-credentials: false  # as in lint, and the tests could read it\n"},
-		{name: "changes keeps the token", old: "BASE and HEAD\n          persist-credentials: false\n", changed: "BASE and HEAD\n"},
-		{name: "lint of another ref", old: "          persist-credentials: false  # no", changed: "          ref: main\n          persist-credentials: false  # no"},
+		{name: "a step before the guards", old: guards, changed: "      - run: echo GOFLAGS=-run=NONE >> \"$GITHUB_ENV\"\n" + guards},
+		{name: "guards twice", job: "lint", step: "name: actionlint\n", old: "          actionlint\n", changed: "          actionlint\n          go run ./internal/guards/cmd/guards || true\n"},
+		{name: "a step of lint that this test does not know", old: "      - name: Vet\n", changed: "      - name: Names\n        run: git ls-files\n      - name: Vet\n"},
+		{name: "lint keeps the token", job: "lint", step: checkout, old: "        with:\n" + noToken},
+		{name: "security keeps the token", job: "security", step: checkout, old: "        with:\n" + noToken},
+		{name: "test keeps the token", job: "test", step: checkout, old: "        with:\n" + noToken},
+		{name: "build keeps the token", job: "build", step: checkout, old: "        with:\n" + noToken},
+		{name: "changes keeps the token", job: "changes", step: checkout, old: noToken},
+		{name: "lint keeps the token, and says so", job: "lint", step: checkout, old: noToken, changed: "          persist-credentials: true\n"},
+		{name: "lint of another ref", job: "lint", step: checkout, old: noToken, changed: "          ref: main\n" + noToken},
 		{name: "a check on some events only", old: tests, changed: tests + "        if: github.event_name == 'push'\n"},
 		{name: "a check in another directory", old: tests, changed: tests + "        working-directory: docs\n"},
 
-		{name: "a checkout of another ref", old: "          fetch-depth: 0 ", changed: "          ref: main\n          fetch-depth: 0 "},
-		{name: "a checkout of another repository", old: "          fetch-depth: 0 ", changed: "          repository: a/b\n          fetch-depth: 0 "},
+		{name: "a checkout of another ref", job: "changes", step: checkout, old: depth, changed: "          ref: main\n" + depth},
+		{name: "a checkout of another repository", job: "changes", step: checkout, old: depth, changed: "          repository: a/b\n" + depth},
 		{name: "names in the locale of the host", old: "          LC_ALL: C\n"},
 		{name: "names in UTF-8", old: "          LC_ALL: C\n", changed: "          LC_ALL: C.UTF-8\n"},
 		{name: "a locale that the host can overrule", old: "          LC_ALL: C\n", changed: "          LANG: C\n"},
-	} {
+	}
+	for step := range ciPrints {
+		changes = append(changes, change{
+			name: step + " with live commands", job: "lint", step: "name: " + step + "\n",
+			old: ciStopLines,
+		})
+	}
+	for _, change := range changes {
 		t.Run(change.name, func(t *testing.T) {
 			t.Parallel()
-			if n := strings.Count(source, change.old); n != 1 {
-				t.Fatalf("%s holds %q %d times, want once", ciWorkflow, change.old, n)
-			}
-			err := checkCIStructure(strings.Replace(source, change.old, change.changed, 1))
+			err := checkCIStructure(replaceInCIStep(t, bare, change.job, change.step, change.old, change.changed))
 			if change.fine && err != nil {
 				t.Error(err)
 			}
@@ -242,48 +290,199 @@ func TestCIWorkflowStructure(t *testing.T) {
 	}
 }
 
-// The formatting check prints names of files too, and what gofmt says of them.
-func TestCIWorkflowFormattingNames(t *testing.T) {
+// ciPrinted is what a tool of lint says of files whose names hold commands: at
+// the start of a line, after a bare carriage return, and in the older form.
+const ciPrinted = "a\n::error::b.go:1:1: expected package\n\t::set-env name=PATH::c\nd\r::error::e.go\nf ##[error]g.go\n"
+
+// A name of a file can hold a command for the host. No step of lint may pass
+// one on, and each must still say what its tool said and end as its tool ends.
+func TestCIWorkflowLintNames(t *testing.T) {
 	t.Parallel()
-	var body string
-	if err := catchWiring(func() {
-		jobs := parseCIMap("ci.yml", strings.Split(readCIWorkflow(t), "\n")).child("jobs")
-		for _, step := range jobs.child("lint").items("steps") {
-			if step.has("name") && step.scalar("name") == "Check formatting" {
-				body = step.literal("run")
-			}
-		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		name, gofmt string
-		says        string // what the log must hold; empty for a step that passes in silence
-	}{
-		{"files that are not formatted", `printf 'a\n::error::b.go\nc\t##[error]d.go\n'`, "d.go"},
-		{"a file that gofmt cannot parse", `printf 'a\n::error::b.go:1:1: expected package\nc\t##[error]d.go\n' >&2; return 2`, "d.go"},
-		{"gofmt fails without a word", "return 2", "gofmt failed"},
-		{"every file is formatted", "return 0", ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+	source := readCIWorkflow(t)
+	bare := ciBare(source)
+	for step := range ciPrints {
+		t.Run(step, func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.Command("bash", "-e", "-c", body)
-			cmd.Env = append(ciCleanEnv(t.TempDir()), "BASH_FUNC_gofmt%%=() { "+test.gofmt+"; }")
-			out, err := cmd.CombinedOutput()
-			if test.says == "" {
-				if err != nil || len(out) > 0 {
-					t.Errorf("error %v, and the step printed %q", err, out)
-				}
-				return
+			if err := checkCINames(source, step, t.TempDir()); err != nil {
+				t.Error(err)
 			}
-			if err == nil || !strings.Contains(string(out), test.says) {
-				t.Errorf("error %v, and the step printed %q, want a failure that says %q", err, out, test.says)
-			}
-			if found := ciLogCommands(string(out)); len(found) > 0 {
-				t.Errorf("the log holds the commands %q", found)
+			if err := checkCINames(bare, step, t.TempDir()); err != nil {
+				t.Errorf("without its comments: %v", err)
 			}
 		})
+		const indent = ciStepIndent
+		one, token, stop := indent+ciStop[0]+"\n", indent+ciStop[1]+"\n", indent+ciStop[2]+"\n"
+		for _, mistake := range []struct{ name, old, broken string }{
+			{"no stop", stop, ""},
+			{"stderr on its own", one, ""},
+			{"a token that is known", token, indent + "token=" + strings.Repeat("0", 32) + "\n"},
+			{"a token of the process", token, indent + "token=$$\n"},
+			{"no token", token, indent + "token=\n"},
+			{"a stop that ends at once", stop, stop + indent + "echo \"::${token//[[:space:]]/}::\"\n"},
+			{"a failure that is lost", stop, stop + indent + "trap 'exit 0' EXIT\n"},
+			{"what the tool says is lost", stop, stop + indent + "exec > /dev/null\n"},
+		} {
+			if step == "Check formatting" && mistake.old == one {
+				continue // harmless there: the step takes both streams of its tool
+			}
+			t.Run(step+", "+mistake.name, func(t *testing.T) {
+				t.Parallel()
+				broken := replaceInCIStep(t, bare, "lint", "name: "+step+"\n", mistake.old, mistake.broken)
+				if checkCINames(broken, step, t.TempDir()) == nil {
+					t.Errorf("%q in place of %q goes unnoticed", mistake.broken, mistake.old)
+				}
+			})
+		}
 	}
+}
+
+// checkCINames runs one step of lint with a function in place of its tool.
+func checkCINames(source, name, work string) error {
+	var wrong []error
+	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
+	err := catchWiring(func() {
+		body := ciLintStep(source, name)
+		run := func(tool string) (stdout, stderr string, status int) {
+			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted,
+				"BASH_FUNC_"+ciPrints[name]+"%%=() { "+tool+"; }")
+			return runCIBody(body, work, env)
+		}
+
+		const says = `builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 3`
+		stdout, stderr, status := run(says)
+		if live := slices.Concat(ciLive(stdout), ciLive(stderr)); len(live) > 0 {
+			wrongf("the host obeys %q", live)
+		}
+		if !strings.Contains(stdout, strings.TrimSpace(ciPrinted+ciPrinted)) {
+			wrongf("the tool said %q twice, and the log holds %q", ciPrinted, stdout)
+		}
+		want := 3
+		if name == "Check formatting" {
+			want = 1 // its own answer
+		}
+		if status != want {
+			wrongf("the tool failed, and the step ended with %d, want %d", status, want)
+		}
+
+		// A tool that is content: nothing but the stop, with another token.
+		again, stderr, status := run("return 0")
+		token := regexp.MustCompile(`^::stop-commands::([0-9a-f]{32})\n$`).FindStringSubmatch(again)
+		switch {
+		case token == nil || stderr != "":
+			wrongf("the tool was silent, and the step printed %q and %q, want a stop with a long token", again, stderr)
+		case strings.Contains(stdout, token[1]):
+			wrongf("two runs have the token %s", token[1])
+		}
+		if status != 0 {
+			wrongf("the tool passed, and the step ended with %d", status)
+		}
+
+		if name == "Check formatting" {
+			const last = "f ##[error]g.go"
+			for tool, says := range map[string]string{
+				"return 2":                    "gofmt failed", // without a word
+				`builtin printf '%s' "$SAYS"`: last,
+				`builtin printf '%s' "$SAYS" >&2; return 2`: last,
+			} {
+				stdout, _, status := run(tool)
+				if status != 1 || !strings.Contains(stdout, says) || len(ciLive(stdout)) > 0 {
+					wrongf("%s: the step ended with %d and printed %q, want 1 and %q", tool, status, stdout, says)
+				}
+			}
+		}
+	})
+	return errors.Join(append(wrong, err)...)
+}
+
+// The real scanners on Go files that do not parse, in a module without these
+// tests, which would start themselves again.
+func TestCIWorkflowGuardsNames(t *testing.T) {
+	t.Parallel()
+	root, module := repoRoot(t), t.TempDir()
+	r := &ciRepo{t: t, dir: module}
+	r.write("go.mod", "module github.com/jeremyhahn/go-blockstore\n\ngo 1.27\n")
+	for _, dir := range []string{"internal/guards", "internal/guards/cmd/guards"} {
+		files, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(dir), "*.go"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("%s: %v, %v", dir, files, err)
+		}
+		for _, file := range files {
+			if strings.HasSuffix(file, "_test.go") {
+				continue
+			}
+			content, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.write(dir+"/"+filepath.Base(file), string(content))
+		}
+	}
+
+	caches, err := exec.Command("go", "env", "GOCACHE", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	build, modules, _ := strings.Cut(strings.TrimSpace(string(caches)), "\n")
+	env := append(ciCleanEnv(t.TempDir()), "GOCACHE="+build, "GOMODCACHE="+modules, "GOTOOLCHAIN=local", "GOWORK=off")
+	// Its helper would still write to this HOME while the test removes it.
+	quiet := exec.Command("go", "telemetry", "off")
+	quiet.Env = env
+	if out, err := quiet.CombinedOutput(); err != nil {
+		t.Fatalf("go telemetry off: %v\n%s", err, out)
+	}
+
+	source := readCIWorkflow(t)
+	unguarded := replaceInCIStep(t, ciBare(source), "lint", "name: Guards\n", ciStopLines, "")
+	// One name at a time: the scanners stop at the first file they cannot read.
+	for _, name := range []string{"pkg/a\n::error::b.go", "pkg/a ##[error]b.go"} {
+		r.write(name, "no Go\n")
+		live := func(source string) []string {
+			t.Helper()
+			var stdout, stderr string
+			var status int
+			if err := catchWiring(func() {
+				stdout, stderr, status = runCIBody(ciLintStep(source, "Guards"), module, env)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if said := stdout + stderr; status != 1 || !strings.Contains(said, name+":1:1: expected 'package'") {
+				t.Errorf("the step ended with %d, want 1 and %q named:\n%s", status, name, said)
+			}
+			return slices.Concat(ciLive(stdout), ciLive(stderr))
+		}
+		if found := live(source); len(found) > 0 {
+			t.Errorf("%q: the host obeys %q", name, found)
+		}
+		if found := live(unguarded); len(found) == 0 {
+			t.Errorf("%q: the host obeys nothing without the stop either, so this proves nothing", name)
+		}
+		if err := os.Remove(filepath.Join(module, filepath.FromSlash(name))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// ciLintStep is the shell of the step of lint with this name.
+func ciLintStep(source, name string) string {
+	for _, step := range parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs").child("lint").items("steps") {
+		if step.has("name") && step.scalar("name") == name {
+			return step.literal("run")
+		}
+	}
+	breakf("lint has no step %q", name)
+	return ""
+}
+
+// runCIBody runs the shell of a step as the host does, and keeps the streams
+// apart, as the host reads them.
+func runCIBody(body, dir string, env []string) (stdout, stderr string, status int) {
+	var out, complaints strings.Builder
+	cmd := exec.Command("bash", "-e", "-c", body)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, &out, &complaints
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		breakf("%v", err)
+	}
+	return out.String(), complaints.String(), cmd.ProcessState.ExitCode()
 }
 
 // checkCIStructure reports what no event shows: triggers, names, and what must
@@ -408,6 +607,20 @@ func checkCIStructure(source string) error {
 		if got := steps[2].commands(); !slices.Equal(got, ciGuards) {
 			wrongf("%s runs %q, want %q", steps[2].path, got, ciGuards)
 		}
+		for _, step := range steps {
+			if !step.has("run") {
+				continue
+			}
+			name, commands := step.scalar("name"), step.commands()
+			_, prints := ciPrints[name]
+			_, silent := ciSilent[name]
+			if !prints && !silent {
+				wrongf("%s, %s: does it print names from the tree? See ciPrints", step.path, name)
+			}
+			if prints && !slices.Equal(commands[:min(len(ciStop), len(commands))], ciStop) {
+				wrongf("%s, %s, begins with %q, want %q", step.path, name, commands[0], ciStop)
+			}
+		}
 
 		// The branch rules require the check by this name.
 		gate := jobs.child("ci-gate")
@@ -490,7 +703,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"what git says of the branch printed as it is", "changes", ` > "$dir/branch" 2>> "$dir/stderr"`, ` > "$dir/branch"`},
 		{"what git says of the merge's diff printed as it is", "changes", ` > "$dir/merge" 2>> "$dir/stderr"`, ` > "$dir/merge"`},
 		{"guards not for pull requests", "lint", "      - name: Guards\n", "      - name: Guards\n        if: github.event_name != 'pull_request'\n"},
-		{"no guards", "lint", "      - name: Guards\n        run: |\n" + scan, "      - name: Guards\n        run: |\n          exit 0\n"},
+		{"no guards", "lint", scan, "          exit 0\n"},
 		{"no scan", "lint", scan, ""},
 		{"scan in a comment", "lint", scan, "          # go run ./internal/guards/cmd/guards\n"},
 		{"scan that may fail", "lint", scan, strings.TrimSuffix(scan, "\n") + " || true\n"},
@@ -1115,6 +1328,29 @@ func ciLogCommands(log string) []string {
 	return found
 }
 
+// ciLive lists the commands the host obeys in one stream of a step. A bare
+// carriage return ends a line too. After a stop it obeys none before the token.
+// Each stream stands for itself: which one the host reads first is not certain.
+func ciLive(stream string) []string {
+	var live []string
+	token := ""
+	for line := range strings.SplitSeq(strings.ReplaceAll(stream, "\r", "\n"), "\n") {
+		text := strings.TrimSpace(line)
+		stop, stops := strings.CutPrefix(text, "::stop-commands::")
+		switch {
+		case token != "":
+			if strings.EqualFold(text, "::"+token+"::") {
+				token = ""
+			}
+		case stops && stop != "":
+			token = stop
+		default:
+			live = append(live, ciLogCommands(line)...)
+		}
+	}
+	return live
+}
+
 // readCIOutput reads the name=value lines a step wrote to GITHUB_OUTPUT.
 func readCIOutput(file string) map[string]string {
 	content, err := os.ReadFile(file)
@@ -1558,6 +1794,58 @@ func readCIWorkflow(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(source)
+}
+
+// ciBlock is a line whose key has its value on the lines below, as they are.
+var ciBlock = regexp.MustCompile(`:\s+[|>][-+]?$`)
+
+// ciBare is the workflow without its comments and blank lines. The tests put
+// their mistakes into this, so that the words of an explanation neither decide
+// where a mistake goes nor stand in its place.
+func ciBare(source string) string {
+	var bare strings.Builder
+	block := -1 // the indent of the key whose block this is
+	for line := range strings.SplitSeq(source, "\n") {
+		if ciIgnored(line) {
+			continue
+		}
+		if block < 0 || ciIndent(line) <= block {
+			line, _, _ = strings.Cut(line, " #")
+			line = strings.TrimRight(line, " ")
+			block = -1
+			if ciBlock.MatchString(line) {
+				block = ciIndent(line)
+			}
+		}
+		bare.WriteString(line + "\n")
+	}
+	return bare.String()
+}
+
+// replaceInCIStep changes a text that must be there once: in the workflow, in
+// one job of it, or in the step of that job that begins with these words.
+func replaceInCIStep(t *testing.T, source, job, step, old, replacement string) string {
+	t.Helper()
+	before, body, after := "", source, ""
+	if job != "" {
+		before, body, after = cutCIJob(t, source, job)
+	}
+	if step != "" {
+		const item = "\n      - "
+		if n := strings.Count(body, item+step); n != 1 {
+			t.Fatalf("job %s of %s has %d steps %q, want one", job, ciWorkflow, n, step)
+		}
+		start := strings.Index(body, item+step) + 1
+		end := len(body)
+		if next := strings.Index(body[start:], item); next >= 0 {
+			end = start + next + 1
+		}
+		before, body, after = before+body[:start], body[start:end], body[end:]+after
+	}
+	if n := strings.Count(body, old); n != 1 {
+		t.Fatalf("%s holds %q %d times in job %q, step %q, want once", ciWorkflow, old, n, job, step)
+	}
+	return before + strings.Replace(body, old, replacement, 1) + after
 }
 
 // replaceInCIJob changes the first occurrence of a text in one job.
