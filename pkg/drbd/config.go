@@ -540,10 +540,16 @@ func requiredIP(settings map[string]string, key string) (net.IP, error) {
 	}
 	ip := net.ParseIP(v)
 	if ip == nil {
-		return nil, fmt.Errorf("%w: setting %q is not an IP address: %q", common.ErrInvalidArgument, key, v)
+		return nil, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q is not an IP address: %q", key, v),
+		}
 	}
 	if ip.IsUnspecified() || ip.IsMulticast() {
-		return nil, fmt.Errorf("%w: setting %q must be a unicast address, got %q", common.ErrInvalidArgument, key, v)
+		return nil, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q must be a unicast address, got %q", key, v),
+		}
 	}
 	return ip, nil
 }
