@@ -11,7 +11,7 @@ A lost disk, or space freed by a deleted volume, must not reveal data. The key m
 
 - Encrypted volumes are LUKS2 containers, opened as device-mapper mappings.
 - The container is created and opened in process by a Go library. No `cryptsetup` binary runs, so no passphrase passes through a pipe or an argument list.
-- The caller supplies a `KeyProvider` (`internal/luks/key.go:62`). It returns the passphrase in locked memory, and the library destroys that memory after one operation.
+- The caller supplies a `KeyProvider` (`internal/luks/key.go:62`). It returns the passphrase in locked memory. `Manager.withKey` (`internal/luks/manager.go`) lends it to one operation and then destroys it.
 - Both providers use the same code, `internal/luks`, and place the container at different layers.
 
 ## Placement
@@ -54,9 +54,19 @@ flowchart TB
 ## Data flow
 
 1. The provider asks `internal/luks` to format or open a volume.
-2. `internal/luks` gets the passphrase from the key provider, in locked memory. It lends it to go-luks2 for one operation, then destroys it.
-3. To open a container, go-luks2 gives the volume key to the kernel as a keyring reference.
+2. `Manager.key` gets the passphrase from the key provider, in locked memory. `Manager.withKey` lends it to go-luks2.
+3. To open a container, `Native.Open` recovers the volume key with the passphrase. `dmcrypt.Activate` in go-luks2 puts it in the kernel keyring and gives dm-crypt a reference to it.
 4. The kernel creates the mapping. Reads and writes then pass through dm-crypt.
+
+### Where key material lives
+
+| Material | Where | Until |
+|---|---|---|
+| Passphrase for one operation | Locked memory, returned by the `KeyProvider` | `Manager.withKey` destroys it when the operation ends, also after an error. `Manager.key` destroys one that it refuses |
+| Passphrase given to `StaticKeyProvider` | Locked memory, held by the provider | The program calls `enclave.WipeAll` at exit. Nothing in this library destroys it earlier |
+| Volume key, in the process | Locked memory, in a `luks2.Key` | `Native.Open` destroys it once the mapping exists or has failed. `Native.TestKey` destroys it after the check |
+| Volume key, in the kernel keyring | One entry | `dmcrypt.Activate` releases it before it returns, also after an error |
+| Volume key, in dm-crypt | Kernel memory | `Native.Close` removes the mapping with `dmcrypt.Deactivate` |
 
 Only the LUKS2 header and the ciphertext are stored on the device.
 
