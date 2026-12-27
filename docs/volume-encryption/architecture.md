@@ -1,6 +1,6 @@
 # Volume encryption: architecture
 
-> **Status: NORMATIVE** · Scope: volume-encryption · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: volume-encryption · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Problem
@@ -37,7 +37,7 @@ flowchart TB
 | The passphrase as a setting | Settings are logged and copied into support bundles |
 | Encryption below replication | Data would cross the network in plaintext |
 | Falling back to ordinary memory when locking fails | The key could reach swap, and nobody would know |
-| Library default ciphers | A dependency update could change the format of new volumes. The parameters are pinned |
+| Library default ciphers | A dependency update could change the format of new volumes, and the library's default key derivation is not FIPS-approved. The parameters are pinned |
 
 ## Component boundaries
 
@@ -62,7 +62,7 @@ Only the LUKS2 header and the ciphertext are stored on the device.
 
 ## Trust boundaries
 
-- **Key material** crosses into the library only as an `enclave.ByteAccess`, which is locked memory. The provider call gives up ownership of it.
+- **Key material** crosses into the providers only as an `enclave.ByteAccess`, which is locked memory. The built-in file provider reads the key file straight into that memory. A key provider gives up ownership of what it returns.
 - **The volume key** reaches dm-crypt as a reference to a kernel key, never as text in the mapping table.
 - **Foreign mappings** are not trusted. A mapping with the expected name over a different device is an error, not a match.
 - **An open volume is plaintext** to root on that node. Encryption protects data at rest only.
@@ -71,13 +71,13 @@ Only the LUKS2 header and the ciphertext are stored on the device.
 
 - **It does not rotate keys.** There is no operation to add, remove or change a keyslot, or to re-encrypt a volume.
 - It does not generate, escrow or back up passphrases. A lost passphrase means lost data.
-- It does not resize containers. A container takes its size when it is opened.
+- It does not resize an open mapping. A mapping takes its size from the device when it is opened.
 - It does not convert an existing plaintext volume in place. Restoring a plaintext snapshot through an encrypting local provider makes an encrypted copy.
 
 ## Known limits
 
 - **Linux only.** On other systems every encryption operation returns `ErrUnsupported`.
 - **A restored encrypted volume shares its source's master key** and passphrase, because the container is copied whole.
-- **An interrupted re-encryption by another tool** leaves more than one data segment. Such a container is refused.
+- **A container with more than one data segment**, such as one left by another tool's interrupted re-encryption, does not attach. The local provider refuses to size it.
 - **Custom key providers are outside the key-file containment check.** Only `luks_key_file` is checked, and only by the local provider.
 - **The static custody check has gaps.** See [engineering](engineering.md#custody-check).

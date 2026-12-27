@@ -1,6 +1,6 @@
 # Volume failover: engineering
 
-> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: volume-failover · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Package `pkg/ha`. It has no build tag. The shape and its reasons are in
@@ -35,14 +35,14 @@ An invalid value fails with `common.ErrInvalidArgument`. A duration of zero or l
 
 | Field | Default | Rule |
 |---|---|---|
-| `NodeID` | required | Unique per node |
+| `NodeID` | required | A label for the status and the log. Use a different one on each node; this is not checked |
 | `LeaseTTL` | 15 s (`DefaultLeaseTTL`) | At least 1 s |
 | `RenewInterval` | `LeaseTTL` / 3 | At most `LeaseTTL` / 3 |
 | `RetryInterval` | `RenewInterval` | Pause between attempts |
 | `PromoteGuard` | `RenewInterval` | Lease time that must remain before a promotion. Less than `LeaseTTL` |
-| `ActionTimeout` | 30 s | Budget for a demotion after a lost lease or at shutdown, and for releasing the lease. A promotion is bounded by the lease and the `Manage` context |
-| `ReleaseAttempts` | 3 | A value below 1 becomes 3 |
-| `KeyPrefix` | `blockstore/ha/primary/` | The volume ID is appended |
+| `ActionTimeout` | 30 s | Budget for a demotion after a lost lease. At shutdown, one budget for the demotion and the release together. A promotion is bounded by the lease and the `Manage` context |
+| `ReleaseAttempts` | 3 | Attempts to release the lease, one `RenewInterval` apart. A value below 1 becomes 3 |
+| `KeyPrefix` | `blockstore/ha/primary/` | The volume ID is appended. The prefix and the volume ID must be the same on both nodes, or they do not compete for the same lease |
 | `Observer` | none | Called when the phase, `Primary` or the error text changes |
 | `Logger` | discards | A `*slog.Logger` |
 | `Clock` | `SystemClock{}` | Replaced in tests |
@@ -67,17 +67,17 @@ Both times assume that the coordinator expires leases on time. Coordinators coun
 whole seconds, so a fractional `LeaseTTL` is rounded up.
 
 The wait before a renewal is `RenewInterval` or half of the remaining lease, whichever is shorter.
-It is at least 20 ms and never passes the deadline. After a failed renewal the next attempt
+It is at least 20 ms, or the rest of the lease if that is shorter. After a failed renewal the next attempt
 therefore comes sooner as the deadline gets closer.
 
 ## States
 
 | Phase | Meaning |
 |---|---|
-| `idle` | Not started yet |
-| `campaigning` | Waiting for the lease |
+| `idle` | The first lease request has not been answered yet |
+| `campaigning` | Does not hold the lease and keeps asking for it. `Err` says why: `common.ErrLeaseHeld` if another node holds it, otherwise the coordinator's error. An earlier `ErrRoleNotYielded` stays in place of both |
 | `leading` | Holds the lease |
-| `fenced` | Lost the lease, or stopped during a promotion; demoting |
+| `fenced` | Lost the lease, or stopped during a promotion. Lasts through the demotion and until the next lease request is answered |
 | `stopped` | `Manage` is returning. The Observer sees it; `Status` then returns `ErrNotManaged` |
 
 The phases are the constants `PhaseIdle`, `PhaseCampaigning`, `PhaseLeading`, `PhaseFenced` and `PhaseStopped`.
@@ -87,7 +87,8 @@ The phases are the constants `PhaseIdle`, `PhaseCampaigning`, `PhaseLeading`, `P
 `Manage` call acquired the lease.
 
 **Act on `Status.Primary`, not on the phase.** A node can be `leading` without
-being primary, for example while it waits to be promotable.
+being primary, for example while it waits to be promotable. `Primary` says that the copy may
+be used. `Repl.Role` is the last known role of the device, and the two can differ.
 
 ## Promotion rules
 
@@ -100,6 +101,13 @@ being primary, for example while it waits to be promotable.
 
 `ErrNotServiceable` withdraws the announcement but does not demote. The node stays
 DRBD primary until the lease ends or an operator acts.
+
+While the lease is held, a refused or failed promotion is tried again after each successful
+renewal.
+
+The controller does not call `Promote` on a node that is already primary. With an encrypted
+volume, `Promote` is also what opens the encryption, so promote such a volume through the
+provider and not with `drbdadm`.
 
 The two columns differ on purpose. A promotion brings a copy into service, so its rule is narrow.
 An existing primary is already in use. A primary whose peer died reads `connecting`, so a refusal
@@ -143,6 +151,7 @@ is invalid if it is empty or contains `/` or a control character.
 The Observer is called synchronously and in order, when the phase, `Primary` or
 the error text changes.
 
+- Calls never overlap, but they can come from different goroutines.
 - Do not block in it. A blocked Observer stops the renewal, and the lease runs out.
 - Pass the status to another goroutine that mounts and unmounts.
 - When `Primary` becomes false, stop the workload and unmount at once. The demotion
@@ -154,12 +163,15 @@ the error text changes.
 |---|---|
 | `ErrAlreadyManaged` | The volume is already managed by this controller |
 | `ErrNotManaged` | `Status` for an unknown volume |
-| `ErrNotPromotable` | The local copy is not `uptodate` |
+| `ErrNotPromotable` | The replication state is not `uptodate` |
 | `ErrNotServiceable` | The node is primary, but its copy must not be used |
 | `ErrLeaseTooShort` | Less than `PromoteGuard` was left on the lease. It also withdraws the announcement of a node that is already primary |
 | `ErrRenewFailed` | A renewal failed; the lease may still be valid |
 | `ErrFenced` | The lease ended |
 | `ErrRoleNotYielded` | The demotion after a lost lease failed. **The node may still be primary** |
+
+A waiting node normally has an `Err` that matches `common.ErrLeaseHeld`. This is not a fault.
+A failed promotion or state read has no error of its own: `Err` wraps the provider's error.
 
 No error in this table proves that the node is secondary. Check the role with DRBD's own
 tools. Alert on:
@@ -167,7 +179,8 @@ tools. Alert on:
 - `ErrRoleNotYielded`.
 - Phase `stopped` with a non-nil `Err`. A demotion that fails during a shutdown is
   reported this way. It carries `ErrRoleNotYielded` only if the lease also ended
-  before the demotion returned.
+  before the demotion returned. A failed release, and a lease that ended before the stop
+  was complete, are reported in this phase too.
 
 The controller does not retry the demotion. The error is cleared when this controller
 acquires the lease again, not when the node is demoted. An operator must unmount and
