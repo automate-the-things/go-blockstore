@@ -106,6 +106,7 @@ func newLoopContainer(t *testing.T) loopContainer {
 	if os.Geteuid() != 0 {
 		t.Fatal("this test manages a loop device and LVM and must run as root; re-run with sudo -E")
 	}
+	requireDevTidiedByHost(t)
 
 	image := filepath.Join(t.TempDir(), "backing.img")
 	if err := errors.Join(os.WriteFile(image, nil, 0o600), os.Truncate(image, backingSizeMB<<20)); err != nil {
@@ -138,6 +139,35 @@ func newLoopContainer(t *testing.T) loopContainer {
 		t.Fatalf("Format: %v", err)
 	}
 	return c
+}
+
+// requireDevTidiedByHost fails the test, before it creates anything, on a host where the
+// files of a target in /dev can stay after removeTarget: whatever makes them there must
+// remove them too. It reads what devHostLacks decides on: the filesystem on /dev, whether
+// udev runs, and whether it has device-mapper's rules.
+//
+// A private /dev would not need this, but in a Go test it would take a mount namespace
+// for the whole process: unshare(CLONE_NEWNS) applies to one thread, the goroutines of a
+// test move between threads, and so the test would have to run again as a child process.
+// Asking the host is simpler, and mounts nothing.
+func requireDevTidiedByHost(t *testing.T) {
+	t.Helper()
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatalf("reading the mounts, to see what removes a target's files in /dev: %v", err)
+	}
+	_, err = os.Stat("/run/udev/control")
+	udevRunning := err == nil
+	dmRules := false
+	for _, dir := range []string{"/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d"} {
+		if _, err := os.Stat(filepath.Join(dir, "10-dm.rules")); err == nil {
+			dmRules = true
+		}
+	}
+	if lacks := devHostLacks(string(mountinfo), udevRunning, dmRules); lacks != "" {
+		t.Fatalf("this host cannot run the test: the files of a removed target would stay in /dev, "+
+			"where a minor used again leads them to another device: %s", lacks)
+	}
 }
 
 // runCommand runs one command and fails the test with its output.
@@ -299,8 +329,9 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 // can take a path between any check of it and an unlink. What is left there for the target
 // is an error that names it: under made, the name the target was made with, or under the
 // name it has now. udev and the kernel remove their own files. go-luks2 makes some itself
-// where udev does not, and then they stay after a removal that is not go-luks2's, and lead
-// to the next device that gets the number.
+// where udev does not, and they would stay after a removal that is not go-luks2's, and
+// lead to the next device that gets the number; so newLoopContainer refuses such a host
+// before anything is created (requireDevTidiedByHost).
 func removeTarget(uuid, made string) (bool, error) {
 	control, err := os.OpenFile(mapperControl, os.O_RDWR, 0)
 	if err != nil {
