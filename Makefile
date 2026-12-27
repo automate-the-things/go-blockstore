@@ -297,6 +297,10 @@ integration-test-drbd:
 # internal/luks adds the header lock on a real loop device. -p 1 runs the two
 # packages one after the other, because both attach this host's loop devices.
 #
+# The host must also remove what a target leaves in /dev: /dev on devtmpfs, and
+# udev running with device-mapper's rules (10-dm.rules). The tests check this
+# before they create anything and fail, saying what is missing, where it is not.
+#
 # NOT wired into `make ci` or the CI unit lane, same as the drbd suite: it needs
 # root, loop devices and device-mapper, which the shared runner does not grant.
 # It is operator-run.
