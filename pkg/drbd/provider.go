@@ -1267,7 +1267,7 @@ func (p *Provider) mountedAt(ctx context.Context, dev, target string) (bool, err
 		if errors.As(err, &deviceErr) && errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, fmt.Errorf("looking up mounts of %q: %w", dev, err)
+		return false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
 	}
 	return slices.Contains(targets, target), nil
 }
@@ -1276,7 +1276,7 @@ func (p *Provider) mountedAt(ctx context.Context, dev, target string) (bool, err
 func (p *Provider) mountTarget(ctx context.Context, dev string) (string, bool, error) {
 	targets, err := p.mountTable.MountPointsFor(ctx, dev)
 	if err != nil {
-		return "", false, fmt.Errorf("looking up mounts of %q: %w", dev, err)
+		return "", false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
 	}
 	if len(targets) == 0 {
 		return "", false, nil
