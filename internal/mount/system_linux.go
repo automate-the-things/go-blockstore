@@ -22,8 +22,6 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
 // The MS_* bits the option table names, aliased so the table itself compiles on
@@ -62,14 +60,12 @@ func pinDirectory(path string) (int, error) {
 		// No fallback. The racy path is the vulnerability this exists to close,
 		// so a kernel that cannot pin gets a refusal rather than a mount that
 		// looks checked and is not.
-		return -1, fmt.Errorf("go-blockstore/mount: resolving %q needs openat2, which this kernel does not provide; "+
-			"Linux 5.6 or newer is required to mount safely: %w", path, err)
+		return -1, &MountError{Op: opResolveUnsupported, Target: path, Err: err}
 	case errors.Is(err, unix.ELOOP):
 		// The path itself is what is wrong, so this is invalid input and not a failed mount.
-		return -1, fmt.Errorf("go-blockstore/mount: %w: %q, or a directory above it, is a symbolic link; "+
-			"a mount target must be a real directory: %w", common.ErrInvalidArgument, path, err)
+		return -1, &MountError{Op: opResolveSymlink, Target: path, Err: err}
 	default:
-		return -1, fmt.Errorf("go-blockstore/mount: resolving %q: %w", path, err)
+		return -1, &MountError{Op: opResolve, Target: path, Err: err}
 	}
 }
 
@@ -105,7 +101,7 @@ func (systemMounter) Mount(_ context.Context, source, target, fsType string, fla
 
 	// Address the pinned descriptor through its /proc/self/fd path.
 	if err := unix.Mount(source, fdPath(fd), fsType, flags, data); err != nil {
-		return fmt.Errorf("go-blockstore/mount: mounting %s at %s: %w", source, target, err)
+		return &MountError{Op: opMount, Source: source, Target: target, Err: err}
 	}
 	return nil
 }
@@ -129,7 +125,7 @@ func (systemMounter) Unmount(_ context.Context, target string) error {
 	defer func() { _ = unix.Close(fd) }()
 
 	if err := unix.Unmount(filepath.Join(fdPath(fd), name), unix.UMOUNT_NOFOLLOW); err != nil {
-		return fmt.Errorf("go-blockstore/mount: unmounting %s: %w", target, err)
+		return &MountError{Op: opUnmount, Target: target, Err: err}
 	}
 	return nil
 }
