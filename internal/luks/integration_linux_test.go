@@ -695,6 +695,11 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 			// the open failed. The cleanup knows what is this test's by its UUID.
 			return
 		}
+		// What tells a mapping that Close would refuse is the UUID that Mapping reports.
+		own := requireOwnUUID(t, device, mapping)
+		if info, exists, err := (Native{}).Mapping(context.Background(), mapping); err != nil || !exists || info.UUID != own {
+			t.Errorf("Mapping = %+v, %v, %v; want the mapping with the UUID %s", info, exists, err, own)
+		}
 		// go-luks2 removes the files it made in /dev, which the cleanup only reports.
 		if err := (Native{}).Close(context.Background(), mapping); err != nil {
 			t.Errorf("Close: %v", err)

@@ -44,8 +44,9 @@ const (
 	VerdictOrphaned MappingVerdict = "orphaned"
 
 	// VerdictUnattributable means ownership could not be established — no
-	// record, an unreadable one, or a mapping whose backing device is not the
-	// volume its name claims. Reported, never removed.
+	// record, an unreadable one, a mapping whose backing device is not the
+	// volume its name claims, or one without a UUID, which this provider never
+	// makes. Reported, never removed.
 	VerdictUnattributable MappingVerdict = "unattributable"
 
 	// VerdictLivenessUnknown means ownership WAS established — this node, the
@@ -135,7 +136,8 @@ func Orphaned(findings []MappingFinding) []MappingFinding {
 //
 // Ownership then has to be POSITIVE and it takes two independent facts that
 // agree: the deterministic name, and the mapping's backing device being the
-// very volume that name encodes. Both come from mechanisms that already fail
+// very volume that name encodes. A mapping without a UUID is not this
+// provider's even then. Both facts come from mechanisms that already fail
 // closed — Mapping and Identity refuse a mapping whose backing device cannot be
 // established rather than guessing.
 func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error) {
@@ -194,7 +196,7 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 		BackingID: info.BackingID,
 	}
 
-	// The mapping must decrypt this volume.
+	// The mapping must decrypt this volume, and have the UUID that every mapping made here has.
 	wantID, idErr := p.luks.Identity(ctx, p.lvPath(lv.Name))
 	switch {
 	case idErr != nil:
@@ -204,6 +206,10 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 	case info.BackingID != wantID:
 		finding.Verdict = VerdictUnattributable
 		finding.Reason = fmt.Sprintf("the mapping decrypts %s, not this volume (%s)", info.BackingID, wantID)
+		return finding, true, nil
+	case info.UUID == "":
+		finding.Verdict = VerdictUnattributable
+		finding.Reason = "the mapping has no UUID, and this provider makes none without one"
 		return finding, true, nil
 	}
 

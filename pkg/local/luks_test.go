@@ -400,6 +400,62 @@ func TestAttachRefusesToAdoptAForeignMapping(t *testing.T) {
 	}
 }
 
+// TestAMappingWithoutAUUIDIsNotAdopted: no close could remove such a mapping afterwards, so
+// Attach does not return it, and neither Attach nor Detach closes it.
+func TestAMappingWithoutAUUIDIsNotAdopted(t *testing.T) {
+	calls := map[string]func(*Provider) error{
+		"Attach": func(p *Provider) error {
+			_, err := p.Attach(context.Background(), "data", "node-a")
+			return err
+		},
+		"Detach": func(p *Provider) error { return p.Detach(context.Background(), "data", "node-a") },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS}).
+				withOpenMappings("bs-vg0_data").
+				withoutUUID("bs-vg0_data")
+
+			err := call(newTestProvider(t, runner, withKey))
+			if err == nil || !strings.Contains(err.Error(), "bs-vg0_data") || !strings.Contains(err.Error(), "has no UUID") {
+				t.Errorf("%s = %v, want an error that says the mapping bs-vg0_data has no UUID", name, err)
+			}
+			assertNothingClosed(t, runner)
+			assertNoLine(t, runner, "luks open /dev/vg0/data bs-vg0_data")
+			assertNoLine(t, runner, "lvchange --activate n --yes vg0/data")
+		})
+	}
+}
+
+// TestAnAdoptedMappingIsClosedByDetach: what Attach adopts, Detach can close.
+func TestAnAdoptedMappingIsClosedByDetach(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS}).
+		withOpenMappings("bs-vg0_data")
+	p := newTestProvider(t, runner, withKey)
+
+	info, err := p.Attach(context.Background(), "data", "node-a")
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if info.DevicePath != "/dev/mapper/bs-vg0_data" {
+		t.Errorf("DevicePath = %q, want the plaintext mapping", info.DevicePath)
+	}
+	assertNoLine(t, runner, "luks open /dev/vg0/data bs-vg0_data")
+	assertNothingClosed(t, runner)
+
+	if err := p.Detach(context.Background(), "data", "node-a"); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	assertLine(t, runner, "luks close bs-vg0_data")
+	if open, err := p.luksIsOpen(context.Background(), "data"); err != nil || open {
+		t.Errorf("after Detach, luksIsOpen = %v, %v; want the mapping gone", open, err)
+	}
+}
+
 func TestMappingNamesAreNamespacedByVolumeGroup(t *testing.T) {
 	first := newTestProvider(t, newFakeRunner(), func(o *Options) { o.VolumeGroup = "vg0" })
 	second := newTestProvider(t, newFakeRunner(), func(o *Options) { o.VolumeGroup = "vg1" })
