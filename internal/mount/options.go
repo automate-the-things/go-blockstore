@@ -11,21 +11,6 @@
 // 2. Commercial License
 //    Contact licensing@automatethethings.com for commercial licensing options.
 
-// Package mount performs the two filesystem operations a storage provider
-// cannot route through an exec'd binary: mounting and unmounting.
-//
-// It is internal and shared rather than per-provider because the reason it
-// exists is the same for every backend that mounts. Validating a path and then
-// handing the STRING to mount(8) — or to mount(2) — leaves a window in which
-// the path can become a symlink, and the mount that follows is privileged: it
-// lands wherever the link points, including over /. Closing that window means
-// resolving the path to a descriptor with symlink resolution refused and then
-// operating on the descriptor, which no amount of argument checking around an
-// exec'd binary reproduces.
-//
-// One copy, because a security-relevant mechanism duplicated per provider is
-// one that drifts per provider. pkg/local and pkg/drbd both consume this, and
-// pkg/cephrbd will make three.
 package mount
 
 import "strings"
