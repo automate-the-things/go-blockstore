@@ -17,7 +17,8 @@
 
 ### Write a key provider
 
-- Return a new enclave on every call. The library destroys the one it receives.
+- Return a new enclave on every call. `Manager.withKey` destroys the one it receives. See [where key material lives](architecture.md#where-key-material-lives).
+- Expect more than one call for one operation. Local `Provision` and a restore that encrypts a plaintext snapshot ask twice, to format and to open. So does the first `Promote` of a replicated volume.
 - Use `volID` to select the passphrase if volumes have different ones.
 - Return an error when the key is unavailable. The operation then fails and the volume stays closed.
 - Never keep the passphrase in a Go string. Strings cannot be erased.
@@ -67,6 +68,7 @@ Import go-enclave as `enclave "github.com/jeremyhahn/go-enclave"`.
 `StaticKeyProvider` (`internal/luks/key.go:141`):
 
 - Takes ownership of the enclave given to it. Returns `(KeyProvider, error)`, with an error if the enclave is nil or no longer live.
+- Keeps that enclave for as long as the program runs. Call `enclave.WipeAll` when the program exits.
 
 ## Configuration
 
@@ -158,13 +160,16 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 | `ErrNotUnlocked` (`pkg/drbd/luks.go:123`) | The replicated volume's container is closed. Promote first |
 | No sentinel. Text built by `LockedMemoryError` (`internal/luks/key.go:176`) | Locked memory could not be allocated. The text names `RLIMIT_MEMLOCK` and how to raise it |
 | `ErrUnsupported` | Not running on Linux |
+| No sentinel. Text from `Manager.key` | The volume is encrypted and no key provider is configured, or the key provider returned a nil, empty or destroyed enclave |
+| No sentinel. Text from `Manager.ownMapping` | The mapping name is in use over a different device. Close or rename that mapping first |
+| `dmcrypt.ErrKeyringUnavailable` (go-luks2) | The kernel keyring could not hold or release the volume key. The [startup check](../privilege-preflight/engineering.md#capabilities) finds this earlier |
 | `luks2.ErrNotLockedMemory` (go-luks2) | The key is not in go-enclave locked memory. Build it with one of the constructors under [Write a key provider](#write-a-key-provider) |
 | `luks2.ErrWrongKey` (go-luks2) | The passphrase opens no keyslot of the container |
 | `luks2.ErrInvalidCredential` (go-luks2) | The passphrase is shorter than 8 or longer than 512 bytes |
 
 ## Invariants
 
-- A key enclave lives for one operation and is destroyed on every path.
+- The enclave that a key provider returns lives for one operation. `Manager.withKey` destroys it on every path.
 - There is no fallback to unprotected memory.
 - Deciding whether a key fits (`TestPassphrase`) does not create a mapping.
 - Sizes of existing containers and mappings are read back from the header and the kernel. Only a new volume is sized with the constant `HeaderBytes`.
@@ -176,7 +181,7 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 1. Enclave contents are read only in the functions listed in `borrowWindows`.
 2. Formatting, opening and key testing on the backend are called only from `internal/luks`.
 3. A byte-slice parameter named `key` or `passphrase` may only be passed on as a call argument. It may not be stored or copied.
-4. No exported function or method has a parameter or named result that carries key material as a string or byte slice. This covers methods of exported interfaces and exported function types. Key material is recognised by a name that ends in a word such as `key`, `passphrase`, `secret`, `password` or `token`. A string named only `key` is allowed, because it is a lookup key.
+4. No exported function or method has a parameter or named result that carries key material as a string or byte slice. This covers methods of exported interfaces and exported function types. Key material is recognised by a name that ends in a word such as `key`, `passphrase`, `secret`, `password` or `token`, also when `bytes`, `data` or `material` follows it. A string named only `key` is allowed, because it is a lookup key.
 
 If any code reads an enclave, `FileKeyProvider` must exist and read one exactly once. Otherwise the scan fails, so the check cannot pass without examining anything.
 
@@ -197,7 +202,7 @@ The container header is on the volume itself. The local provider also records th
 |---|---|---|
 | `make test` | Key lifetime, format parameters, provider behaviour over fakes | Nothing |
 | `make guards` | The custody check | Nothing |
-| `make test-kernel-dm` | Looking up mapping names on a live device-mapper | Access to `/dev/mapper/control` |
+| `make test-kernel-dm` | Looking up mapping names on a live device-mapper | `CAP_SYS_ADMIN` and access to `/dev/mapper/control`. `Native.Mapping` calls `dmcrypt.Lookup`, and the kernel refuses that call without the capability |
 | `make integration-test-local` | Encrypted life cycle, wrong key, foreign mapping, re-encrypting restore | Root. See [local-volumes](../local-volumes/engineering.md#test-strategy) |
 | `make integration-test-cryptsetup` | A container formatted by `cryptsetup` still opens | Root, `cryptsetup`, loop devices and lvm2 |
 

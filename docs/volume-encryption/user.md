@@ -8,6 +8,7 @@ This guide is for whoever configures encryption in a program that uses this libr
 ## Prerequisites
 
 - Linux with device-mapper encryption support in the kernel.
+- The permissions for encrypted volumes in [privilege-preflight](../privilege-preflight/user.md#prerequisites). In a container, the default seccomp profile of Docker blocks the kernel key calls.
 - A locked-memory limit high enough to hold keys.
 - Somewhere safe to back up the passphrase. **If you lose it, the data is gone.**
 
@@ -150,6 +151,9 @@ read again.
 |---|---|---|
 | Error about locked memory or `RLIMIT_MEMLOCK` | The limit is too low | Set `LimitMEMLOCK=` in the systemd unit, or raise `ulimit -l` in a shell |
 | Volume does not open after the key file was edited | The passphrase no longer matches. Often an editor added a newline | Restore the file from backup |
+| Startup refused, and the message names `kernel-keyring` | The kernel key calls are blocked or not available | See [privilege-preflight](../privilege-preflight/user.md#troubleshooting) |
+| `is encrypted but no KeyProvider is configured` | A local volume is encrypted, and the program has no key | Set `luks_key_file` to the passphrase file of that volume, and restart the program |
+| `the device-mapper name ... is in use by a mapping over ...` | Another device is open under the name of this volume | Find out what opened it. Close that mapping, then try again |
 | Startup refused: encryption without a key | `encrypted` is on and `luks_key_file` is missing | Set `luks_key_file` |
 | Startup refused: key without encryption, on replicated volumes | `luks_key_file` is set and `encrypted` is not | Set `encrypted = true`, or remove the key file setting |
 | `cannot resize an encrypted volume while it is attached` | Local encrypted volumes grow only when detached | Detach, resize, attach |
