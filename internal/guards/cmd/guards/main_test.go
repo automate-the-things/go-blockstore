@@ -14,6 +14,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,14 +91,40 @@ func TestRunExitsNonZeroOnADirtyTree(t *testing.T) {
 }
 
 // TestRunRefusesAnEmptyScannerSet: at the command line, an empty guard set
-// exits non-zero rather than reading as a clean sweep.
+// is a problem with the run, not a clean sweep and not a finding.
 func TestRunRefusesAnEmptyScannerSet(t *testing.T) {
 	var out, errOut strings.Builder
-	if code := run(&out, &errOut, ".", nil); code != exitFindings {
-		t.Fatalf("run with no scanners = %d, want a non-zero %d", code, exitFindings)
+	if code := run(&out, &errOut, ".", nil); code != 2 {
+		t.Fatalf("run with no scanners = %d, want 2", code)
 	}
 	if !strings.Contains(out.String(), "no scanners") {
 		t.Errorf("the output does not say the sweep had nothing to run: %q", out.String())
+	}
+}
+
+// TestRunReportsAFailedScan: a scan that failed, or that read no files, exits 2
+// even when another scanner has findings.
+func TestRunReportsAFailedScan(t *testing.T) {
+	dirty := guards.Scanner{Name: "dirty", Scan: func(string) (guards.Result, error) {
+		return guards.Result{
+			Examined: []string{"planted.go"},
+			Findings: []guards.Finding{{File: "planted.go", Line: 1, Message: "a planted violation"}},
+		}, nil
+	}}
+	for name, scan := range map[string]func(string) (guards.Result, error){
+		"scan error":       func(string) (guards.Result, error) { return guards.Result{}, errors.New("unreadable") },
+		"nothing examined": func(string) (guards.Result, error) { return guards.Result{}, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errOut strings.Builder
+			scanners := []guards.Scanner{dirty, {Name: "broken", Scan: scan}}
+			if code := run(&out, &errOut, ".", scanners); code != 2 {
+				t.Fatalf("run with a failed scan = %d, want 2\n%s", code, out.String())
+			}
+			if !strings.Contains(out.String(), "broken") {
+				t.Errorf("the output does not name the scanner that failed: %q", out.String())
+			}
+		})
 	}
 }
 

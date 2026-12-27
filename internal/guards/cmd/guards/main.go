@@ -30,6 +30,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -38,7 +39,7 @@ import (
 )
 
 // Exit statuses. They are distinguished because a caller acts on them
-// differently: 1 means look at the tree, 2 means look at the invocation.
+// differently: 1 means look at the tree, 2 means look at the run itself.
 const (
 	exitClean      = 0
 	exitFindings   = 1
@@ -53,10 +54,15 @@ func run(out, errOut io.Writer, dir string, scanners []guards.Scanner) int {
 		return exitCannotScan
 	}
 
-	if err := guards.Report(out, root, scanners); err != nil {
+	err = guards.Report(out, root, scanners)
+	switch {
+	case err == nil:
+		return exitClean
+	case errors.Is(err, guards.ErrFindings):
 		return exitFindings
+	default:
+		return exitCannotScan
 	}
-	return exitClean
 }
 
 func main() {

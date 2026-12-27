@@ -47,10 +47,11 @@
 //
 // The skip scanner in particular parses Go rather than matching text, because a
 // textual one fires on its own documentation: this very package names t.Skip in
-// prose several times.
+// prose.
 package guards
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -230,4 +231,51 @@ func hasExt(rel string, exts ...string) bool {
 		}
 	}
 	return false
+}
+
+// isShellBearing reports whether rel is a file that holds shell: a script, a
+// YAML workflow or a Makefile.
+func isShellBearing(rel string) bool {
+	return hasExt(rel, ".sh", ".yml", ".yaml") ||
+		rel == "Makefile" || strings.HasSuffix(rel, "/Makefile")
+}
+
+// scanFiles runs scan over every file under root that matches keep, and
+// collects what it examined and what it found.
+func scanFiles(root string, keep func(rel string) bool, scan func(root, rel string) ([]Finding, error)) (Result, error) {
+	files, err := walk(root, keep)
+	if err != nil {
+		return Result{}, err
+	}
+
+	result := Result{Examined: files}
+	for _, rel := range files {
+		findings, err := scan(root, rel)
+		if err != nil {
+			return Result{}, err
+		}
+		result.Findings = append(result.Findings, findings...)
+	}
+	return result, nil
+}
+
+// scanLines calls visit for each line of a file, with its 1-based number and
+// the line before it, which is empty for the first.
+func scanLines(root, rel string, visit func(number int, previous, line string)) error {
+	// #nosec G304 -- rel comes from walk over the repository tree.
+	handle, err := os.Open(filepathJoin(root, rel))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = handle.Close() }()
+
+	scanner := bufio.NewScanner(handle)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	previous := ""
+	for number := 1; scanner.Scan(); number++ {
+		line := scanner.Text()
+		visit(number, previous, line)
+		previous = line
+	}
+	return scanner.Err()
 }
