@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -295,10 +296,12 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 // call, so no other target can be removed in its place: a removal by name would
 // take whichever has the name by then.
 //
-// It also removes what stands for the target in /dev. go-luks2 makes those files
-// itself where udev does not, and then nobody else removes them: they would lead to the
-// next device that gets the number. They are under made, the name the target was made
-// with, or under the name it has now.
+// It removes nothing in /dev. This runs as root on the host's own, where another device
+// can take a path between any check of it and an unlink. What is left there for the target
+// is an error that names it: under made, the name the target was made with, or under the
+// name it has now. udev and the kernel remove their own files. go-luks2 makes some itself
+// where udev does not, and then they stay after a removal that is not go-luks2's, and lead
+// to the next device that gets the number.
 func removeTarget(uuid, made string) (bool, error) {
 	control, err := os.OpenFile("/dev/mapper/control", os.O_RDWR, 0)
 	if err != nil {
@@ -308,21 +311,22 @@ func removeTarget(uuid, made string) (bool, error) {
 
 	// udev can have a new target open for a moment.
 	const patience = 10 * time.Second
+	var (
+		entries []targetEntry
+		unknown error
+	)
 	for deadline := time.Now().Add(patience); ; time.Sleep(50 * time.Millisecond) {
 		status, errno := targetIoctl(control, unix.DM_DEV_STATUS, uuid)
-		var entries []targetEntry
 		if errno == 0 {
 			// Only while the target is live does its number say what is its own.
-			if entries, err = targetEntries(status.Dev, made, unix.ByteSliceToString(status.Name[:])); err != nil {
-				return false, err
-			}
+			entries, unknown = targetEntries(status.Dev, made, unix.ByteSliceToString(status.Name[:]))
 			_, errno = targetIoctl(control, unix.DM_DEV_REMOVE, uuid)
 		}
 		switch {
 		case errno == 0:
-			return true, removeEntries(entries)
-		case errno == unix.ENXIO:
-			return false, nil
+			return true, errors.Join(unknown, requireEntriesGone(entries))
+		case errno == unix.ENXIO: // there was none, or it went away after it was seen here
+			return false, errors.Join(unknown, requireEntriesGone(entries))
 		case errno == unix.EINTR, errno == unix.EBUSY && time.Now().Before(deadline):
 		default:
 			return false, fmt.Errorf("removing the target with the UUID %s: %w", uuid, errno)
@@ -351,67 +355,71 @@ type targetEntry struct {
 	info os.FileInfo
 }
 
-// targetEntries returns the files of the kind go-luks2 makes for the live target with
-// the given device number: its block node /dev/dm-<minor>, and under each of names a
-// symbolic link in /dev/mapper to that path. A link of udev's is relative, and udev
-// removes it. Anything else, or what leads to another device, is not the target's.
+// targetEntries returns what leads to the live target with the given device number: its
+// node /dev/dm-<minor>, and what is in /dev/mapper under each of names. A link there that
+// leads nowhere counts: it can lead to the next device. It returns those it found when it
+// cannot tell for another.
 func targetEntries(number uint64, names ...string) ([]targetEntry, error) {
-	node := fmt.Sprintf("/dev/dm-%d", unix.Minor(number))
-	var entries []targetEntry
-	add := func(path string, kind os.FileMode) error {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if info.Mode().Type() != kind {
-			return nil
-		}
-		if kind == os.ModeSymlink {
-			if text, err := os.Readlink(path); err != nil || text != node {
-				return err
-			}
-		}
-		if leadsTo, err := blockDeviceNumber(path); err != nil || leadsTo != number {
-			return err
-		}
-		entries = append(entries, targetEntry{path, info})
-		return nil
-	}
-
-	kinds := map[string]os.FileMode{node: os.ModeDevice}
+	paths := []string{fmt.Sprintf("/dev/dm-%d", unix.Minor(number))}
 	for _, name := range names {
-		kinds[mapperPath(name)] = os.ModeSymlink
-	}
-	for path, kind := range kinds {
-		// udev can remove a file, or not have made it yet, at any moment.
-		if err := add(path, kind); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+		if path := mapperPath(name); !slices.Contains(paths, path) {
+			paths = append(paths, path)
 		}
 	}
-	return entries, nil
-}
-
-// removeEntries removes what is left of the files of a target that is gone. One that
-// was replaced since is another device's and stays.
-func removeEntries(entries []targetEntry) error {
-	var failures []error
-	for _, entry := range entries {
-		info, err := os.Lstat(entry.path)
-		if err == nil && os.SameFile(info, entry.info) {
-			err = os.Remove(entry.path)
+	var (
+		entries  []targetEntry
+		failures []error
+	)
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		var leadsTo uint64
+		if err == nil {
+			leadsTo, err = blockDeviceNumber(path)
+		}
+		switch {
+		case err == nil && leadsTo == number, info != nil && errors.Is(err, os.ErrNotExist):
+			entries = append(entries, targetEntry{path, info})
+		case err != nil:
 			failures = append(failures, err)
 		}
 	}
-	return errors.Join(failures...)
+	return entries, errors.Join(failures...)
 }
 
-// closeLeftover closes the target that has the given UUID, if there is one, with its
-// files in /dev. An activation under name left it, and nothing else is this test's. It
-// is told by the UUID alone: somebody can have renamed it, so what has the name, or that
-// nothing has it, says nothing about it. Another target under the name is reported and
-// left alone.
+// requireEntriesGone waits until the files of a target that is gone are gone too, and
+// returns an error with the paths of those that stay. One that was replaced since is
+// another device's.
+func requireEntriesGone(entries []targetEntry) error {
+	const patience = 10 * time.Second
+	for deadline := time.Now().Add(patience); ; time.Sleep(50 * time.Millisecond) {
+		var left []string
+		for _, entry := range entries {
+			info, err := os.Lstat(entry.path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("looking for what a removed target left: %w", err)
+			}
+			if err == nil && os.SameFile(info, entry.info) {
+				left = append(left, entry.path)
+			}
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the target was removed, and these files of it are left; they are not removed here: %s",
+				strings.Join(left, ", "))
+		}
+	}
+}
+
+// closeLeftover closes the target that has the given UUID, if there is one, and reports
+// what stays of it in /dev. An activation under name left it, and nothing else is this
+// test's. It is told by the UUID alone: somebody can have renamed it, so what has the
+// name, or that nothing has it, says nothing about it. Another target under the name is
+// reported and left alone.
 func closeLeftover(uuid, name string) error {
 	if _, err := removeTarget(uuid, name); err != nil {
 		return err
@@ -470,16 +478,6 @@ func requireNoMapperPath(t *testing.T, name string) {
 		if err != nil || time.Now().After(deadline) {
 			t.Fatalf("%s is still there after its target was removed (%v)", mapperPath(name), err)
 		}
-	}
-}
-
-// linkMapperPath makes the entry go-luks2 makes for a target called name whose device is
-// /dev/dm-<minor>, where there is none.
-func linkMapperPath(t *testing.T, name string, minor uint32) {
-	t.Helper()
-	requireNoMapperPath(t, name)
-	if err := os.Symlink(fmt.Sprintf("/dev/dm-%d", minor), mapperPath(name)); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -556,41 +554,12 @@ func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 		requireTarget(t, name, false)
 		requireTarget(t, renamed, true)
 
-		// Without udev, a rename that does not go through dmsetup leaves go-luks2's own
-		// entry under the first name.
-		target, err := dmcrypt.Lookup(context.Background(), renamed)
-		if err != nil {
-			t.Fatalf("Lookup: %v", err)
-		}
-		linkMapperPath(t, name, target.Minor)
-
 		if err := closeLeftover(own, name); err != nil {
 			t.Errorf("closeLeftover = %v, want nil", err)
 		}
 		requireTarget(t, renamed, false)
 		requireNoMapperPath(t, name)
 		requireNoMapperPath(t, renamed)
-	})
-	// A link of the same kind to another device is not the target's.
-	t.Run("another device's entry", func(t *testing.T) {
-		other := name + "-other"
-		createEmptyTarget(t, other, foreign)
-		target, err := dmcrypt.Lookup(context.Background(), other)
-		if err != nil {
-			t.Fatalf("Lookup: %v", err)
-		}
-		createEmptyTarget(t, name, own)
-		runCommand(t, "dmsetup", "rename", name, renamed)
-		linkMapperPath(t, name, target.Minor)
-		t.Cleanup(func() {
-			if err := os.Remove(mapperPath(name)); err != nil {
-				t.Errorf("the entry of another device was not left alone: %v", err)
-			}
-		})
-		if err := closeLeftover(own, name); err != nil {
-			t.Errorf("closeLeftover = %v, want nil", err)
-		}
-		requireTarget(t, renamed, false)
 	})
 	t.Run("another container's target", func(t *testing.T) {
 		createEmptyTarget(t, name, foreign)
@@ -669,5 +638,9 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 		requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
 			return (Native{}).Open(ctx, device, mapping, key)
 		})
+		// go-luks2 removes the files it made in /dev, which the cleanup only reports.
+		if err := (Native{}).Close(context.Background(), mapping); err != nil {
+			t.Errorf("Close: %v", err)
+		}
 	})
 }
