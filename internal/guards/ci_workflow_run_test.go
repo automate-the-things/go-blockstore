@@ -358,6 +358,10 @@ const (
 	ciLongFile = "f ##[error]g\n::error::h"
 )
 
+// ciHalfFetch is the scenario of a fetch that fails when the commit is there. Where it
+// is not, the checkout fails too, and nobody can tell which of the two ended the step.
+const ciHalfFetch = "git fetches everything and fails"
+
 // ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
 type ciCheckoutCase struct {
 	name   string
@@ -396,7 +400,10 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		})
 	}
 
-	const checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
+	const (
+		fetch    = `"${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null`
+		checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
+	)
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
 	for _, m := range []struct{ name, old, broken, scenario, says string }{
@@ -405,6 +412,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
 		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
 		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
+		{"a fetch that fails is no failure", fetch, fetch + " || :", ciHalfFetch, "the step passed"},
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
 	} {
 		t.Run(m.name, func(t *testing.T) {
@@ -447,6 +455,9 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		{name: ciStuckName, repo: p.dir, commit: commit, fails: strings.TrimSpace(ciPrinted), env: []string{"SAYS=" + ciPrinted,
 			`BASH_FUNC_find%%=() { builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 1; }`}},
 		{name: ciLongName, repo: p.dir, commit: long, fails: ciLongFile},
+		{name: "the repository is not there", repo: filepath.Join(t.TempDir(), "not-there"), commit: commit, fails: "not-there"},
+		{name: ciHalfFetch, repo: p.dir, commit: commit, fails: "the fetch failed", env: []string{
+			`BASH_FUNC_git%%=() { command git "$@" || return; [[ "$*" != *" fetch "* ]] || { builtin echo 'the fetch failed'; return 1; }; }`}},
 	}
 }
 
