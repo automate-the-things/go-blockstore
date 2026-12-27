@@ -31,26 +31,32 @@ A CodeQL scan (`.github/workflows/codeql.yml`) covers the Go code and the workfl
 on a push to `main`, on each merge queue entry and once a week. It is skipped unless the
 repository variable `CODEQL_ADVANCED` is `true`.
 
+You can also start each of these three workflows by hand.
+
 CI runs none of the [suites that need a real host](#suites-that-need-a-real-host). A
 green CI run says nothing about them.
 
 ## Run the checks locally
 
-`make install-tools` installs the pinned scanners and linters. Put `$(go env GOPATH)/bin` on
-your `PATH`.
+`make install-tools` installs the pinned scanners and linters. It supports Linux on x86-64 and
+ARM64, and needs `curl`, `tar`, `xz` and `sha256sum`. Put `$(go env GOPATH)/bin` on your
+`PATH`. The tests also need a C compiler, for the race detector.
 
 | Target | Runs |
 |---|---|
 | `make ci-fast` | `make lint`, `make build`, `make security` and `make coverage`, in that order |
 | `make ci` | `make ci-fast`, then `make integration-test` |
 
-These targets differ from the CI workflow in three ways:
+These targets differ from the CI workflow in four ways:
 
 - `make security` includes the Trivy scan, which CI runs only at night.
 - `make coverage` first runs `scripts/check-build-tags.sh`. It checks that `GO_BUILD_TAGS`
-  reaches the build, test and lint commands.
+  reaches the build, test, lint and security commands.
 - They do not build without the `drbd` tag. Run `make build TAGS=` and `make vet TAGS=` for
   that.
+- The tool versions can differ. For `golangci-lint`, `actionlint` and `govulncheck`, CI uses
+  the copy on its runner, if there is one, and only checks a minimum version. The CI job log
+  shows which version ran.
 
 `TAGS` replaces the default tag, `drbd`. `GO_BUILD_TAGS` adds tags to the ones a target
 already has.
@@ -92,6 +98,10 @@ vgs --noheadings -o vg_name 2>/dev/null || true  # guard:fail-open no vgs means 
 The scanner checks that the marker is there. It does not check that a reason follows, so
 check that in review. Do not weaken a scanner to let a line pass.
 
+A line that names `--privileged` must also hold a warning, such as "do not", "never" or
+"instead of". The warning must be on the same line. The full list is `warningMarkers`
+(`internal/guards/privileged.go:26`). There is no marker for an exception.
+
 ### Why a clean result can be trusted
 
 - **It shows what was read.** Each scanner prints the number of files it examined. A
@@ -101,8 +111,9 @@ check that in review. Do not weaken a scanner to let a line pass.
   `internal/guards`. They run each scanner on a fixture tree and require it to find every
   planted violation, and nothing else (`internal/guards/guards_test.go:131`).
 
-A new scanner needs planted violations in `internal/guards/testdata/dirty` and an entry in
-`plantedViolations`. Without them the tests fail.
+Add a new scanner to `guards.All()`. It needs planted violations in
+`internal/guards/testdata/dirty`, an entry in `plantedViolations`, and at least one file that
+it reads and accepts in `internal/guards/testdata/clean`. Without them the tests fail.
 
 ## Suites that need a real host
 
@@ -116,7 +127,7 @@ An operator runs these suites by hand. Neither CI nor `make ci` runs them.
 | `make integration-test-drbd` | `drbd`, `drbd_integration` | Root, a real DRBD pair, `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1` and the settings of the pair. See [replicated volumes](../replicated-volumes/engineering.md#test-strategy) |
 | `make test-kernel-mountinfo` | `kernel_mountinfo` | Unprivileged user and mount namespaces. See [mount guards](../mount-guards/engineering.md#test-strategy) |
 | `make test-kernel-keypath` | `kernel_keypath` | Unprivileged user and mount namespaces. See [mount guards](../mount-guards/engineering.md#test-strategy) |
-| `make test-kernel-dm` | `kernel_dm` | A readable `/dev/mapper/control`. See [mount guards](../mount-guards/engineering.md#test-strategy) |
+| `make test-kernel-dm` | `kernel_dm` | `/dev/mapper/control` and `CAP_SYS_ADMIN`, so normally root. See [mount guards](../mount-guards/engineering.md#test-strategy) |
 | `make preflight-matrix` | None | Docker, Go and `/dev/mapper/control`. See [the preflight matrix](../privilege-preflight/engineering.md#the-preflight-matrix) |
 
 - **The three `integration-test-*` targets in this table create and destroy real storage
@@ -127,7 +138,9 @@ An operator runs these suites by hand. Neither CI nor `make ci` runs them.
 - A suite that you start on a host that cannot run it fails. It does not skip.
 - The targets with build tags set their own and ignore `TAGS`. They do add `GO_BUILD_TAGS`.
 - If a local run is killed, `make integration-clean-local` removes the mappings, volume
-  groups and loop devices that it left.
+  groups and loop devices that it left. Run it as root, and not while a local suite is
+  running: it also matches the storage of that run. It finds a loop device only through its
+  volume group.
 
 ## Release checks
 
@@ -140,12 +153,13 @@ by hand and give it the tag. The workflow publishes a release only if all of the
 - The tag exists, and does not move while the workflow runs.
 - `VERSION` holds the version without the `v`, and one newline.
 - `CHANGELOG.md` has a line that starts with `## [X.Y.Z]`, with the suffix if there is one,
-  and text below it.
+  and at least one line below it before the next `## ` heading. A blank line is enough to pass,
+  so check that the section has text.
 
 The release notes are that section of the changelog, the `go get` command and the list of
-commits since the previous tag. A version with a suffix is marked as a prerelease. The
-workflow does not build the code or run the tests, so check that CI passed on the commit
-first.
+commits since the previous release tag, without merge commits. A version with a suffix is
+marked as a prerelease. The workflow does not build the code or run the tests, so check that
+CI passed on the commit first.
 
 `make release-alpha VERSION=vX.Y.Z-alpha` makes an alpha release. It accepts no other form. It
 writes `VERSION`, commits it, and pushes the commit and an annotated tag together. Before it
@@ -159,3 +173,10 @@ changes anything it checks that:
   default is not part of this repository, so set your own.
 
 `RELEASE_REMOTE` is the remote to push to. The default is `origin`.
+
+- The commit fails if `VERSION` already holds the new version, because there is nothing to
+  commit.
+- If the push fails, the commit and the tag stay in your clone, and a second run stops at the
+  local tag. Push both again by hand, or remove both before you run the target again.
+- No target makes a beta, a release candidate or a final release. Commit `VERSION` and the
+  changelog section first, then push a tag on that commit.
