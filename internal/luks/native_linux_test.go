@@ -216,6 +216,36 @@ func TestNativeTestKeyVerifiesWithoutUnlocking(t *testing.T) {
 	}
 }
 
+// TestNativeRefusesADMIntegrityContainer holds the refusal to its own error:
+// without the check, Open and TestKey fail for other reasons or not at all.
+func TestNativeRefusesADMIntegrityContainer(t *testing.T) {
+	device := newContainerFile(t, 32<<20)
+	luktest.Rewrite(t, device, func(m map[string]any) error {
+		segment := m["segments"].(map[string]any)["0"].(map[string]any)
+		segment["integrity"] = map[string]any{
+			"type":               "hmac(sha256)",
+			"journal_encryption": "none",
+			"journal_integrity":  "none",
+		}
+		return nil
+	})
+
+	backend := Native{}
+	ctx := context.Background()
+	mapping := "bs-vg0_integrity-" + strconv.Itoa(os.Getpid())
+	ops := map[string]func() error{
+		"Open":    func() error { return backend.Open(ctx, device, mapping, luksTestPassphrase(t)) },
+		"TestKey": func() error { return backend.TestKey(ctx, device, luksTestPassphrase(t)) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			if err := op(); !errors.Is(err, errIntegrity) {
+				t.Errorf("%s = %v, want %v", name, err, errIntegrity)
+			}
+		})
+	}
+}
+
 // TestNativeDataOffsetRefusesWhatIsNotAContainer covers the read that Status and
 // Resize depend on. A device with no header, and a path that is not there at
 // all, both have to be errors: a zero offset silently reported would overstate

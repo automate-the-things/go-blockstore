@@ -18,6 +18,7 @@ package luks
 import (
 	"context"
 	"crypto"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -52,6 +53,11 @@ type Native struct{}
 // errNilKey refuses a nil key enclave before go-luks2 sees it: go-enclave
 // leaves a nil ByteAccess outside its contract.
 var errNilKey = errors.New("luks: no key enclave was given")
+
+// errIntegrity refuses a container whose data segment is authenticated by
+// dm-integrity. Format never creates one, and its mapping is a stack of two
+// devices whose capacity is not the device's size less the data offset.
+var errIntegrity = errors.New("the LUKS container uses dm-integrity, which this library does not support")
 
 // Ensure the backend satisfies the seam at compile time.
 var _ Backend = Native{}
@@ -113,6 +119,9 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 		return errNilKey
 	}
 	return withVolume(ctx, device, func(v *luks2.Volume) error {
+		if err := refuseIntegrity(ctx, v); err != nil {
+			return err
+		}
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
@@ -122,6 +131,35 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 		_, err = dmcrypt.Activate(ctx, v, volumeKey, name)
 		return err
 	})
+}
+
+// refuseIntegrity returns errIntegrity when any segment of the volume's header
+// declares dm-integrity. It reads the header's JSON because luks2.Segment does
+// not carry the integrity member, and luks2.Target, which does, needs an
+// unlocked key.
+func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
+	header, err := v.Header(ctx)
+	if err != nil {
+		return err
+	}
+	raw, err := header.MarshalJSON()
+	if err != nil {
+		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	}
+	var metadata struct {
+		Segments map[string]struct {
+			Integrity json.RawMessage `json:"integrity"`
+		} `json:"segments"`
+	}
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	}
+	for id, segment := range metadata.Segments {
+		if segment.Integrity != nil {
+			return fmt.Errorf("segment %s: %w", id, errIntegrity)
+		}
+	}
+	return nil
 }
 
 // Close removes the plaintext mapping.
@@ -139,6 +177,9 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 		return errNilKey
 	}
 	return withVolume(ctx, device, func(v *luks2.Volume) error {
+		if err := refuseIntegrity(ctx, v); err != nil {
+			return err
+		}
 		volumeKey, err := v.Unlock(ctx, key)
 		if err != nil {
 			return err
