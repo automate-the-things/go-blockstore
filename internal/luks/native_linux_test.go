@@ -536,7 +536,6 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 					return errors.Join(tc.release, releaseErr)
 				},
 				status: (&fakeMapper{}).status,
-				sysfs:  newSysfs(t),
 			})
 
 			if (err == nil) != (len(tc.want) == 0) {
@@ -849,7 +848,6 @@ func TestNativeLeavesTheKeysErrorAlone(t *testing.T) {
 			},
 			release: (*containerLock).release,
 			status:  (&fakeMapper{}).status,
-			sysfs:   newSysfs(t),
 		})
 	}
 	requireDevice := func(t *testing.T, err error, cached *os.PathError, device string) {
@@ -1617,7 +1615,6 @@ func TestOpenActivatesNothingWhenDeviceMapperDoesNotAnswer(t *testing.T) {
 				},
 				release: (*containerLock).release,
 				status:  mapper.status,
-				sysfs:   mapper.root,
 			})
 			var failure *dmcrypt.Error
 			if !errors.As(err, &failure) || failure.Kind != tc.kind { //nolint:errorlint // the kind itself
@@ -1643,7 +1640,6 @@ func TestOpenRefusesAnInvalidNameBeforeItLooks(t *testing.T) {
 			t.Error("device-mapper was asked")
 			return nil, unix.EACCES
 		},
-		sysfs: newSysfs(t),
 	})
 	var refusal *dmcrypt.Error
 	if !errors.Is(err, dmcrypt.ErrInvalidName) || !errors.As(err, &refusal) || refusal.Op != "Activate" {
@@ -1670,25 +1666,13 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 	cut := with(func(b *fakeTarget) { b.name, b.uuid = "renamed", requireOwnUUID(t, device, long) })
 	foreign := with(func(b *fakeTarget) { b.uuid = "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + mapping })
 	tableless := with(func(b *fakeTarget) { b.tableless = true })
-	elsewhere := with(func(b *fakeTarget) { b.tableless, b.kname, b.dev = true, "dm-2", "252:2" })
 
 	appears := func(targets ...fakeTarget) func(*testing.T, *fakeMapper) {
 		return func(t *testing.T, m *fakeMapper) { m.has(t, targets...) }
 	}
-	// replaced leaves the directory of the first where it is not in sysfs, so that the
-	// second is not the same one.
-	replaced := func(by fakeTarget) func(*testing.T, *fakeMapper) {
-		return func(t *testing.T, m *fakeMapper) {
-			if err := os.Rename(own.path(m.root), filepath.Join(m.root, "gone")); err != nil {
-				t.Fatal(err)
-			}
-			m.has(t, by)
-		}
-	}
 
 	for name, tc := range map[string]struct {
 		mapping   string // what it is opened as, when not mapping
-		before    []fakeTarget
 		activate  func(t *testing.T, m *fakeMapper)
 		err       error // what the activation returns, when not errActivate
 		succeeds  bool
@@ -1701,22 +1685,13 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 		"under its own name": {activate: appears(own), stillLive: []string{"dm-1", own.uuid}},
 		"without a table, so not in sysfs": {
 			activate: appears(tableless), stillLive: []string{"dm-1", "252:1", own.uuid}},
-		"in place of one that was there before": {before: []fakeTarget{own},
-			activate: replaced(renamed), stillLive: []string{"dm-1", `"renamed"`}},
-		"without a table, in place of one that was there before": {before: []fakeTarget{own},
-			activate: replaced(tableless), stillLive: []string{"dm-1", own.uuid}},
-		// Another target can have both by then, and nothing tells the two apart.
-		"without a table, with the number and the UUID of one that was there before": {before: []fakeTarget{tableless},
-			activate: appears(tableless), stillLive: []string{"dm-1", own.uuid}},
-		"without a table, in place of another without one": {before: []fakeTarget{tableless},
-			activate: appears(elsewhere), stillLive: []string{"dm-2", own.uuid}},
+		"without a table, and the activation was canceled": {
+			activate: appears(tableless), err: context.Canceled, stillLive: []string{"dm-1", own.uuid}},
 		"device-mapper does not answer afterwards": {
 			activate:  func(_ *testing.T, m *fakeMapper) { m.err = errStatus },
 			stillLive: []string{own.uuid, errStatus.Error()}},
 
 		"a clean rollback":                             {},
-		"a mapping that was there before":              {before: []fakeTarget{own}},
-		"one that was there before, renamed since":     {before: []fakeTarget{own}, activate: appears(renamed)},
 		"another container's mapping":                  {activate: appears(foreign)},
 		"another open of the container was first":      {activate: appears(own), err: errActive},
 		"another open was first, and has no table yet": {activate: appears(tableless), err: errActive},
@@ -1728,7 +1703,6 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 				failure = tc.err
 			}
 			mapper := &fakeMapper{root: newSysfs(t)}
-			mapper.has(t, tc.before...)
 			under := mapping
 			if tc.mapping != "" {
 				under = tc.mapping
@@ -1745,7 +1719,6 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 				},
 				release: (*containerLock).release,
 				status:  mapper.status,
-				sysfs:   mapper.root,
 			})
 			if tc.succeeds {
 				if err != nil {
@@ -1766,6 +1739,43 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			}
 			if want := device + ": " + failure.Error(); tc.stillLive == nil && err.Error() != want {
 				t.Errorf("openMapping = %q, want %q as it was", err, want)
+			}
+		})
+	}
+}
+
+// A target with the mapping's UUID before the activation is one this open did not make,
+// whatever sysfs shows of it; the open refuses it as go-luks2's activation would, and
+// activates nothing, so no later failure can be taken for a target it left.
+func TestOpenRefusesATargetThatHasItsUUIDAlready(t *testing.T) {
+	device := newFastContainerFile(t)
+	const mapping = "bs-vg_vol"
+	own := fakeTarget{fakeBlock: fakeBlock{kname: "dm-1", dev: "252:1", name: mapping, uuid: requireOwnUUID(t, device, mapping)}}
+	renamed, hidden := own, own
+	renamed.name = "renamed"
+	hidden.tableless = true // so not in sysfs
+	for name, there := range map[string]fakeTarget{
+		"under its own name": own,
+		"renamed":            renamed,
+		"hidden from sysfs":  hidden,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mapper := &fakeMapper{root: newSysfs(t)}
+			mapper.has(t, there)
+			err := openMapping(context.Background(), device, mapping, luksTestPassphrase(t), openSteps{
+				activate: func(context.Context, *luks2.Volume, *luks2.Key, string) (*dmcrypt.Mapping, error) {
+					t.Error("the container was activated")
+					return nil, context.Canceled
+				},
+				release: (*containerLock).release,
+				status:  mapper.status,
+			})
+			var refusal *dmcrypt.Error
+			if !errors.As(err, &refusal) || refusal.Op != "Activate" || refusal.Kind != dmcrypt.ErrActive { //nolint:errorlint // the kind itself
+				t.Errorf("openMapping = %v, want the *dmcrypt.Error of Activate of the kind ErrActive", err)
+			}
+			if errors.Is(err, dmcrypt.ErrStillLive) || errors.Is(err, context.Canceled) || !strings.Contains(fmt.Sprint(err), own.uuid) {
+				t.Errorf("openMapping = %v, want it to name the UUID %s, and match neither ErrStillLive nor the cancellation", err, own.uuid)
 			}
 		})
 	}
