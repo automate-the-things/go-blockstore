@@ -136,8 +136,9 @@ func (p *Provider) checkKeyFileOutsideOurVolumes(ctx context.Context, lvs []lvIn
 		if lvs[i].isSnapshot() {
 			continue
 		}
+		name := lvs[i].Name
 		// Both devices: an encrypted volume is mounted from its plaintext mapping.
-		for _, device := range []string{p.lvPath(lvs[i].Name), p.cryptPath(lvs[i].Name)} {
+		for _, device := range []string{p.lvPath(name), p.cryptPath(name)} {
 			mounts, err := p.mountpointsFor(ctx, device)
 			if err != nil {
 				// A missing device has no mounts; any other error is an unreadable table.
@@ -146,14 +147,14 @@ func (p *Provider) checkKeyFileOutsideOurVolumes(ctx context.Context, lvs []lvIn
 				}
 				return &KeyPathError{
 					Path:   p.keyFile,
-					Reason: "checking whether " + SettingLUKSKeyFile + " is inside " + strconv.Quote(lvs[i].Name) + "'s mounts",
+					Reason: "checking whether " + SettingLUKSKeyFile + " is inside " + strconv.Quote(name) + "'s mounts",
 					Kind:   ErrKeyFileUnresolvable,
 					Err:    err,
 				}
 			}
 
 			for _, target := range mounts {
-				if err := p.checkKeyFileOutside(target, "a path volume "+lvs[i].Name+" is mounted at"); err != nil {
+				if err := p.checkKeyFileOutside(target, "a path volume "+name+" is mounted at"); err != nil {
 					return err
 				}
 			}
