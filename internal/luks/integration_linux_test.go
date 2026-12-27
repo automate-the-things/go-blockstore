@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-enclave"
+	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
 	"github.com/jeremyhahn/go-luks2/pkg/luks2"
 	"golang.org/x/sys/unix"
 )
@@ -239,6 +240,37 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 	}
 }
 
+// closeLeftover closes the mapping a failed activation may have left under name,
+// if there is one, and only if it is over device: anything else is not this
+// test's. It asks for the device beneath and not Native.Mapping, which refuses a
+// mapping that was never resumed, for having no size.
+func closeLeftover(device, name string) error {
+	ctx := context.Background()
+	found, err := dmcrypt.Lookup(ctx, name)
+	if errors.Is(err, dmcrypt.ErrNotActive) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	backing, err := backingDevice(sysfsRoot, unix.Mkdev(found.Major, found.Minor))
+	if err != nil {
+		return err
+	}
+	beneath, err := blockDeviceNumber(backing)
+	if err != nil {
+		return err
+	}
+	own, err := blockDeviceNumber(device)
+	if err != nil {
+		return err
+	}
+	if beneath != own {
+		return fmt.Errorf("the mapping %s is over %s, not %s; it is left alone", name, backing, device)
+	}
+	return (Native{}).Close(ctx, name)
+}
+
 // TestIntegrationBlockDeviceHeaderStaysLocked competes for cryptsetup's own
 // lock file of a real block device, /run/cryptsetup/L_<major>:<minor>. An image
 // file has none, so the unit tests cannot reach this path end to end.
@@ -281,6 +313,12 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 						t.Errorf("closing the mapping %s: %v", mapping, closeErr)
 					}
 				})
+			}
+			if errors.Is(err, dmcrypt.ErrStillLive) {
+				// Or it would hold the volume, and the group could not be removed.
+				if closeErr := closeLeftover(device, mapping); closeErr != nil {
+					err = errors.Join(err, fmt.Errorf("closing what the failed activation left: %w", closeErr))
+				}
 			}
 			return err
 		})
