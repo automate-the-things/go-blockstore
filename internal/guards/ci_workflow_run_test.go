@@ -202,6 +202,7 @@ func checkCINames(source, job, name, work string) error {
 		run := func(tool string) (stdout, stderr string, status int) {
 			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted, ciCompares,
 				"GITHUB_WORKSPACE="+work, "SERVER=https://host", "REPOSITORY=a/b", "COMMIT=c", "TOKEN="+ciSecret,
+				"GITHUB_ENV="+os.DevNull, // no step comes after this one
 				"BASH_FUNC_"+ciPrints[job][name]+"%%=() { "+tool+"; }")
 			return runCIBody(body, work, env)
 		}
