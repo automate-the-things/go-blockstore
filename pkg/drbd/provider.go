@@ -1146,7 +1146,7 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 		if code, ok := exitCode(err); ok && code == blkidNoSig {
 			return "", true, nil
 		}
-		return "", false, fmt.Errorf("probing %q: %w", dev, err)
+		return "", false, &DeviceError{Op: opProbe, Device: dev, Err: err}
 	}
 	// export format is KEY=VALUE per line; PTTYPE alone means a partition table, not empty.
 	for _, line := range strings.Split(string(out), "\n") {
