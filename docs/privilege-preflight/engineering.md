@@ -1,6 +1,6 @@
 # Privilege preflight: engineering
 
-> **Status: NORMATIVE** · Scope: privilege-preflight · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: privilege-preflight · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Package `pkg/preflight`. The shape and its reasons are in
@@ -11,10 +11,14 @@ Package `pkg/preflight`. The shape and its reasons are in
 | Item | Purpose |
 |---|---|
 | `Check(ctx, caps...)` | Probes the named capabilities with the built-in probes (`pkg/preflight/preflight.go:253`) |
-| `New(opts...)` | Builds a `Checker` |
-| `WithProbe` | Replaces or adds a probe, mainly for tests |
+| `New(opts...)` | Builds a `Checker`. The zero `Checker` is not usable |
+| `WithProbe` | An `Option` for `New`. Replaces or adds a probe, mainly for tests |
 | `Checker.Check`, `Checker.Capabilities` | Run the probes; list the registered capabilities |
-| `CapabilityError` | One failed capability: `Capability`, `Cause`, `Probe`, `Err` and `Remedy()` |
+| `CapabilityError` | One failed capability: `Capability`, `Cause`, `Probe`, `Err` and `Remedy()`. `errors.Is` also finds the kernel errno in it |
+| `UnknownCapabilityError` | A capability without a probe: `Capability`, and `Known` for the registered ones |
+| `ErrUnavailable` | Matches every failure of `Check` |
+| `ErrNoCapabilities` | `Check` was called with an empty list |
+| `DeviceMapperControl` | The path `/dev/mapper/control` |
 
 A `Probe` is `func(ctx context.Context) error`. It returns nil when the capability is available, and a `*CapabilityError` when it is not. It must try the real operation and remove anything it creates.
 
@@ -43,7 +47,8 @@ propagation is a property of a mount that does not exist yet.
 
 ## Modes
 
-Both providers read the setting `preflight`.
+Both providers read the setting `preflight`. An empty value means `configured`. Any
+other value that is not in the table is refused with `common.ErrInvalidArgument`.
 
 | Mode | Probes |
 |---|---|
@@ -96,14 +101,21 @@ Each cause has a sentinel error for `errors.Is` (`pkg/preflight/errors.go:117`).
 | Open: `EPERM` otherwise | `device-access-denied` |
 | device-mapper ioctl: `EACCES` | `privilege-missing` |
 | device-mapper ioctl: `EPERM` | `syscall-blocked` |
+| device-mapper ioctl: `ENOSYS` | `kernel-unsupported` |
 | `mount`: `EACCES` | `lsm-denied` |
 | `mount`: `EPERM`, and a device-mapper ioctl succeeds | `syscall-blocked` |
 | `mount`: `EPERM`, and the ioctl shows the capability is missing | `privilege-missing` |
 | `mount`: `EPERM`, and the ioctl cannot be tried | `privilege-or-policy` |
 | net-admin: `EPERM`, and an unprivileged ethtool read works | `privilege-missing` |
 | net-admin: `EPERM`, and that read fails too | `syscall-blocked` |
-| drbd-control: `ENOENT` | `kernel-unsupported` |
+| drbd-control: `ENOENT`, `EAFNOSUPPORT` or `EPROTONOSUPPORT` | `kernel-unsupported` |
 | drbd-control: `EPERM` or `EACCES` | `syscall-blocked` |
+| Keyring: go-luks2 returns `ErrKeyringBlocked` | `syscall-blocked` |
+| Keyring: go-luks2 returns `ErrKeyringUnsupported` | `kernel-unsupported` |
+| Keyring: go-luks2 returns `ErrKeyringQuotaExhausted` | `resource-exhausted` |
+
+The net-admin probe passes on `EOPNOTSUPP` too: the kernel checks the capability before
+it asks the driver.
 
 The device-mapper ioctl serves as a witness, because it needs the same
 `CAP_SYS_ADMIN` as `mount(2)`.
@@ -112,13 +124,15 @@ The device-mapper ioctl serves as a witness, because it needs the same
 
 Everything fails closed.
 
-- `Check` runs all probes and joins the failures. Use `errors.As` to get a
+- `Check` runs each named probe once and joins the failures. Use `errors.As` to get a
   `CapabilityError`.
 - An empty list returns `ErrNoCapabilities`. A capability without a probe returns an
   `UnknownCapabilityError`. Both match `ErrUnavailable`.
 - An error that a probe does not recognise becomes `indeterminate`.
 - A device-mapper or mount probe that passes but cannot clean up after itself is `indeterminate`,
   not a pass.
+- A cancelled context gives `indeterminate`. The providers do not pass on a context, so
+  a caller cannot cancel the preflight of a provider.
 - A provider whose preflight fails is not returned.
 
 ## Invariants
@@ -137,11 +151,12 @@ None.
 
 | Target | Covers | Needs |
 |---|---|---|
-| `make test` | Classification, against injected probes and errnos | Nothing |
+| `make test` | Classification, against injected probes and errnos. The real probes on the host, compared with an independent reading of it | Linux for the real probes |
 | `make preflight-matrix` | The real probes in real containers | Docker, Go and `/dev/mapper/control` |
 
 `make ci` does not include the matrix. `PREFLIGHT_MATRIX_IMAGE` replaces the default
-image `alpine:3`.
+image `alpine:3`. Row 5 needs a host where Docker applies its default AppArmor profile.
+Row 14 needs a host where the `drbd` module is not loaded.
 
 ### The preflight matrix
 

@@ -1,6 +1,6 @@
 # Replicated volumes: engineering
 
-> **Status: NORMATIVE** · Scope: replicated-volumes · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: replicated-volumes · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Package `pkg/drbd`. It compiles only with the build tag `drbd`. The shape and its
@@ -10,7 +10,7 @@ reasons are in [architecture.md](architecture.md).
 
 `New(settings map[string]string, opts ...Option) (*Provider, error)` builds the
 provider (`pkg/drbd/provider.go:229`). The factory registers it as `drbd`
-(`pkg/factory/factory_drbd.go:24`). The factory passes settings only. To inject
+(`pkg/factory/factory_drbd.go:28`). The factory passes settings only. To inject
 an option, call `drbd.New` directly.
 
 | Option | Replaces |
@@ -37,6 +37,10 @@ the parsed configuration.
 | `PreflightMode` | `PreflightConfigured` (default), `PreflightAll`, `PreflightOff` |
 | `MountPropagationPolicy` | `MountPropagationUnchecked` (default), `MountPropagationShared` |
 | `Setting...` constants | One per settings key (`pkg/drbd/config.go:32`) |
+| `ParseConfig`, `Config` | Check a settings map without building a provider, and the typed result |
+| `SecretProvider`, `FileSecretProvider` | See [Replication secret](#replication-secret) |
+| `KeyProvider`, `FileKeyProvider`, `StaticKeyProvider` | The encryption key. See [volume-encryption](../volume-encryption/engineering.md) |
+| `Posture`, `GuardStatus` | See [Observability](#observability) |
 
 ## Configuration
 
@@ -46,16 +50,16 @@ and `false`; empty means `false`. The parser is `ParseConfig` in
 
 | Key | Default | Rule |
 |---|---|---|
-| `volume_group` | required | LVM volume group for the backing volumes |
-| `node_name` | OS host name | Must equal `uname -n`, because DRBD selects its section by that name |
+| `volume_group` | required | LVM volume group for the backing volumes. Must follow the rule for [names](#operations), so no upper-case letter and no dot |
+| `node_name` | OS host name | A valid host name, at most 253 bytes. Must equal `uname -n`, because DRBD selects its section by that name. The library does not compare them |
 | `node_address` | required | Unicast IP address of this node |
-| `peer_node` | required | Must differ from `node_name` |
+| `peer_node` | required | A valid host name. Must differ from `node_name` |
 | `peer_address` | required | Must differ from `node_address`; same address family |
 | `node_id`, `peer_node_id` | derived | 0 to 31. Set both or neither; they must differ. Derived: the lexicographically smaller name gets 0, the other 1 |
 | `config_dir` | `/etc/drbd.d` | Absolute, clean path. `drbd.conf` must include it |
 | `state_dir` | `/var/lib/go-blockstore/drbd` | Absolute, clean path |
-| `minor_base` | `0` | 0 to 1048575 |
-| `port_base` | `7789` | 1 to 65535 |
+| `minor_base` | `0` | 0 to 1048575. The lowest minor that is picked without a label |
+| `port_base` | `7789` | 1 to 65535. The lowest port that is picked without a label |
 | `snapshot_size_percent` | `20` | 1 to 100, of the origin's size |
 | `replication_secret_file` | none | Absolute, clean path. See [Replication secret](#replication-secret) |
 | `allow_unauthenticated_peers` | `false` | Refused together with `replication_secret_file` |
@@ -128,25 +132,28 @@ same `state_dir`. `Status`, `ReplicationState` and `ListSnapshots` take no lock.
 | Operation | Rules |
 |---|---|
 | `Provision` | `Replicas` 0 or 2. No storage class. `FSType` is `ext4`, `xfs` or empty. Run on both nodes. |
-| `Attach` | This node only. Idempotent. Returns `/dev/drbd<minor>`, also for an encrypted volume. |
-| `Detach` | Refused on a Primary. Takes the resource down, which stops replication. |
-| `Promote` | Idempotent. Opens the container. If that fails, demotes again unless the node was already Primary. |
+| `Attach` | This node only. Brings the resource up. Idempotent. Returns `/dev/drbd<minor>`, also for an encrypted volume. |
+| `Detach` | This node only. Refused on a Primary, or when the role is unknown. Closes the container, then takes the resource down, which stops replication. Succeeds if the resource is already down. |
+| `Promote` | Idempotent. Creates the container on an empty device, then opens it. If that fails, demotes again unless the node was already Primary. |
 | `Demote` | Closes the container first, then sets the role. Fails while the device is open. |
-| `Mount` | Primary only, with the container open. Completes a pending filesystem grow. If that fails, unmounts again and returns the error. |
+| `Mount` | Primary only, with the container open. `MountOptions.FSType` is used before the recorded type; one of them must be set. An ext4 or XFS filesystem already on the device is used before both, and is recorded. Completes a pending filesystem grow. If that fails, unmounts again and returns the error. |
 | `Unmount` | Succeeds without unmounting when this volume is not mounted there, even if something else is. |
-| `Resize` | Grow only. The resource must be up. Run on the Secondary, then on the Primary. |
-| `Snapshot` | Primary only. LVM copy-on-write, crash-consistent, local to the node. |
-| `Delete` | Refused with snapshots present, on a Primary, or when the role is unknown. This node only. |
+| `Resize` | Grow only. The resource must be up. Run on the Secondary, then on the Primary. The same size again is allowed and finishes an incomplete resize. |
+| `Snapshot` | Primary only. LVM copy-on-write, crash-consistent, local to the node. The ID is `<volume_group>/<volume>.snap.<name>`. |
+| `ListSnapshots` | This node's snapshots of the volume, sorted by name. `SizeBytes` is the space a snapshot uses, not the size of the volume. It is 0 for an inactive snapshot. |
+| `DeleteSnapshot` | This node only. Volumes restored from the snapshot are not affected. |
+| `Delete` | Refused with snapshots present, on a Primary, or when the role is unknown. This node only. If `wipe_on_delete` is set and the overwrite fails, the volume is kept. |
 
 **Snapshot.** On a Secondary, no filesystem orders the writes that reach the backing volume. A
 snapshot there could hold a state that no filesystem ever had, so it is refused. On the Primary, a
 snapshot holds what a power cut would leave. The caller quiesces the application first if it needs
 more than that.
 
-**Minor and port.** Without labels, `Provision` picks the lowest minor and port
-free in the local `state_dir`. Two nodes with different histories can pick
+**Minor and port.** Without labels, `Provision` picks the lowest minor and port from
+`minor_base` and `port_base` that no record in the local `state_dir` uses. It does not
+see DRBD resources that the library did not create. Two nodes with different histories can pick
 different numbers. Pass the labels `drbd.minor` and `drbd.port`, always together,
-to fix them. Any other label that starts with `drbd.` is refused.
+to fix them. A value that another local volume uses is refused. Any other label that starts with `drbd.` is refused.
 
 **Rollback.** A failed `Provision` undoes its steps with a separate two-minute
 budget. If it cannot take the resource down, it keeps the backing volume and names
@@ -169,7 +176,8 @@ filesystem cannot be grown yet (XFS while unmounted, a closed container, or any
 filesystem on a Secondary), the grow is recorded as pending and completed at the next mount.
 
 **Restore.** Provisioning from a snapshot makes a full copy. The request must
-leave `FSType` empty and cannot be smaller than the snapshot. The snapshot must be on
+leave `FSType` empty and cannot be smaller than the volume the snapshot was taken from. A larger
+request is grown as in `Resize`, and its filesystem grows at the first mount. The snapshot must be on
 the same node. The peer has no such snapshot and cannot restore from it. How to build
 the peer's copy is not defined or tested.
 
@@ -181,8 +189,11 @@ the peer's copy is not defined or tested.
 `common.ErrInvalidArgument`. Use `MountOptions.ReadOnly` for a read-only mount.
 `nouuid` lets a restored XFS volume mount beside its source.
 
-**Names.** `^[a-z0-9][a-z0-9_-]{0,47}$`. Refused: `all`, digits only, the prefix
-`minor-`, and names LVM reserves (`pkg/drbd/validate.go:29`).
+**Mount target.** An absolute, clean path to an existing directory. No part of the path may be a
+symbolic link. Not `/`, and no control characters. The check needs Linux 5.6 or newer.
+
+**Names.** For volumes, snapshots and the volume group: `^[a-z0-9][a-z0-9_-]{0,47}$`. Refused: `all`, digits only, the prefix
+`minor-`, the prefixes `snapshot` and `pvmove`, and parts LVM reserves, such as `_tdata` (`pkg/drbd/validate.go:29`).
 
 ## States
 
@@ -205,7 +216,11 @@ any connection returns `common.ErrNotReplicated`.
 
 `Status` reports `available` when the resource is down, `attached` when it is up,
 `mounted` when it is mounted, and `error` when the local disk is failed or
-diskless.
+diskless. `error` is reported even if the volume is mounted.
+
+`SizeBytes` is usable capacity. While the resource is down it is the requested size. While
+it is up it is the real size, which is slightly larger, because LVM rounds up.
+`AttachedNodes` holds this node when the resource is up, and the peer when it is connected.
 
 ## Error semantics
 
@@ -213,26 +228,26 @@ diskless.
 |---|---|
 | `ErrPrimary` | `Detach` or `Delete` on a Primary |
 | `ErrRoleUnknown` | `Detach` or `Delete` when the role could not be determined. Fails closed: the operation is refused |
-| `ErrNotUnlocked` | `Mount` while the container is closed |
-| `ErrMappingStale` | The open container is smaller than the device, for example after a resize |
+| `ErrNotUnlocked` | `Mount` on a Primary while the container is closed. `Promote` opens it |
+| `ErrMappingStale` | `Resize`, or a pending grow at `Mount`, when the open container is smaller than the device |
 | `common.ErrNotPrimary` | `Mount` or `Snapshot` on a Secondary, or `Snapshot` while the resource is down |
 | `common.ErrNotAttached` | `Mount` or `Resize` while the resource is down |
-| `common.ErrNotFound` | An unknown volume, or an incomplete one in any call except `Delete` and `Provision` |
+| `common.ErrNotFound` | An unknown volume, a volume ID that is not a valid name, or an incomplete volume in any call except `Delete` and `Provision` |
 | `common.ErrSnapshotNotFound` | An unknown snapshot, or one this provider did not take |
 | `common.ErrHasSnapshots` | `Delete` with snapshots present |
-| `common.ErrUnsupported` | Attach to or detach from the peer, shrink, a restore smaller than the snapshot, a positive replica count other than 2, a storage class |
+| `common.ErrUnsupported` | Attach to or detach from the peer, shrink, a restore smaller than the volume the snapshot was taken from, a positive replica count other than 2, a storage class |
 | `common.ErrAlreadyExists` | The volume exists, an incomplete one was left behind, or the snapshot name is taken |
-| `common.ErrInvalidArgument` | A bad name, setting, label or signature, or a negative replica count |
+| `common.ErrInvalidArgument` | A bad name, setting, label, size, mount flag or mount target; a negative replica count; a node that is not one of the pair; a snapshot ID of another volume group; no filesystem type at `Mount`; a read-only mount of an empty device; an encrypted volume whose device holds something else |
 
-A failed command returns a `CommandError` with at most 4096 bytes of its error
-output (`pkg/drbd/exec.go`).
+A failed command returns an error that wraps a `*CommandError`, with at most 4096 bytes of
+its error output (`pkg/drbd/exec.go`). This includes a promotion or demotion that DRBD refuses.
 
 ## Persistence
 
 | Path | Content | Mode |
 |---|---|---|
 | `<config_dir>/<volume>.res` | DRBD resource, including the secret | `0600` |
-| `<state_dir>/<volume>.json` | Name, size, filesystem type, minor, port, labels, pending work | `0600` |
+| `<state_dir>/<volume>.json` | Name, logical volume, volume group, size, filesystem type, minor, port, labels, creation time, pending work | `0600` |
 
 Both are written to a temporary file, synced and renamed. `New` creates missing
 directories: `config_dir` with `0750`, `state_dir` with `0700`. A record that
@@ -243,7 +258,7 @@ belongs to another volume group is refused.
 The record is JSON without a version number. An unknown field is ignored, and a missing field means "nothing pending".
 
 - **Upgrade:** records from earlier releases are read as they are. Nothing has to be converted.
-- **Downgrade below 0.4.0-alpha:** the older release does not know `fs_grow_pending`, and drops it when it writes the record. A filesystem that was still waiting to grow then stays small. Before you downgrade, mount each volume whose grow is still pending (see **Grow** above), on this node as primary.
+- **Downgrade below 0.4.0-alpha:** the older release does not know `fs_grow_pending`, and drops it when it writes the record. A filesystem that was still waiting to grow then stays small. Before you downgrade, mount each volume whose grow is still pending (see **Grow** above), on this node as primary. Encryption of replicated volumes also arrived in 0.4.0-alpha, so an older release cannot open an encrypted one.
 - **An unreadable record blocks new volumes.** The library cannot tell which minor and port it holds, so `Provision` fails and names the record. Files in `state_dir` that do not end in `.json` are ignored.
 - **The record is local.** DRBD does not copy it to the peer. Each node has its own record and its own `.res` file.
 - **`encrypted` cannot be turned on for existing data.** `Promote` formats a container only on an empty device. It refuses a device that holds anything else.
