@@ -119,7 +119,7 @@ var borrowWindows = []borrowWindow{
 // still looking at the right thing. See KeyMaterialCustody.
 var anchorWindow = borrowWindows[0]
 
-// custodyBuildConfigs are the build configurations each package is type-checked under; a file none selects is a scan failure.
+// custodyBuildConfigs are the build configurations each package is type-checked under, with everything it imports; a file none selects is a scan failure.
 var custodyBuildConfigs = []struct {
 	GOOS string
 	Tags []string
@@ -237,7 +237,9 @@ var custodyBuildConfigs = []struct {
 //
 // Every non-test Go file under the tree, type-checked under each configuration
 // in custodyBuildConfigs, with a scan failure for any file no configuration
-// selected. _test.go files are not examined: the tests hold fakes whose whole
+// selected. What a package imports is resolved under the same configuration, and
+// a configuration that cannot be resolved on this host is a scan failure too:
+// the host's own definitions never stand in for it. _test.go files are not examined: the tests hold fakes whose whole
 // job is to accept a key and look at it. A type error is a scan failure, not a
 // pass, because incomplete type information is exactly what would let a rule
 // keyed on types miss its target.
@@ -279,25 +281,19 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 
 	modulePath := custodyModulePath(root)
 
-	// pkg/factory imports the drbd-tagged pkg/drbd, so the importer context gets the tag for the scan and is restored after.
-	savedTags := build.Default.BuildTags
-	build.Default.BuildTags = append(append([]string(nil), savedTags...), "drbd")
-	defer func() { build.Default.BuildTags = savedTags }()
-
 	custodyLoader.Lock()
 	defer custodyLoader.Unlock()
 	if custodyLoader.fset == nil {
 		custodyLoader.fset = token.NewFileSet()
-		custodyLoader.imp = importer.ForCompiler(custodyLoader.fset, "source", nil)
+		custodyLoader.importers = newCustodyImporters(custodyLoader.fset)
 	}
-	fset := custodyLoader.fset
+	fset, importers := custodyLoader.fset, custodyLoader.importers
 
 	var (
-		examined  = map[string]struct{}{}
-		findings  = map[string]Finding{}
-		order     []string
-		anchor    = custodyAnchor{}
-		typeCheck = types.Config{Importer: custodyLoader.imp}
+		examined = map[string]struct{}{}
+		findings = map[string]Finding{}
+		order    []string
+		anchor   = custodyAnchor{}
 	)
 
 	// Group the files by directory: a package is a directory, and the type
@@ -315,18 +311,15 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 
 	// All packages are type-checked before the first is judged: what an interface in one
 	// of them can hold is decided by go-enclave's type, which only another may import.
+	// The packages are kept by configuration, as each has types of its own.
 	var (
 		scans   []custodyPackage
 		sources [][]*ast.File // those of each scan
-		checked []*types.Package
+		checked = make([][]*types.Package, len(custodyBuildConfigs))
 	)
 	for _, dir := range dirs {
-		for _, config := range custodyBuildConfigs {
-			ctxt := build.Default
-			ctxt.GOOS = config.GOOS
-			ctxt.BuildTags = append(append([]string(nil), savedTags...), config.Tags...)
-
-			pkg, err := ctxt.ImportDir(filepathJoin(root, dir), 0)
+		for i, config := range custodyBuildConfigs {
+			pkg, err := importers[i].context.ImportDir(filepathJoin(root, dir), 0)
 			if err != nil {
 				var none *build.NoGoError
 				if errors.As(err, &none) {
@@ -357,7 +350,10 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 				Selections: map[*ast.SelectorExpr]*types.Selection{},
 			}
 			var typeErrors []error
-			typeCheck.Error = func(err error) { typeErrors = append(typeErrors, err) }
+			typeCheck := types.Config{
+				Importer: importers[i],
+				Error:    func(err error) { typeErrors = append(typeErrors, err) },
+			}
 			pkgPath := modulePath + "/" + dir
 			if dir == "." {
 				pkgPath = modulePath
@@ -371,22 +367,23 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 			scans = append(scans, custodyPackage{
 				root:     root,
 				dir:      dir,
+				config:   i,
 				fset:     fset,
 				info:     info,
 				anchor:   &anchor,
 				evidence: &evidence,
 			})
 			sources = append(sources, parsed)
-			checked = append(checked, typed)
+			checked[i] = append(checked[i], typed)
 		}
 	}
 
-	access, accessErr := byteAccessOf(checked)
-	if accessErr != nil {
-		return Result{}, evidence, accessErr
+	enclaves, enclaveErr := enclavesOf(checked, importers)
+	if enclaveErr != nil {
+		return Result{}, evidence, enclaveErr
 	}
 	for i, scan := range scans {
-		scan.enclave = access
+		scan.enclave = enclaves[scan.config]
 		for _, file := range sources[i] {
 			for _, finding := range scan.file(file) {
 				key := fmt.Sprintf("%s:%d:%s", finding.File, finding.Line, finding.Message)
@@ -445,11 +442,49 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 	return result, evidence, nil
 }
 
-// custodyLoader is the one source importer every scan in a process shares; the lock guards it.
+// custodyLoader holds the importers every scan in a process shares, one for each of
+// custodyBuildConfigs and in its order. The lock guards them, and build.Default while one
+// of them imports.
 var custodyLoader struct {
 	sync.Mutex
-	fset *token.FileSet
-	imp  types.Importer
+	fset      *token.FileSet
+	importers []*custodyImporter
+}
+
+// custodyImporter resolves imports with the files one build configuration selects, and
+// keeps what it has loaded. An imported package can be another one on each platform, so
+// no configuration sees what another has loaded.
+type custodyImporter struct {
+	context build.Context
+	source  types.Importer
+}
+
+// newCustodyImporters returns an importer for each of custodyBuildConfigs. None uses cgo:
+// for another platform than the host's it would need that one's C compiler and headers,
+// and the standard library has files without it for each.
+func newCustodyImporters(fset *token.FileSet) []*custodyImporter {
+	importers := make([]*custodyImporter, 0, len(custodyBuildConfigs))
+	for _, config := range custodyBuildConfigs {
+		context := build.Default
+		context.GOOS = config.GOOS
+		context.CgoEnabled = false
+		context.BuildTags = slices.Concat(context.BuildTags, config.Tags)
+		importers = append(importers, &custodyImporter{
+			context: context,
+			source:  importer.ForCompiler(fset, "source", nil),
+		})
+	}
+	return importers
+}
+
+// Import imports path under the importer's configuration. The source importer has no
+// context of its own and reads build.Default, which is therefore the configuration's for
+// as long as the import takes. The caller holds custodyLoader's lock.
+func (i *custodyImporter) Import(path string) (*types.Package, error) {
+	saved := build.Default
+	defer func() { build.Default = saved }()
+	build.Default = i.context
+	return i.source.Import(path)
 }
 
 // custodyAnchor records what the scan saw of the anchor window.
@@ -499,12 +534,13 @@ func sortFindings(findings []Finding) {
 
 // custodyPackage scans one type-checked package under one configuration.
 type custodyPackage struct {
-	root string
-	dir  string
-	fset *token.FileSet
-	info *types.Info
-	// enclave is the scanned tree's enclave.ByteAccess, whatever this package imports. It
-	// is nil when no package of the tree reaches go-enclave: then the tree has none.
+	root   string
+	dir    string
+	config int // the configuration, by its index in custodyBuildConfigs
+	fset   *token.FileSet
+	info   *types.Info
+	// enclave is the enclave.ByteAccess of the configuration, whatever this package imports.
+	// It is nil when no package of the tree reaches go-enclave: then the tree has none.
 	enclave  *types.Named
 	anchor   *custodyAnchor
 	evidence *custodyEvidence
@@ -754,6 +790,38 @@ func borrowMethodOf(enclave *types.Named) *types.Func {
 		return fn
 	}
 	return nil
+}
+
+// enclavesOf returns the enclave.ByteAccess of each configuration, given the packages of
+// the tree checked under it: a type loaded under one is identical to none of another's.
+// All are nil when the tree reaches go-enclave under no configuration. When it does under
+// one, a package of another can still read an enclave, through an interface of its own, so
+// go-enclave is loaded for that one too.
+func enclavesOf(checked [][]*types.Package, importers []*custodyImporter) ([]*types.Named, error) {
+	enclaves := make([]*types.Named, len(checked))
+	used := false
+	for i, pkgs := range checked {
+		access, err := byteAccessOf(pkgs)
+		if err != nil {
+			return nil, err
+		}
+		enclaves[i] = access
+		used = used || access != nil
+	}
+	for i, pkgs := range checked {
+		if !used || enclaves[i] != nil || len(pkgs) == 0 {
+			continue
+		}
+		pkg, err := importers[i].Import(enclavePackage)
+		if err != nil {
+			return nil, fmt.Errorf("custody: the tree uses %s, which cannot be loaded under GOOS=%s tags=%v: %w",
+				enclavePackage, custodyBuildConfigs[i].GOOS, custodyBuildConfigs[i].Tags, err)
+		}
+		if enclaves[i], err = byteAccessOf([]*types.Package{pkg}); err != nil {
+			return nil, err
+		}
+	}
+	return enclaves, nil
 }
 
 // byteAccessOf returns the one enclave.ByteAccess of the packages of a tree, found among
