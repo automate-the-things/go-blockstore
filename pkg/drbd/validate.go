@@ -106,13 +106,22 @@ func validateName(kind, name string) error {
 // validateHostname checks a node name destined for an "on" section.
 func validateHostname(kind, host string) error {
 	if host == "" {
-		return fmt.Errorf("%w: %s is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s is empty", kind),
+		}
 	}
 	if len(host) > 253 {
-		return fmt.Errorf("%w: %s %q exceeds 253 bytes", common.ErrInvalidArgument, kind, host)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q exceeds 253 bytes", kind, host),
+		}
 	}
 	if !hostnameRe.MatchString(host) {
-		return fmt.Errorf("%w: %s %q is not a valid hostname", common.ErrInvalidArgument, kind, host)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is not a valid hostname", kind, host),
+		}
 	}
 	return nil
 }
