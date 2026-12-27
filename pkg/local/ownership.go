@@ -133,18 +133,11 @@ func (p *Provider) recordMappingOwner(ctx context.Context, volID string, lv lvIn
 	}
 
 	// Replace any existing record in one lvchange, so the volume never carries two.
-	args := make([]string, 0, 2*len(lv.unlockedByTags())+3)
-	for _, stale := range lv.unlockedByTags() {
-		args = append(args, "--deltag", stale)
-	}
-	args = append(args, "--addtag", owner.tag(), p.lvRef(volID))
-
-	// Discarded deliberately: see the doc comment. A record that cannot be
+	//
+	// The error is not returned: see the doc comment. A record that cannot be
 	// written costs a mapping the reaper reports and never removes, which is
 	// strictly safer than refusing to attach.
-	//nolint:errcheck // best effort by design; the failure mode is documented above
-	_, writeErr := p.runner.Run(ctx, nil, "lvchange", args...)
-	return writeErr == nil
+	return p.retagLUKSHeader(ctx, volID, lv.unlockedByTags(), owner.tag()) == nil
 }
 
 // clearMappingOwner removes the record after the mapping is closed.
