@@ -77,17 +77,6 @@ var (
 	ErrUnsupportedPlatform = errors.New("mountinfo: reading device numbers requires Linux")
 )
 
-// Unexported aliases, so parseLine reads as prose without repeating the package
-// name it is already inside.
-var (
-	errTooFewFields            = ErrTooFewFields
-	errNoSeparator             = ErrNoSeparator
-	errTruncatedAfterSeparator = ErrTruncatedAfterSeparator
-	errMalformedDeviceNumber   = ErrMalformedDeviceNumber
-	errMalformedMountID        = ErrMalformedMountID
-	errMalformedParentID       = ErrMalformedParentID
-)
-
 // ReadError reports that the mount table could not be read at all.
 //
 // Distinct from ParseError on purpose: this one means the table was never
