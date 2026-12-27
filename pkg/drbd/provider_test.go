@@ -3836,6 +3836,106 @@ func TestMountUsesTheFilesystemActuallyOnTheDevice(t *testing.T) {
 	}
 }
 
+// oweGrow marks the test volume's record as owing a filesystem grow.
+func oweGrow(t *testing.T, p *Provider) {
+	t.Helper()
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	meta.FSGrowPending = true
+	if err := p.writeMeta(&meta); err != nil {
+		t.Fatalf("writeMeta: %v", err)
+	}
+}
+
+// TestMountPaysADeferredGrowForTheFilesystemOnTheDevice: the grow uses the tool for the type on the device, not the one recorded before the mount.
+func TestMountPaysADeferredGrowForTheFilesystemOnTheDevice(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  common.MountOptions
+		probe func(r *fakeRunner)
+	}{
+		{"formatted by this mount", common.MountOptions{FSType: "xfs"}, func(r *fakeRunner) {
+			r.on(binBlkid, "-p", "-o", "export", devicePath(0)).fails(blkidNoSig, "")
+			r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+		}},
+		{"already on the device", common.MountOptions{}, func(r *fakeRunner) {
+			r.blkidReports(devicePath(0), "xfs")
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			// Recorded as ext4.
+			provision(t, p, r, defaultSpec())
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			tc.probe(r)
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binResize2fs, devicePath(0)).fails(1, "resize2fs: Bad magic number in super-block")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, tc.opts); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			r.assertRan(t, "xfs_growfs "+testMountPoint)
+			r.assertNotRan(t, "resize2fs")
+			assertNoUnmount(t, m)
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSGrowPending {
+				t.Error("Mount grew the filesystem and left the record owing a grow")
+			}
+			if meta.FSType != "xfs" {
+				t.Errorf("recorded FSType = %q, want the xfs that is on the device", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestMountReadOnlyLeavesTheDeferredGrowOwed: a filesystem mounted read-only cannot be grown, so the next writable mount pays.
+func TestMountReadOnlyLeavesTheDeferredGrowOwed(t *testing.T) {
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), fsType)
+			r.on(binResize2fs, devicePath(0)).fails(1, "resize2fs: Read-only file system")
+			r.on(binXFSGrowfs, testMountPoint).fails(1, "xfs_growfs: XFS_IOC_FSGROWFSDATA xfsctl failed: Read-only file system")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatalf("read-only Mount with a grow owed: %v", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoUnmount(t, m)
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if !meta.FSGrowPending {
+				t.Error("a read-only mount cleared the grow the record owes")
+			}
+		})
+	}
+}
+
 // TestMountUsesTheCallersTypeForAnUnsupportedFilesystem pins the other branch:
 // a device carrying something this provider does not manage leaves both the
 // record and the caller's choice alone, rather than reaching for a filesystem
