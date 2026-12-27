@@ -47,14 +47,13 @@ func fixture(t *testing.T, name string) string {
 //
 // # Why exact locations and not "it found something"
 //
-// The first version of the test below asserted only len(Findings) > 0, and
-// mutation testing on 2026-09-04 killed it: deleting "Skip" from skipMethods,
-// and deleting "|| true" from failOpenPatterns, each left it GREEN. The
-// fixtures hold several violations apiece, so a scanner that lost the ability
-// to see one of them still fired on the rest and the count stayed non-zero.
+// The fixtures hold several violations apiece. Asserting only len(Findings) > 0
+// would stay GREEN with "Skip" deleted from skipMethods, or "|| true" deleted
+// from failOpenPatterns: a scanner that lost the ability to see one violation
+// still fires on the rest, and the count stays non-zero.
 //
 // A positive control that any surviving detection satisfies is not a positive
-// control for the detection you removed. So the fixtures now carry one
+// control for the detection you removed. So the fixtures carry one
 // violation per recognized SPELLING — each receiver, each method, each
 // exit-swallow form, each file type — and the assertion is set equality:
 // nothing missing, and nothing extra either, because a scanner that started
