@@ -112,12 +112,17 @@ func (p *Provider) checkKeyFileOutside(target, why string) error {
 	}
 	resolvedTarget, err := resolveKeyFile(target)
 	if err != nil {
-		return fmt.Errorf("%w: resolving %s %q: %w", ErrKeyFileUnresolvable, why, target, err)
+		return &KeyPathError{Path: target, Reason: "resolving " + why + " " + strconv.Quote(target), Kind: ErrKeyFileUnresolvable, Err: err}
 	}
 
 	if withinPath(key, resolvedTarget) {
-		return fmt.Errorf("%w: %s resolves to %s, inside %s (%s); the mount crosses the boundary and the key must not: %w",
-			common.ErrInvalidArgument, SettingLUKSKeyFile, key, resolvedTarget, why, ErrKeyFileInsideVolume)
+		return &KeyPathError{
+			Path: p.keyFile,
+			Reason: SettingLUKSKeyFile + " resolves to " + key + ", inside " + resolvedTarget + " (" + why + "); " +
+				"the mount crosses the boundary and the key must not",
+			Kind: common.ErrInvalidArgument,
+			Err:  ErrKeyFileInsideVolume,
+		}
 	}
 	return nil
 }
