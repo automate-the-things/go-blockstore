@@ -110,7 +110,7 @@ const maxSecretFileBytes = 4096
 const maxSharedSecretBytes = 64
 
 // argSharedSecret names the secret in an ArgumentError.
-const argSharedSecret = "replication secret"
+const argSharedSecret = "replication secret" // #nosec G101 -- the name of the argument, not a credential
 
 // validateSharedSecret allows printable ASCII without space, quote or backslash, within DRBD's length limit, so the secret cannot leave its quotes.
 func validateSharedSecret(secret []byte) error {
