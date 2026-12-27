@@ -383,15 +383,21 @@ GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
 # The tests run in the image that this very build made: it writes the ID of the
 # image to a file, and `docker run` takes that ID. The image has no tag, because
 # another checkout with the same Go version would build to the same one, and could
-# move it between the two steps. One shell runs both, so that its trap removes the
-# file whether the build and the tests pass, fail or are interrupted.
+# move it between the two steps. --load puts the image where `docker run` looks: a
+# builder of buildx can keep its result to itself, and the ID would then name an
+# image that this host does not have. A docker without buildx has no such option,
+# and needs none, so the help of the command says which one this is. One shell runs
+# it all, so that its trap removes the file whether the build and the tests pass,
+# fail or are interrupted.
 test-container:
 	@set -eu; \
 	dir=$$(mktemp -d); \
 	trap 'rm -rf -- "$${dir:?}"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	echo "$(CYAN)$(BOLD)→ Building the image of the container suite...$(RESET)"; \
-	docker build --build-arg GO_VERSION=$(GO_VERSION) --iidfile "$$dir/image" - < scripts/test-container.Dockerfile; \
+	help=$$(docker build --help < /dev/null); \
+	case "$$help" in *" --load "*) load=--load ;; *) load= ;; esac; \
+	docker build $$load --build-arg GO_VERSION=$(GO_VERSION) --iidfile "$$dir/image" - < scripts/test-container.Dockerfile; \
 	image=$$(cat "$$dir/image"); \
 	echo "$(CYAN)$(BOLD)→ Running the unit suite in $${image:?}...$(RESET)"; \
 	docker run --rm \
