@@ -39,10 +39,16 @@ var reservedNamePrefixes = []string{"snapshot", "pvmove"}
 // validateName accepts an ASCII letter or digit followed by letters, digits and hyphens: safe as an LVM argument, dm name and path element.
 func validateName(kind, name string) error {
 	if name == "" {
-		return fmt.Errorf("%w: %s name is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind + " name",
+			Reason: fmt.Sprintf("%s name is empty", kind),
+		}
 	}
 	if len(name) > maxNameLen {
-		return fmt.Errorf("%w: %s name %q exceeds %d characters", common.ErrInvalidArgument, kind, name, maxNameLen)
+		return &common.ArgumentError{
+			Name:   kind + " name",
+			Reason: fmt.Sprintf("%s name %q exceeds %d characters", kind, name, maxNameLen),
+		}
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
@@ -50,12 +56,18 @@ func validateName(kind, name string) error {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
 		case c == '-' && i > 0:
 		default:
-			return fmt.Errorf("%w: %s name %q contains %q; permitted: letters, digits and hyphen, not leading", common.ErrInvalidArgument, kind, name, string(c))
+			return &common.ArgumentError{
+				Name:   kind + " name",
+				Reason: fmt.Sprintf("%s name %q contains %q; permitted: letters, digits and hyphen, not leading", kind, name, string(c)),
+			}
 		}
 	}
 	for _, p := range reservedNamePrefixes {
 		if strings.HasPrefix(name, p) {
-			return fmt.Errorf("%w: %s name %q starts with LVM-reserved word %q", common.ErrInvalidArgument, kind, name, p)
+			return &common.ArgumentError{
+				Name:   kind + " name",
+				Reason: fmt.Sprintf("%s name %q starts with LVM-reserved word %q", kind, name, p),
+			}
 		}
 	}
 	return nil
