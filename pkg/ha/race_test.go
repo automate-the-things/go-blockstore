@@ -54,6 +54,7 @@ func TestConcurrentManageAdmitsExactlyOne(t *testing.T) {
 				admitted.Add(1)
 			case errors.Is(err, ErrAlreadyManaged):
 				refused.Add(1)
+				r.clock.changed.notify()
 			default:
 				other.Add(1)
 			}
@@ -64,7 +65,7 @@ func TestConcurrentManageAdmitsExactlyOne(t *testing.T) {
 
 	// The one admitted manager leads; the rest have already been refused.
 	r.awaitPrimary(testVolume, true)
-	waitFor(t, func() bool { return refused.Load() == contenders-1 },
+	waitFor(t, r.clock.changed, func() bool { return refused.Load() == contenders-1 },
 		"only %d of %d contenders were refused", refused.Load(), contenders-1)
 
 	if got := len(r.ctrl.Managed()); got != 1 {

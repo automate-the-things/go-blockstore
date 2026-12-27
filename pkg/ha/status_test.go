@@ -294,3 +294,28 @@ func TestAdoptionIsNoNarrowerThanPromotion(t *testing.T) {
 		}
 	}
 }
+
+// Every sentinel names its package, so a wrapped error says where it came from.
+func TestSentinelsCarryThePackagePrefix(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"ErrAlreadyManaged", ErrAlreadyManaged},
+		{"ErrNotManaged", ErrNotManaged},
+		{"ErrNotPromotable", ErrNotPromotable},
+		{"ErrNotServiceable", ErrNotServiceable},
+		{"ErrLeaseTooShort", ErrLeaseTooShort},
+		{"ErrRenewFailed", ErrRenewFailed},
+		{"ErrFenced", ErrFenced},
+		{"ErrRoleNotYielded", ErrRoleNotYielded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			text, ok := strings.CutPrefix(tc.err.Error(), "ha: ")
+			if !ok || text == "" {
+				t.Fatalf("%s = %q, want text after the prefix %q", tc.name, tc.err, "ha: ")
+			}
+		})
+	}
+}
