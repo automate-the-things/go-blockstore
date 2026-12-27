@@ -144,7 +144,7 @@ const MaxKeyFileBytes = 1 << 20
 // reclaims it at an orderly exit.
 func StaticKeyProvider(scope string, stored enclave.ByteAccess) (KeyProvider, error) {
 	if stored == nil || !stored.IsAlive() {
-		return nil, fmt.Errorf("%s: StaticKeyProvider needs a live enclave", scope)
+		return nil, &ManagerError{Scope: scope, Op: opStaticKey, Err: ErrStaticKeyNotLive}
 	}
 	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		var fresh enclave.ByteAccess
