@@ -47,6 +47,31 @@ func checkWrapped(t *testing.T, err, want error) {
 	}
 }
 
+// TestProviderStepWording: every step the provider names keeps its text.
+func TestProviderStepWording(t *testing.T) {
+	cause := &fs.PathError{Op: "open", Path: "/x", Err: fs.ErrPermission}
+
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&StateError{Op: opCreateConfigDir, Path: "/c", Err: cause}, `creating config_dir "/c"`},
+		{&StateError{Op: opCreateStateDir, Path: "/s", Err: cause}, `creating state_dir "/s"`},
+		{&StateError{Op: opRemoveResource, Volume: "v1", Err: cause}, `removing resource file for "v1"`},
+		{&StateError{Op: opRemoveState, Volume: "v1", Err: cause}, `removing state for "v1"`},
+		{&VolumeError{Op: opCreateMetadata, Volume: "v1", Err: cause}, `creating drbd metadata for "v1"`},
+		{&VolumeError{Op: opBringUp, Volume: "v1", Err: cause}, `bringing up drbd resource "v1"`},
+		{&VolumeError{Op: opBringDown, Volume: "v1", Err: cause}, `bringing down drbd resource "v1"`},
+		{&VolumeError{Op: opResizeResource, Volume: "v1", Err: cause}, `resizing drbd resource "v1"`},
+		{&VolumeError{Op: opPromote, Volume: "v1", Err: cause}, `promoting volume "v1"`},
+		{&VolumeError{Op: opDemote, Volume: "v1", Err: cause}, `demoting volume "v1"`},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			checkWrapped(t, tc.err, fmt.Errorf("%s: %w", tc.want, cause))
+		})
+	}
+}
+
 func TestVolumeErrorMessagesAndCauses(t *testing.T) {
 	cause := &fs.PathError{Op: "open", Path: "/x", Err: fs.ErrPermission}
 	argument := &common.ArgumentError{Name: "volume id", Reason: "volume id is empty", Err: cause}

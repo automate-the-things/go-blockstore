@@ -41,6 +41,7 @@ const (
 	// The operations below refuse a volume with a Reason or a role; the text
 	// does not repeat them.
 	opProvision       = "provisioning volume"
+	opRollback        = "undoing a failed provision of volume"
 	opResolveSnapshot = "resolving snapshot"
 	opRestore         = "restoring snapshot"
 	opRequirePrimary  = "requiring the primary role of volume"

@@ -628,10 +628,14 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 				retained = append(retained, "resource file "+p.resPath(meta.Name))
 			}
 			retained = append(retained, "state record "+p.metaPath(meta.Name))
-			errs = append(errs, fmt.Errorf(
-				"cleanup did not finish, so these were kept for you to remove by hand rather than orphaned: %s; "+
-					"the state record continues to reserve minor %d and port %d",
-				strings.Join(retained, ", "), meta.Minor, meta.Port))
+			errs = append(errs, &VolumeError{
+				Op:     opRollback,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf(
+					"cleanup did not finish, so these were kept for you to remove by hand rather than orphaned: %s; "+
+						"the state record continues to reserve minor %d and port %d",
+					strings.Join(retained, ", "), meta.Minor, meta.Port),
+			})
 			return errors.Join(errs...)
 		}
 
