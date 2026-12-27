@@ -214,16 +214,26 @@ func liveRemount(target string) error {
 	return unix.Mount("", target, "", unix.MS_REMOUNT, "")
 }
 
+// canceledBeforeStart returns the finding for a probe whose context ended before
+// it started, or nil. The result is an error, not a *CapabilityError, so that
+// nil stays a true nil.
+func canceledBeforeStart(ctx context.Context, capability Capability, probe string) error {
+	if err := ctx.Err(); err != nil {
+		return &CapabilityError{
+			Capability: capability,
+			Cause:      CauseIndeterminate,
+			Probe:      "starting the " + probe + " probe",
+			Err:        err,
+		}
+	}
+	return nil
+}
+
 // deviceMapperProbe builds the device-mapper probe over a set of steps.
 func deviceMapperProbe(steps deviceMapperSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityDeviceMapper,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the device-mapper probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityDeviceMapper, "device-mapper"); err != nil {
+			return err
 		}
 
 		openErr, versionErr, closeErr := steps.run()
@@ -249,13 +259,8 @@ func deviceMapperProbe(steps deviceMapperSteps) Probe {
 // mountProbe builds the mount probe over a set of steps.
 func mountProbe(steps mountSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityMount,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the mount probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityMount, "mount"); err != nil {
+			return err
 		}
 
 		target, err := steps.tempDir()
@@ -291,13 +296,8 @@ func mountProbe(steps mountSteps) Probe {
 // keyringProbe builds the kernel-keyring probe over go-luks2's dmcrypt.CheckKeyring.
 func keyringProbe(check func(context.Context) error) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityKernelKeyring,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the kernel-keyring probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityKernelKeyring, "kernel-keyring"); err != nil {
+			return err
 		}
 		// Tested rather than returned directly, to avoid a typed-nil error.
 		if failure := classifyKeyring(check(ctx)); failure != nil {
@@ -499,13 +499,8 @@ const drbdGenlFamily = "drbd"
 // netAdminProbe issues the read-only ETHTOOL_GWOL on loopback: EOPNOTSUPP means held, EPERM is attributed to the capability only if the witness reaches the driver.
 func netAdminProbe(steps netAdminSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityNetAdmin,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the CAP_NET_ADMIN probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityNetAdmin, "CAP_NET_ADMIN"); err != nil {
+			return err
 		}
 		// Tested rather than returned directly, to avoid a typed-nil error.
 		if failure := classifyNetAdmin(steps.privileged(probeInterface), func() error {
@@ -574,13 +569,8 @@ func isEthtoolReachable(err error) bool {
 // drbdControlProbe resolves the drbd generic-netlink family by name, a read that creates nothing.
 func drbdControlProbe(steps drbdControlSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityDRBDControl,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the DRBD control-interface probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityDRBDControl, "DRBD control-interface"); err != nil {
+			return err
 		}
 		// See netAdminProbe: a nil *CapabilityError is not a nil error.
 		if failure := classifyDRBDControl(steps.family(drbdGenlFamily)); failure != nil {
