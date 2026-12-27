@@ -211,6 +211,9 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "guards twice", old: "        run: actionlint\n", changed: "        run: |\n          actionlint\n          go run ./internal/guards/cmd/guards || true\n"},
 		{name: "lint keeps the token", old: "        with:\n          persist-credentials: false  # no step below needs the token\n"},
 		{name: "lint keeps the token, and says so", old: "          persist-credentials: false  # no", changed: "          persist-credentials: true  # no"},
+		{name: "security keeps the token", old: "        with:\n          persist-credentials: false  # as in lint, and this token can write findings\n"},
+		{name: "test keeps the token", old: "        with:\n          persist-credentials: false  # as in lint, and the tests could read it\n"},
+		{name: "changes keeps the token", old: "BASE and HEAD\n          persist-credentials: false\n", changed: "BASE and HEAD\n"},
 		{name: "lint of another ref", old: "          persist-credentials: false  # no", changed: "          ref: main\n          persist-credentials: false  # no"},
 		{name: "a check on some events only", old: tests, changed: tests + "        if: github.event_name == 'push'\n"},
 		{name: "a check in another directory", old: tests, changed: tests + "        working-directory: docs\n"},
@@ -334,6 +337,14 @@ func checkCIStructure(source string) error {
 			} else if got := job.rights(); !maps.Equal(got, rights) {
 				wrongf("%s may %v, want %v", name, got, rights)
 			}
+			for _, step := range job.items("steps") {
+				// The default leaves the token where the code of a pull request
+				// can read it, and no step needs it.
+				if step.uses("actions/checkout") && (!step.has("with") || !step.child("with").has("persist-credentials") ||
+					step.child("with").scalar("persist-credentials") != "false") {
+					wrongf("%s keeps the token, want persist-credentials: false", step.path)
+				}
+			}
 			if name == "changes" {
 				continue // its checkout may fail; the scenarios run its steps
 			}
@@ -372,9 +383,6 @@ func checkCIStructure(source string) error {
 		steps[2].allow("name", "run")
 		if got := steps[2].commands(); !slices.Equal(got, ciGuards) {
 			wrongf("%s runs %q, want %q", steps[2].path, got, ciGuards)
-		}
-		if got := steps[0].child("with").scalar("persist-credentials"); got != "false" {
-			wrongf("lint has persist-credentials %q, want false: no step needs the token", got)
 		}
 
 		// The branch rules require the check by this name.
