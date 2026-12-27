@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
@@ -52,13 +53,16 @@ func resolveKeyFile(path string) (string, error) {
 		return "", nil
 	}
 	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("%w: %q is not absolute", ErrKeyFileUnresolvable, path)
+		return "", &KeyPathError{Path: path, Reason: strconv.Quote(path) + " is not absolute", Kind: ErrKeyFileUnresolvable}
 	}
 	// A path filepath.Clean would change is refused, since the kernel resolves "link/.." from the link's target.
 	if filepath.Clean(path) != path {
-		return "", fmt.Errorf("%w: %q is not a clean path; a key path must contain no %q, %q or trailing separator, "+
-			"because those resolve differently through a symlink than they read",
-			ErrKeyFileUnresolvable, path, "..", "//")
+		return "", &KeyPathError{
+			Path: path,
+			Reason: strconv.Quote(path) + ` is not a clean path; a key path must contain no "..", "//" or trailing separator, ` +
+				"because those resolve differently through a symlink than they read",
+			Kind: ErrKeyFileUnresolvable,
+		}
 	}
 
 	// Resolve the deepest existing ancestor, then re-attach the missing components.
@@ -70,14 +74,14 @@ func resolveKeyFile(path string) (string, error) {
 			return filepath.Join(resolved, missing), nil
 		}
 		if !os.IsNotExist(err) {
-			return "", fmt.Errorf("%w: resolving %q: %w", ErrKeyFileUnresolvable, path, err)
+			return "", &KeyPathError{Path: path, Reason: "resolving " + strconv.Quote(path), Kind: ErrKeyFileUnresolvable, Err: err}
 		}
 
 		parent := filepath.Dir(current)
 		if parent == current {
 			// Reached the root without finding anything that exists, which
 			// cannot happen on a running system and is not a case to guess at.
-			return "", fmt.Errorf("%w: nothing along %q exists", ErrKeyFileUnresolvable, path)
+			return "", &KeyPathError{Path: path, Reason: "nothing along " + strconv.Quote(path) + " exists", Kind: ErrKeyFileUnresolvable}
 		}
 		missing = filepath.Join(filepath.Base(current), missing)
 		current = parent
