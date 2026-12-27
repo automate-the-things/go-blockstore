@@ -580,10 +580,16 @@ func optionalInt(settings map[string]string, key string, def, min, max int) (int
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%w: setting %q is not an integer: %q", common.ErrInvalidArgument, key, raw)
+		return 0, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q is not an integer: %q", key, raw),
+		}
 	}
 	if n < min || n > max {
-		return 0, fmt.Errorf("%w: setting %q must be in [%d,%d], got %d", common.ErrInvalidArgument, key, min, max, n)
+		return 0, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q must be in [%d,%d], got %d", key, min, max, n),
+		}
 	}
 	return n, nil
 }
