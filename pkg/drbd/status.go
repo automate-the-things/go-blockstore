@@ -17,7 +17,6 @@ package drbd
 
 import (
 	"encoding/json"
-	"fmt"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
@@ -98,11 +97,15 @@ func (c *connectionStatus) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// opParseStatus is the VolumeError.Op of reading a status document that is not
+// valid. The document covers the whole node, so the error names no volume.
+const opParseStatus = "parsing drbdsetup status --json"
+
 // parseStatus decodes a drbdsetup status --json document.
 func parseStatus(data []byte) ([]resourceStatus, error) {
 	var out []resourceStatus
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("parsing drbdsetup status --json: %w", err)
+		return nil, &VolumeError{Op: opParseStatus, Err: err}
 	}
 	return out, nil
 }
