@@ -193,7 +193,9 @@ func (m *Manager) withKey(ctx context.Context, volID string, op func(key enclave
 		// A release the kernel refused leaves locked pages behind. It is reported
 		// even when the operation failed too: the two are independent failures
 		// and neither explains the other.
-		return errors.Join(opErr, fmt.Errorf("releasing the key for %q: %w", volID, destroyErr))
+		return errors.Join(opErr, &ManagerError{
+			Scope: m.errScope, Op: opReleaseKey, VolumeID: volID, Err: destroyErr,
+		})
 	}
 	return opErr
 }
