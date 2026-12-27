@@ -1,6 +1,6 @@
 # Volume encryption: engineering
 
-> **Status: NORMATIVE** · Scope: volume-encryption · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: volume-encryption · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Exported surface
@@ -21,7 +21,6 @@
 - Use `volID` to select the passphrase if volumes have different ones.
 - Return an error when the key is unavailable. The operation then fails and the volume stays closed.
 - Never keep the passphrase in a Go string. Strings cannot be erased.
-
 - **Use locked memory from go-enclave.** Build the enclave with `enclave.NewMemory`, `enclave.NewMemoryCopy` or `enclave.NewMemorySized`. Any other kind of enclave is refused with `luks2.ErrNotLockedMemory`.
 - Return 8 to 512 bytes. A nil, empty or destroyed enclave is refused.
 - Do not add a newline. Every byte counts.
@@ -73,13 +72,17 @@ Import go-enclave as `enclave "github.com/jeremyhahn/go-enclave"`.
 
 | Key | Local | Replicated |
 |---|---|---|
-| `encrypted` | A boolean, default `false` | `true` or `false` only |
-| `luks_key_file` | An absolute, clean path. Checked at attach and mount, not at startup | An absolute, clean path. Must differ from `replication_secret_file` |
+| `encrypted` | A boolean, default `false` | `true` or `false` only. Default `false` |
+| `luks_key_file` | An absolute, clean path. Its location is checked at every mount, and at attach while a volume of the provider is mounted. It is not checked at startup | An absolute, clean path. Must differ from `replication_secret_file` |
 
 | Combination | Local | Replicated |
 |---|---|---|
-| Encryption on, no key source | `ErrInvalidArgument` | Refused |
-| Key source, encryption off | Allowed. New volumes are plaintext, existing encrypted volumes still open | Refused, because nothing would be encrypted |
+| Encryption on, no key source | `ErrInvalidArgument` | `ErrInvalidArgument` |
+| Key source, encryption off | Allowed. New volumes are plaintext, existing encrypted volumes still open | `ErrInvalidArgument`, because nothing would be encrypted |
+
+A key file in a place that the local provider refuses gives `ErrKeyFileInsideVolume` or `ErrKeyFileUnresolvable`. See [mount-guards](../mount-guards/engineering.md#key-file-placement).
+
+The replicated `encrypted` setting applies to every volume of the provider, not only to new ones. Set it the same way on both nodes.
 
 ## Container format
 
@@ -93,7 +96,7 @@ Pinned in `internal/luks/manager.go:45` onwards, except the sector size (`intern
 | Sector size | 512 bytes |
 | Header | 16 MiB (`HeaderBytes`, `internal/luks/manager.go:98`) |
 
-The iteration count depends on the host that formats the volume. The passphrase is documented as 8 to 512 bytes, a bound the LUKS library applies when the passphrase is used.
+The iteration count depends on the host that formats the volume. The passphrase must be 8 to 512 bytes. The LUKS library checks this each time the passphrase is used and returns `luks2.ErrInvalidCredential`.
 
 The header is added on top of the requested size, so usable capacity is what was asked for.
 
@@ -116,7 +119,8 @@ A mapping belongs to a volume only if its backing device has the volume's major 
 | Unlock fails | Attach fails and deactivates what it activated | Promote fails and demotes again if this call promoted |
 
 - The local provider detects encryption from the device. A provider that does not encrypt new volumes still opens encrypted ones when it has a key.
-- The replicated provider returns `ErrInvalidArgument` when the device carries some other signature. It never formats over existing data.
+- The replicated provider returns `ErrInvalidArgument` when the device carries some other signature. It formats only a device on which it finds no signature.
+- `Demote` closes the container before it changes the role. If the role change then fails, the container stays closed until the next `Promote`.
 
 ### Resize
 
@@ -133,6 +137,13 @@ For the local provider:
 - A provider that keys by volume ID must therefore return the source's passphrase for the new ID.
 - A plaintext snapshot restored with encryption on gets a new container and its own master key.
   The data is copied through the opened mapping, so no plaintext is written to the new volume.
+- Restoring an encrypted snapshot needs a key provider even when encryption is off.
+
+For the replicated provider:
+
+- The snapshot is copied byte for byte, header included. The copy has the same UUID, master key and passphrase as its source.
+- The key is not tested during the restore. It is first used at promotion.
+- A plaintext snapshot is not encrypted by the restore. With encryption on, `Promote` refuses a copy that carries a filesystem with `ErrInvalidArgument`.
 
 ## Key changes
 
@@ -148,6 +159,8 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 | No sentinel. Text built by `LockedMemoryError` (`internal/luks/key.go:176`) | Locked memory could not be allocated. The text names `RLIMIT_MEMLOCK` and how to raise it |
 | `ErrUnsupported` | Not running on Linux |
 | `luks2.ErrNotLockedMemory` (go-luks2) | The key is not in go-enclave locked memory. Build it with one of the constructors under [Write a key provider](#write-a-key-provider) |
+| `luks2.ErrWrongKey` (go-luks2) | The passphrase opens no keyslot of the container |
+| `luks2.ErrInvalidCredential` (go-luks2) | The passphrase is shorter than 8 or longer than 512 bytes |
 
 ## Invariants
 
@@ -160,18 +173,18 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 
 `make guards` runs `KeyMaterialCustody` (`internal/guards/custody.go:226`). `make lint` includes it. It enforces four rules:
 
-1. Enclave contents are read only in named functions.
+1. Enclave contents are read only in the functions listed in `borrowWindows`.
 2. Formatting, opening and key testing on the backend are called only from `internal/luks`.
 3. A byte-slice parameter named `key` or `passphrase` may only be passed on as a call argument. It may not be stored or copied.
-4. No exported function or method has a parameter or named result that carries key material as a string or byte slice. A string named only `key` is allowed, because it is a lookup key.
+4. No exported function or method has a parameter or named result that carries key material as a string or byte slice. This covers methods of exported interfaces and exported function types. Key material is recognised by a name that ends in a word such as `key`, `passphrase`, `secret`, `password` or `token`. A string named only `key` is allowed, because it is a lookup key.
 
 If any code reads an enclave, `FileKeyProvider` must exist and read one exactly once. Otherwise the scan fails, so the check cannot pass without examining anything.
 
-It examines the Linux and Windows builds with the `drbd` tag. It does not examine test files. It cannot see a callee that copies the bytes it is lent, an exported struct field, or key material under an unrelated name. Review for those by hand.
+It examines the Linux and Windows builds with the `drbd` tag. It does not examine test files. It cannot see a callee that copies the bytes it is lent, an exported struct field, an unnamed parameter, or key material under an unrelated name. Review for those by hand.
 
 ## Persistence
 
-The container header is on the volume itself. The local provider also records the header size in the LVM tag `blockstore.luks-header=<bytes>`, so a detached volume can report its usable size. No key material is written.
+The container header is on the volume itself. The local provider also records the header size in the LVM tag `blockstore.luks-header=<bytes>`, so a detached volume can report its usable size. The tag `blockstore.unlocked-by=<node>:<boot>` records which node opened the volume, and in which boot. [Mapping inspection](../mount-guards/engineering.md#mapping-inspection) uses it. No key material is written.
 
 ### Compatibility
 
@@ -192,4 +205,4 @@ The container header is on the volume itself. The local provider also records th
 
 ## Observability
 
-Encryption writes no logs and exports no metrics. Errors name the operation and never the passphrase. `sudo dmsetup ls` lists open mappings.
+Encryption writes no logs and exports no metrics. Errors name the operation and never the passphrase. `sudo dmsetup ls --target crypt` lists open mappings.
