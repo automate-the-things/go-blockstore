@@ -254,7 +254,7 @@ func findLV(lvs []lvEntry, name string) (lvEntry, bool) {
 // lvActivate gives a logical volume a device node; --yes answers lvchange's prompt.
 func (p *Provider) lvActivate(ctx context.Context, lv string) error {
 	if _, err := p.runner.Run(ctx, binLVChange, "--activate", "y", "--yes", p.lvRef(lv)); err != nil {
-		return fmt.Errorf("activating %s: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opActivateLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -262,7 +262,7 @@ func (p *Provider) lvActivate(ctx context.Context, lv string) error {
 // lvDeactivate withdraws a logical volume's device node.
 func (p *Provider) lvDeactivate(ctx context.Context, lv string) error {
 	if _, err := p.runner.Run(ctx, binLVChange, "--activate", "n", "--yes", p.lvRef(lv)); err != nil {
-		return fmt.Errorf("deactivating %s: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opDeactivateLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -286,7 +286,7 @@ func (p *Provider) lvCreate(ctx context.Context, lv string, sizeBytes int64) err
 		p.cfg.VG,
 	)
 	if err != nil {
-		return fmt.Errorf("creating logical volume %q: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opCreateLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -302,7 +302,7 @@ func (p *Provider) lvCreateSnapshot(ctx context.Context, originLV, snapLV string
 		p.lvRef(originLV),
 	)
 	if err != nil {
-		return fmt.Errorf("snapshotting logical volume %q as %q: %w", p.lvRef(originLV), snapLV, err)
+		return &LVMError{Op: opSnapshotLV, Ref: p.lvRef(originLV), Snapshot: snapLV, Err: err}
 	}
 	return nil
 }
@@ -311,7 +311,7 @@ func (p *Provider) lvCreateSnapshot(ctx context.Context, originLV, snapLV string
 func (p *Provider) lvRemove(ctx context.Context, lv string) error {
 	_, err := p.runner.Run(ctx, binLVRemove, "--force", p.lvRef(lv))
 	if err != nil {
-		return fmt.Errorf("removing logical volume %q: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opRemoveLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
@@ -323,7 +323,7 @@ func (p *Provider) lvExtend(ctx context.Context, lv string, sizeBytes int64) err
 		p.lvRef(lv),
 	)
 	if err != nil {
-		return fmt.Errorf("extending logical volume %q: %w", p.lvRef(lv), err)
+		return &LVMError{Op: opExtendLV, Ref: p.lvRef(lv), Err: err}
 	}
 	return nil
 }
