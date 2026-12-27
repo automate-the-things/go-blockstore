@@ -1515,7 +1515,7 @@ func (p *Provider) checkExtFilesystem(ctx context.Context, dev string) error {
 	if code, ok := exitCode(err); ok && code == e2fsckCorrected {
 		return nil
 	}
-	return fmt.Errorf("checking the filesystem on %q before growing it: %w", dev, err)
+	return &DeviceError{Op: opCheckFilesystem, Device: dev, Err: err}
 }
 
 // Snapshot takes an LVM snapshot of the backing device.
