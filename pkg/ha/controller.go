@@ -94,7 +94,7 @@ func (c *Controller) Status(volID string) (Status, error) {
 	v, ok := c.managed[volID]
 	c.mu.Unlock()
 	if !ok {
-		return Status{}, fmt.Errorf("%w: %q", ErrNotManaged, volID)
+		return Status{}, &VolumeError{VolumeID: volID, Sentinel: ErrNotManaged}
 	}
 	return v.snapshot(), nil
 }
