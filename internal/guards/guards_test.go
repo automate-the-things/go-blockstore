@@ -100,10 +100,13 @@ var plantedViolations = map[string][]Finding{
 		{File: "pkg/other/custody_fixture.go", Line: 129}, // through a narrower interface
 		{File: "pkg/other/custody_fixture.go", Line: 139}, // a wrapper whose WithBytes has another signature
 		// Rule 1 in the forwarding window: what it passes on is not its own callback.
-		{File: "internal/luks/lentkey_linux.go", Line: 14},  // its receiver, replaced
-		{File: "internal/luks/lentkey_linux.go", Line: 17},  // its embedded ByteAccess, replaced
-		{File: "internal/luks/lentkey_linux.go", Line: 21},  // the same, through its address
-		{File: "internal/luks/lentkey_linux.go", Line: 23},  // a callback of its own
+		{File: "internal/luks/lentkey_linux.go", Line: 21},  // its receiver, replaced
+		{File: "internal/luks/lentkey_linux.go", Line: 24},  // its embedded ByteAccess, replaced
+		{File: "internal/luks/lentkey_linux.go", Line: 28},  // the same, through its address
+		{File: "internal/luks/lentkey_linux.go", Line: 31},  // a method on its pointer
+		{File: "internal/luks/lentkey_linux.go", Line: 35},  // the same, as a method value
+		{File: "internal/luks/lentkey_linux.go", Line: 38},  // a method on a field's pointer
+		{File: "internal/luks/lentkey_linux.go", Line: 40},  // a callback of its own
 		{File: "internal/luks/lentkey_windows.go", Line: 9}, // its parameter, assigned to first
 		// Rule 2: each key-taking Backend method, called from outside internal/luks.
 		{File: "pkg/other/custody_fixture.go", Line: 33}, // b.Format
@@ -225,7 +228,18 @@ func TestCustodyForwardingWindowOnlyForwards(t *testing.T) {
 
 import "github.com/jeremyhahn/go-enclave"
 
-type lentKey struct{ enclave.ByteAccess }
+type lentKey struct {
+	enclave.ByteAccess
+	slot slot
+}
+
+type slot struct{ n int }
+
+func (s *slot) clear() { s.n = 0 }
+
+func (k *lentKey) swap() { k.ByteAccess = other }
+
+func keep(lentKey) {}
 
 var (
 	other   enclave.ByteAccess
@@ -247,10 +261,14 @@ func (k lentKey) WithBytes(fn func([]byte) error) error {
 		"the parameter, by its address": {"\tp := &fn\n\t*p = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"another enclave":               {"\treturn other.WithBytes(fn)\n", true},
 		"a method value":                {"\tborrow := k.ByteAccess.WithBytes\n\treturn borrow(fn)\n", true},
-		"the receiver, assigned first":  {"\tk = lentKey{other}\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, assigned first":  {"\tk = lentKey{ByteAccess: other}\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"the field, assigned first":     {"\tk.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"the receiver, by its address":  {"\tp := &k\n\tp.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"the field, by its address":     {"\tp := &k.ByteAccess\n\t*p = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"a method on its pointer":       {"\tk.swap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the same, as a method value":   {"\tswap := k.swap\n\tswap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the same, on a field":          {"\tk.slot.clear()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, passed on":       {"\tkeep(k)\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
