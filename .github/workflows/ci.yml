@@ -411,6 +411,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false  # as in lint
 
       - uses: actions/setup-go@v6
         with:
@@ -455,6 +457,8 @@ jobs:
       GOMAXPROCS: 8
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false  # as in lint, and this token can write findings
 
       - uses: actions/setup-go@v6
         with:
@@ -627,6 +631,8 @@ jobs:
                               # 900s go-test bound below fires first on a hang
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false  # as in lint, and the tests could read it
 
       - uses: actions/setup-go@v6
         with:
