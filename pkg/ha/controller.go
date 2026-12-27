@@ -94,7 +94,7 @@ func (c *Controller) Status(volID string) (Status, error) {
 	v, ok := c.managed[volID]
 	c.mu.Unlock()
 	if !ok {
-		return Status{}, fmt.Errorf("%w: %q", ErrNotManaged, volID)
+		return Status{}, &VolumeError{VolumeID: volID, Sentinel: ErrNotManaged}
 	}
 	return v.snapshot(), nil
 }
@@ -136,7 +136,7 @@ func (c *Controller) register(volID string) (*volume, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.managed[volID]; exists {
-		return nil, fmt.Errorf("%w: %q", ErrAlreadyManaged, volID)
+		return nil, &VolumeError{VolumeID: volID, Sentinel: ErrAlreadyManaged}
 	}
 	v := &volume{
 		ctrl:  c,
@@ -188,7 +188,7 @@ func (c *Controller) campaign(ctx context.Context, v *volume) {
 			c.cfg.Logger.Error("coordinator could not answer an acquisition",
 				"node", c.cfg.NodeID, "volume", v.volID, "key", v.key, "err", err)
 			// A Coordinator without lease support also lands here; this controller requires one that leases.
-			v.campaigning(fmt.Errorf("acquiring the primary lease for %q: %w", v.volID, err))
+			v.campaigning(&VolumeError{Op: "acquiring the primary lease for", VolumeID: v.volID, Err: err})
 		}
 
 		if !c.wait(ctx, c.cfg.RetryInterval) {
@@ -247,8 +247,10 @@ func (c *Controller) serve(ctx context.Context, v *volume, lease common.Lease, i
 				// A failed renewal neither extends the deadline nor fences; Done decides.
 				c.cfg.Logger.Warn("lease renewal failed",
 					"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key(), "err", err)
-				v.renewFailed(fmt.Errorf("%w: renewing the primary lease for %q: %w",
-					ErrRenewFailed, v.volID, err))
+				v.renewFailed(&VolumeError{
+					Op: "renewing the primary lease for", VolumeID: v.volID,
+					Sentinel: ErrRenewFailed, Err: err,
+				})
 				continue
 			}
 			v.acknowledged(renewIssued.Add(c.cfg.LeaseTTL))
@@ -276,7 +278,7 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 		}
 		c.cfg.Logger.Error("reading replication state failed",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", err)
-		v.failed(fmt.Errorf("reading the replication state of %q: %w", v.volID, err))
+		v.failed(&VolumeError{Op: "reading the replication state of", VolumeID: v.volID, Err: err})
 		return
 	}
 	v.observed(repl)
@@ -291,7 +293,10 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 		if ok, reason := adoptEligibility(repl); !ok {
 			c.cfg.Logger.Warn("the local copy is primary but will not be announced as serving",
 				"node", c.cfg.NodeID, "volume", v.volID, "conn", string(repl.Conn), "reason", reason)
-			v.refused(fmt.Errorf("%w: %q is primary and %s: %s", ErrNotServiceable, v.volID, repl.Conn, reason))
+			v.refused(&VolumeError{
+				VolumeID: v.volID, Detail: " is primary and " + string(repl.Conn) + ": " + reason,
+				Sentinel: ErrNotServiceable,
+			})
 			return
 		}
 		v.promoted()
@@ -301,7 +306,10 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 	if ok, reason := promoteEligibility(repl); !ok {
 		c.cfg.Logger.Info("declining to promote",
 			"node", c.cfg.NodeID, "volume", v.volID, "conn", string(repl.Conn), "reason", reason)
-		v.refused(fmt.Errorf("%w: %q is %s: %s", ErrNotPromotable, v.volID, repl.Conn, reason))
+		v.refused(&VolumeError{
+			VolumeID: v.volID, Detail: " is " + string(repl.Conn) + ": " + reason,
+			Sentinel: ErrNotPromotable,
+		})
 		return
 	}
 
@@ -325,7 +333,7 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 		c.cfg.Logger.Error("promotion failed",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", promoteErr)
 		// The promotion failed, so drop any standing primary announcement.
-		v.promotionFailed(fmt.Errorf("promoting %q: %w", v.volID, promoteErr))
+		v.promotionFailed(&VolumeError{Op: "promoting", VolumeID: v.volID, Err: promoteErr})
 		return
 	}
 
@@ -336,13 +344,14 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 
 // voidPromotion drops the primary claim and records whether the lease ended or the manager stopped; the caller's exit path demotes.
 func (c *Controller) voidPromotion(v *volume, lease common.Lease, promoteErr error) {
-	reason := fmt.Errorf("the promotion of %q is void, the manager was stopped while it was in flight", v.volID)
-	if leaseEnded(lease) {
-		reason = fmt.Errorf("%w: the promotion of %q is void, the lease ended while it was in flight",
-			ErrFenced, v.volID)
+	reason := &VolumeError{
+		Op: opVoidPromotion, VolumeID: v.volID,
+		Detail: " is void, the manager was stopped while it was in flight",
+		Err:    promoteErr,
 	}
-	if promoteErr != nil {
-		reason = fmt.Errorf("%w (the promotion itself reported: %w)", reason, promoteErr)
+	if leaseEnded(lease) {
+		reason.Sentinel = ErrFenced
+		reason.Detail = " is void, the lease ended while it was in flight"
 	}
 	c.cfg.Logger.Error("promotion voided",
 		"node", c.cfg.NodeID, "volume", v.volID, "err", reason)
@@ -352,7 +361,7 @@ func (c *Controller) voidPromotion(v *volume, lease common.Lease, promoteErr err
 // fence marks the volume fenced and gives the role back; cancel runs first to reach work in flight.
 func (c *Controller) fence(v *volume, cancel context.CancelFunc) {
 	cancel()
-	reason := fmt.Errorf("%w: %q", ErrFenced, v.volID)
+	reason := &VolumeError{VolumeID: v.volID, Sentinel: ErrFenced}
 	c.cfg.Logger.Warn("fenced: primary lease lost",
 		"node", c.cfg.NodeID, "volume", v.volID, "key", v.key, "epoch", v.epoch())
 	v.fenced(reason)
@@ -367,8 +376,10 @@ func (c *Controller) yieldRole(v *volume, reason error) {
 	if err := c.provider.Demote(ctx, v.volID); err != nil {
 		c.cfg.Logger.Error("demote after losing the lease failed; the local copy may still be writable",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", err)
-		v.demoteFailed(fmt.Errorf("%w; %w: demoting %q afterwards failed: %w",
-			reason, ErrRoleNotYielded, v.volID, err))
+		v.demoteFailed(&VolumeError{
+			Op: "demoting", VolumeID: v.volID, Detail: " afterwards failed",
+			Prior: reason, Sentinel: ErrRoleNotYielded, Err: err,
+		})
 		return
 	}
 	c.cfg.Logger.Info("demoted after losing the lease", "node", c.cfg.NodeID, "volume", v.volID)
@@ -398,8 +409,10 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 				// Announce the fence now, from this goroutine, while the manager is blocked in Demote.
 				c.cfg.Logger.Warn("fenced during shutdown: the lease ended before the demote finished",
 					"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key())
-				v.fenced(fmt.Errorf("%w: %q, the lease ended during the shutdown demote",
-					ErrFenced, v.volID))
+				v.fenced(&VolumeError{
+					VolumeID: v.volID, Detail: ", the lease ended during the shutdown demote",
+					Sentinel: ErrFenced,
+				})
 				return
 			case <-c.cfg.Clock.After(c.renewDelay(deadline)):
 				issued := c.cfg.Clock.Now()
@@ -421,10 +434,15 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 	// A lease that ended during the demote makes this a fence, recorded on the manager goroutine.
 	if leaseEnded(lease) {
 		// Complete the fence record with the demote's outcome, which takes precedence.
-		reason := fmt.Errorf("%w: %q, the lease ended during the shutdown demote", ErrFenced, v.volID)
+		reason := &VolumeError{
+			VolumeID: v.volID, Detail: ", the lease ended during the shutdown demote",
+			Sentinel: ErrFenced,
+		}
 		if demoteErr != nil {
-			reason = fmt.Errorf("%w; %w: the demote did not complete either: %w",
-				reason, ErrRoleNotYielded, demoteErr)
+			reason = &VolumeError{
+				Op: opShutdownDemote, VolumeID: v.volID,
+				Prior: reason, Sentinel: ErrRoleNotYielded, Err: demoteErr,
+			}
 		}
 		c.cfg.Logger.Warn("shutdown ended fenced",
 			"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key(), "err", reason)
@@ -439,8 +457,11 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 	if demoteErr != nil {
 		c.cfg.Logger.Warn("stopping while still primary: the lease will be left to expire",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", demoteErr)
-		v.stopped(fmt.Errorf("stopping %q while still primary: demote failed, leaving the lease to expire: %w",
-			v.volID, demoteErr))
+		v.stopped(&VolumeError{
+			Op: "stopping", VolumeID: v.volID,
+			Detail: " while still primary: demote failed, leaving the lease to expire",
+			Err:    demoteErr,
+		})
 		return
 	}
 
@@ -450,7 +471,7 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 	if err := c.releaseLease(ctx, lease); err != nil {
 		c.cfg.Logger.Warn("could not release the primary lease; leaving it to expire",
 			"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key(), "err", err)
-		v.stopped(fmt.Errorf("releasing the primary lease for %q: %w", v.volID, err))
+		v.stopped(&VolumeError{Op: "releasing the primary lease for", VolumeID: v.volID, Err: err})
 		return
 	}
 	c.cfg.Logger.Info("released the primary lease", "node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key())
@@ -473,7 +494,7 @@ func (c *Controller) releaseLease(ctx context.Context, lease common.Lease) error
 		// Stop at the timeout, not only the attempt count. The context can end
 		// during the attempt or during the wait after it.
 		if attempt >= c.cfg.ReleaseAttempts || ctx.Err() != nil {
-			return fmt.Errorf("after %d attempts: %w", attempt, err)
+			return &RetryError{Attempts: attempt, Err: err}
 		}
 	}
 }
@@ -482,8 +503,11 @@ func (c *Controller) releaseLease(ctx context.Context, lease common.Lease) error
 func (c *Controller) guardRemaining(v *volume) error {
 	remaining := v.deadline().Sub(c.cfg.Clock.Now())
 	if remaining < c.cfg.PromoteGuard {
-		return fmt.Errorf("%w: %q has %s left, guard is %s",
-			ErrLeaseTooShort, v.volID, remaining, c.cfg.PromoteGuard)
+		return &VolumeError{
+			VolumeID: v.volID,
+			Detail:   " has " + remaining.String() + " left, guard is " + c.cfg.PromoteGuard.String(),
+			Sentinel: ErrLeaseTooShort,
+		}
 	}
 	return nil
 }
