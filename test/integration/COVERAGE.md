@@ -26,7 +26,8 @@ Test names leave out the `TestIntegration` prefix.
 |---|---|---|
 | Provision, status, delete | `VolumeLifecycle` | `VolumeLifecycle` |
 | Attach and detach | `VolumeLifecycle` | No |
-| Hostile volume and snapshot names refused | `HostileNamesNeverReachLVM` | No |
+| Hostile volume names refused | `HostileNamesNeverReachLVM` | No |
+| Hostile snapshot names refused | No | No |
 | Mount and unmount, ext4 | `VolumeLifecycle`, `MountOptionsReachTheKernel` | `VolumeLifecycle` |
 | Mount, XFS | No | No |
 | Resize | `VolumeLifecycle` | No |
@@ -34,6 +35,7 @@ Test names leave out the `TestIntegration` prefix.
 | Restore after the origin has grown | `RestoreAfterGrowingTheOrigin` | No |
 | Restore into a larger volume | No | `VolumeLifecycle` |
 | Restore while the origin is attached | `RestoreDoesNotDisturbAnAttachedOrigin` | No |
+| Delete refused while the volume has snapshots | No | `VolumeLifecycle` |
 | Wipe on delete | `WipeOnDelete` | No |
 | Encrypted volume | `EncryptedVolume`, `WrongKeyIsRejected`, `ForeignMappingIsRefused` | No |
 | Usable size of an encrypted volume | `EncryptedVolumeDeliversTheRequestedCapacity`, `EncryptionIsRememberedAcrossDetach` | No |

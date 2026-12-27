@@ -106,6 +106,11 @@ With the default settings, `NewProvider` checks the needed privileges. If one is
 missing, it returns an error that names the cause and the fix. See
 [troubleshooting](docs/privilege-preflight/user.md#troubleshooting).
 
+The volume stays when the program ends, so a second run fails in `Provision` with
+`common.ErrAlreadyExists`. To use the volume again, leave out `Provision` and pass the ID
+`data`: the ID of a local volume is its name. After a restart of the host, attach and
+mount it again.
+
 ## Configuration
 
 Settings are passed to `factory.NewProvider` as a map of strings.
@@ -138,7 +143,7 @@ Three limits matter before you deploy:
 |---|---|
 | `make install-tools` | Installs the linters and scanners that `make lint` and `make security` need into `$(go env GOPATH)/bin`. Put that directory on your `PATH` |
 | `make build` | Builds every package |
-| `make test` | Runs the unit tests with the race detector. Needs no root and no block device |
+| `make test` | Runs the unit tests with the race detector. Needs a C compiler, but no root and no block device |
 | `make lint` | Checks formatting, runs the linters and runs `make guards` |
 | `make guards` | Scans the repository for [forbidden patterns](docs/release-readiness/engineering.md#whole-tree-guards) |
 | `make coverage` | Runs the unit tests and enforces the coverage threshold |
@@ -147,6 +152,8 @@ Three limits matter before you deploy:
 
 `make build`, `make test` and `make coverage` use the `drbd` build tag. Add `TAGS=` to
 leave it out. A plain `go test ./...` leaves out the DRBD provider.
+[Run the checks locally](docs/release-readiness/engineering.md#run-the-checks-locally)
+says what the tools need and how these targets differ from CI.
 
 An operator runs the suites below by hand on a
 [suitable host](docs/release-readiness/engineering.md#suites-that-need-a-real-host).
