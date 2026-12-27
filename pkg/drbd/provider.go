@@ -1511,17 +1511,12 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 // removed, so its contents do not linger in the free extents LVM hands to the
 // next volume. See that field for what the wipe covers and what it does not.
 //
-// The snapshot refusal above is also what makes that wipe safe to run
-// unconditionally, and it is worth saying why rather than leaving it to
-// coincidence. Zeroing an origin that still has a snapshot is copy-on-write's
-// worst case: every block written pushes the block it replaced into the
-// snapshot's CoW area, so the wipe duplicates the very data it is destroying
-// into extents lvremove then frees. Measured by the local lane on LVM 2.03.16,
-// wiping a 64 MiB origin under one snapshot drove CoW occupancy from 0% to 100%
-// and overflowed the snapshot into an unreadable state. Because a volume with
-// snapshots never reaches the wipe here, that trap is unreachable rather than
-// merely avoided by ordering — but it becomes reachable the moment the refusal
-// is relaxed, so the two belong together.
+// The snapshot refusal above is also what makes that wipe safe. Zeroing an
+// origin that has a snapshot pushes every replaced block into the snapshot's
+// copy-on-write area: it copies the data being destroyed into extents lvremove
+// then frees, and it overflows the snapshot into an unreadable state (measured
+// on LVM 2.03.16). The refusal prevents that, and the wipe does not check for
+// snapshots itself, so the refusal must not be relaxed on its own.
 func (p *Provider) Delete(ctx context.Context, volID string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
