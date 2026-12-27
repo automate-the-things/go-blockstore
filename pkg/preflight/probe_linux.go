@@ -524,17 +524,6 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	}
 
 	if errors.Is(err, unix.EPERM) {
-		if witness == nil {
-			// No witness means the refusal cannot be attributed, and the two
-			// candidates have opposite fixes. Reported as the ambiguity rather
-			// than resolved by assuming the likelier one.
-			return &CapabilityError{
-				Capability: CapabilityNetAdmin,
-				Cause:      CausePrivilegeOrPolicy,
-				Probe:      probe + ", with no witness available to say whether the ioctl path is reachable",
-				Err:        err,
-			}
-		}
 		if !isEthtoolReachable(witness()) {
 			return &CapabilityError{
 				Capability: CapabilityNetAdmin,
