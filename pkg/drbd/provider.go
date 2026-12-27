@@ -810,8 +810,13 @@ func (p *Provider) resolveSnapshot(ctx context.Context, snapID common.SnapshotID
 	owner, metaErr := p.loadMeta(volLV)
 	if metaErr != nil {
 		if errors.Is(metaErr, common.ErrNotFound) {
-			return lvEntry{}, resourceMeta{}, fmt.Errorf("snapshot %q names volume %q, which this provider does not manage: %w",
-				snapID, volLV, common.ErrSnapshotNotFound)
+			return lvEntry{}, resourceMeta{}, &VolumeError{
+				Op:       opResolveSnapshot,
+				Volume:   volLV,
+				Snapshot: string(snapID),
+				Reason:   fmt.Sprintf("snapshot %q names volume %q, which this provider does not manage", snapID, volLV),
+				Err:      common.ErrSnapshotNotFound,
+			}
 		}
 		return lvEntry{}, resourceMeta{}, metaErr
 	}
@@ -822,14 +827,26 @@ func (p *Provider) resolveSnapshot(ctx context.Context, snapID common.SnapshotID
 	}
 	entry, ok := findLV(lvs, snapshotLV(volLV, snapName))
 	if !ok {
-		return lvEntry{}, resourceMeta{}, fmt.Errorf("snapshot %q: %w", snapID, common.ErrSnapshotNotFound)
+		return lvEntry{}, resourceMeta{}, &VolumeError{
+			Op:       opResolveSnapshot,
+			Volume:   volLV,
+			Snapshot: string(snapID),
+			Reason:   fmt.Sprintf("snapshot %q", snapID),
+			Err:      common.ErrSnapshotNotFound,
+		}
 	}
 	// An LV with the right name but a different origin — or none, meaning it is
 	// not a snapshot at all — is not the snapshot the caller means, and acting
 	// on it would read or destroy somebody else's data.
 	if entry.Origin != volLV {
-		return lvEntry{}, resourceMeta{}, fmt.Errorf("snapshot %q: logical volume %q has origin %q, not %q: %w",
-			snapID, entry.Name, entry.Origin, volLV, common.ErrSnapshotNotFound)
+		return lvEntry{}, resourceMeta{}, &VolumeError{
+			Op:       opResolveSnapshot,
+			Volume:   volLV,
+			Snapshot: string(snapID),
+			Reason: fmt.Sprintf("snapshot %q: logical volume %q has origin %q, not %q",
+				snapID, entry.Name, entry.Origin, volLV),
+			Err: common.ErrSnapshotNotFound,
+		}
 	}
 	return entry, owner, nil
 }
