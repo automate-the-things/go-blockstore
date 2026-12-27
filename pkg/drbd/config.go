@@ -322,8 +322,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		cfg.StateDir = v
 	}
 	for key, dir := range map[string]string{SettingConfigDir: cfg.ConfigDir, SettingStateDir: cfg.StateDir} {
-		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, key, dir)
+		if pathErr := validateCleanAbsPath(key, dir); pathErr != nil {
+			return Config{}, pathErr
 		}
 	}
 
@@ -376,8 +376,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 
 	if v := settings[SettingReplicationSecretFile]; v != "" {
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, SettingReplicationSecretFile, v)
+		if pathErr := validateCleanAbsPath(SettingReplicationSecretFile, v); pathErr != nil {
+			return Config{}, pathErr
 		}
 		cfg.ReplicationSecretFile = v
 	}
@@ -408,8 +408,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if v := settings[SettingLUKSKeyFile]; v != "" {
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, SettingLUKSKeyFile, v)
+		if pathErr := validateCleanAbsPath(SettingLUKSKeyFile, v); pathErr != nil {
+			return Config{}, pathErr
 		}
 		cfg.LUKSKeyFile = v
 	}
@@ -429,10 +429,10 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	return cfg, nil
 }
 
-// resolveNodeIDs assigns DRBD node IDs; with neither given, the lexicographically smaller name takes 0, and giving only one is refused.
+// resolveNodeIDs assigns DRBD node IDs; with neither given, the lexicographically smaller name takes 0, and giving only one is refused. An empty value counts as not given.
 func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (nodeID, peerNodeID int, err error) {
-	_, haveNode := settings[SettingNodeID]
-	_, havePeer := settings[SettingPeerNodeID]
+	haveNode := settings[SettingNodeID] != ""
+	havePeer := settings[SettingPeerNodeID] != ""
 
 	switch {
 	case haveNode != havePeer:
@@ -447,9 +447,8 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 		return 1, 0, nil
 	}
 
-	// Both keys are present in this branch, so the default passed here is never
-	// the value that comes back. There is deliberately no default node id; see
-	// the doc above.
+	// Both settings have a value here, so the default passed to optionalInt is
+	// never the value that comes back. There is deliberately no default node id.
 	if nodeID, err = optionalInt(settings, SettingNodeID, 0, 0, maxNodeID); err != nil {
 		return 0, 0, err
 	}
@@ -460,6 +459,14 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 		return 0, 0, fmt.Errorf("%w: %s and %s are both %d", common.ErrInvalidArgument, SettingNodeID, SettingPeerNodeID, nodeID)
 	}
 	return nodeID, peerNodeID, nil
+}
+
+// validateCleanAbsPath refuses a path setting that is relative or not in cleaned form.
+func validateCleanAbsPath(key, path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, key, path)
+	}
+	return nil
 }
 
 func requiredValue(settings map[string]string, key string) (string, error) {

@@ -15,7 +15,9 @@ package local
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
@@ -82,7 +84,7 @@ func validateFSType(fsType string) error {
 // sortedFSTypes returns the supported filesystem types in a stable order for
 // error messages.
 func sortedFSTypes() []string {
-	return []string{"ext2", "ext3", "ext4", "xfs"}
+	return slices.Sorted(maps.Keys(mkfsBinaries))
 }
 
 // validateMountFlags checks every flag against the allowlist and rejects "rw" alongside a read-only request.

@@ -141,9 +141,6 @@ func NewManager(backend Backend, keys KeyProvider, namespace, errScope string) *
 	return &Manager{backend: backend, keys: keys, namespace: namespace, errScope: errScope}
 }
 
-// HasKeys reports whether a KeyProvider was configured.
-func (m *Manager) HasKeys() bool { return m != nil && m.keys != nil }
-
 // MappingName is the device-mapper name an unlocked volume appears under.
 func (m *Manager) MappingName(volID string) string {
 	return m.namespace + volID
