@@ -329,8 +329,9 @@ func (k hookedKey) WithBytes(fn func([]byte) error) error {
 }
 
 // requireLockedUntilUse runs op against a writer that tries the lock whenever
-// op's context is consulted and when its key is used.
-func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(context.Context, enclave.ByteAccess) error) {
+// op's context is consulted and when its key is used. It reports whether op succeeded:
+// only then is there something of op's for the test to take down.
+func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(context.Context, enclave.ByteAccess) error) bool {
 	t.Helper()
 	writer := &headerWriter{t: t, free: free}
 	ctx := hookedContext{Context: context.Background(), hook: func() { writer.attempt() }}
@@ -342,8 +343,9 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 			t.Error("a writer could lock the header when the key was about to be used")
 		}
 	}}
-	if err := op(ctx, key); err != nil {
-		t.Errorf("the operation failed: %v", err)
+	opErr := op(ctx, key)
+	if opErr != nil {
+		t.Errorf("the operation failed: %v", opErr)
 	}
 	if !used {
 		t.Error("the key was never used, so this test shows nothing")
@@ -351,6 +353,7 @@ func requireLockedUntilUse(t *testing.T, free func() (bool, error), op func(cont
 	if isFree, err := free(); err != nil || !isFree {
 		t.Errorf("after the operation returned, the exclusive lock is free: %v, %v; want it free", isFree, err)
 	}
+	return opErr == nil
 }
 
 // removeTarget removes the target whose device-mapper UUID is uuid, whatever its
@@ -684,9 +687,14 @@ func TestIntegrationBlockDeviceHeaderStaysLocked(t *testing.T) {
 	})
 	t.Run("Open", func(t *testing.T) {
 		closeWithTest(t, device, mapping)
-		requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
+		opened := requireLockedUntilUse(t, free, func(ctx context.Context, key enclave.ByteAccess) error {
 			return (Native{}).Open(ctx, device, mapping, key)
 		})
+		if !opened {
+			// Close goes by name, and what has the name can be another's: it can be why
+			// the open failed. The cleanup knows what is this test's by its UUID.
+			return
+		}
 		// go-luks2 removes the files it made in /dev, which the cleanup only reports.
 		if err := (Native{}).Close(context.Background(), mapping); err != nil {
 			t.Errorf("Close: %v", err)
