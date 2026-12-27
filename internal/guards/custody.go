@@ -104,6 +104,7 @@ type borrowWindow struct {
 var borrowWindows = []borrowWindow{
 	{luksDir, "FileKeyProvider", "a fill borrow: the key file's bytes go from the descriptor into locked pages"},
 	{luksDir, "StaticKeyProvider", "a clone borrow: locked pages are copied into a fresh enclave's locked pages"},
+	{luksDir, "lentKey.WithBytes", "a forwarded borrow: go-luks2's own callback is passed on unopened, and only the error that comes back is looked at"},
 	{"pkg/drbd", "FileSecretProvider", "a fill borrow: the replication secret file's bytes go into locked pages"},
 	{"pkg/drbd", "(*Provider).writeSharedSecret", "the replication secret's read-out window: validated in place and written to the resource file's descriptor"},
 }
@@ -131,7 +132,8 @@ var custodyBuildConfigs = []struct {
 // guarded, kept out of core dumps, wiped on release — and it never becomes
 // bytes in this repository's own code at all: internal/luks.(*Manager).withKey
 // lends the enclave to one Backend call and destroys it, and the Backend hands
-// it straight to go-luks2, which does its own borrowing. pkg/local and pkg/drbd
+// it to go-luks2, which does its own borrowing (through internal/luks.lentKey,
+// which passes the borrow on and keeps go-luks2 from writing the key's error). pkg/local and pkg/drbd
 // call the Manager and never see the key. The reason the enclave rather than a
 // wiped slice is the primitive is stated on internal/luks.KeyProvider: a []byte
 // cannot be taken back, because the collector may already have copied it.
@@ -152,9 +154,10 @@ var custodyBuildConfigs = []struct {
 //  1. Every borrow in a named place. ByteAccess.WithBytes may be called only
 //     from the functions in borrowWindows; anything else is a finding, and
 //     (*Manager).withKey in particular is not in the table, so the passphrase
-//     is not read out where it is lent. The tree has four sites today and the
+//     is not read out where it is lent. The tree has five sites today and the
 //     table says what each one does: the providers fill and clone enclaves with
-//     the method, and pkg/drbd's replication secret has its own read-out
+//     the method, internal/luks.lentKey forwards go-luks2's borrow without
+//     seeing the bytes, and pkg/drbd's replication secret has its own read-out
 //     window. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
