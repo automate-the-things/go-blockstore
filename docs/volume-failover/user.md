@@ -67,12 +67,17 @@ faster, but it also gives up sooner when the coordination service is slow.
    still running, both copies can change and diverge.
 2. Find out whether replication was working until the failure. If the link was already
    down, the remaining copy lacks the writes made since then.
-3. Promote the remaining node through your program. Do not force it.
-4. Check that the node reports primary, then mount the volume and start the
+3. On the remaining node, run `drbdadm status <volume>`. Its own `disk` must be
+   `UpToDate`. If it is not, stop: the copy is incomplete, and promotion is refused.
+4. Promote the remaining node through your program. Do not force it.
+5. Check that the node reports primary, then mount the volume and start the
    application.
 
 Nobody has tested here whether DRBD accepts this promotion while the other node is
 gone. Try it before you depend on it.
+
+You now have one copy of the data. Back up the files and check that you can read the backup.
+Then see [When a lost node comes back](../replicated-volumes/user.md#when-a-lost-node-comes-back).
 
 ## Troubleshooting
 

@@ -12,7 +12,7 @@ Check for replication with a type assertion:
 ```go
 if r, ok := p.(common.ReplicatedProvider); ok {
 	state, err := r.ReplicationState(ctx, vol.ID)
-	// ...
+	fmt.Println(state.Role, err)
 }
 ```
 
@@ -50,7 +50,7 @@ Defined at `pkg/common/types.go:131`.
 | `SizeBytes` | Usable bytes. Provider overhead is added on top |
 | `StorageClass` | Provider-specific class. Neither provider has any; a value returns `ErrUnsupported` |
 | `Replicas` | `0` means the provider's natural count: 1 for local, 2 for a replicated pair. Negative returns `ErrInvalidArgument`. A count the provider cannot serve returns `ErrUnsupported` |
-| `FSType` | Filesystem to create. Empty leaves a raw device |
+| `FSType` | Filesystem to create. Empty leaves a raw device. The `drbd` provider creates it at the first read-write mount |
 | `SourceSnapshotID` | Restores the new volume from this snapshot |
 | `Labels` | Caller metadata. The `drbd` provider reads `drbd.minor` and `drbd.port`, which must be given together, and refuses other `drbd.` labels. The local provider ignores labels |
 
@@ -69,6 +69,8 @@ Defined at `pkg/common/types.go:131`.
 | `ReplState` | `pkg/common/types.go:281` | `Conn`, `Role`, `Peer` |
 | `EventType` | `pkg/common/types.go:116` | `put`, `delete` |
 | `Event` | `pkg/common/types.go:293` | `Type`, `Key`, `Value`. `Value` is nil for a delete |
+
+Each value has a constant, such as `VolumeStateMounted`, `ReplRolePrimary`, `ReplStateSyncSource` or `EventTypePut`. Their definitions are in `pkg/common/types.go`.
 
 ### `Coordinator` and `Lease`
 
@@ -108,14 +110,14 @@ The registry is safe for concurrent use.
 
 - Sizes are usable bytes. A provider may round up and never returns less than was asked.
 - A restored volume is at least as large as the snapshot's usable size. A smaller request returns `ErrUnsupported`.
-- Caller strings are validated before any command runs.
+- Caller strings are validated before they are used. A malformed value is refused before any command runs.
 
 ### Resize
 
 - On an unencrypted local volume, ext2, ext3 and ext4 grow whether or not they are mounted.
 - XFS can grow only while mounted. On an unmounted volume the device grows, the filesystem does not, and the call succeeds. Repeat the call after mounting.
 - Encrypted and replicated volumes have further limits: see [local-volumes](../local-volumes/engineering.md#resize) and [replicated-volumes](../replicated-volumes/engineering.md#operations).
-- Repeating a resize finishes a filesystem grow that an earlier call left incomplete.
+- Repeating a resize finishes a filesystem grow that an earlier call left incomplete, except for XFS on an encrypted local volume.
 - A provider that cannot shrink returns `ErrUnsupported`.
 
 ## Error semantics
@@ -155,7 +157,7 @@ Match with `errors.Is`. Providers wrap these with detail.
 ### Add a provider
 
 1. Implement `VolumeProvider`, and `ReplicatedProvider` if it replicates.
-2. Write a constructor that takes `map[string]string` and rejects unknown keys.
+2. Write a constructor of type `factory.ProviderCreator`: `func(settings map[string]string) (common.VolumeProvider, error)`. It rejects unknown keys.
 3. Add a file to `pkg/factory` that calls `RegisterProvider` from `init`. Gate it with a build tag if it needs extra tooling. `pkg/factory/factory_drbd.go` is the model.
 
 ## Persistence

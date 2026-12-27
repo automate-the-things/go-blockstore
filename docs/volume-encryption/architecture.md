@@ -76,7 +76,7 @@ Only the LUKS2 header and the ciphertext are stored on the device.
 
 ## Known limits
 
-- **Linux only.** On other systems every operation returns `ErrUnsupported`.
+- **Linux only.** On other systems every encryption operation returns `ErrUnsupported`.
 - **A restored encrypted volume shares its source's master key** and passphrase, because the container is copied whole.
 - **An interrupted re-encryption by another tool** leaves more than one data segment. Such a container is refused.
 - **Custom key providers are outside the key-file containment check.** Only `luks_key_file` is checked, and only by the local provider.

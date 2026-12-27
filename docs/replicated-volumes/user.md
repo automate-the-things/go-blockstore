@@ -97,12 +97,109 @@ Unmount, demote and promote it again, then repeat the resize.
 Take it on the primary. The snapshot stays on that node only, and it is lost with
 that node. It is not a backup.
 
+### Back up a replicated volume
+
+The second node is not a backup. A deleted or damaged file is deleted or damaged on both
+nodes.
+
+1. On the primary, stop the application or make it stop writing.
+2. Copy the files from the mounted volume to a third machine. Check the result.
+3. Start the application again.
+
+If the application cannot stop for that long, plan a longer maintenance window. The library
+cannot attach a snapshot, and this guide has no tested way to copy files from a snapshot of
+a replicated volume.
+
+If the volume is encrypted, the copied files are **not**. Encrypt the backup yourself.
+
+Also keep these for **each node**, on another machine:
+
+| What | Where | Why |
+|---|---|---|
+| State records | `state_dir`, by default `/var/lib/go-blockstore/drbd` | Without its record, the library does not know the volume |
+| Resource files | `/etc/drbd.d/<volume>.res`, or your `config_dir` | DRBD needs them. They contain the replication secret |
+| Your program's configuration | Your program decides | Names, addresses and volume group |
+| The replication secret file | `replication_secret_file` | Needed to create volumes |
+| The passphrase file and the volume header | See [volume-encryption](../volume-encryption/user.md#back-up-the-passphrase-and-the-header) | Encrypted volumes only |
+| The volume group's layout | See [local-volumes](../local-volumes/user.md#back-up-a-volume) | Only for damaged LVM records |
+
+Copy the state records and resource files again after you create, grow or delete a volume.
+Keep their mode at `0600`.
+
+### Restore a replicated volume from a backup
+
+Use this when no good copy is left on either node.
+
+1. Run `sudo lvs` on both nodes. If the old volume still exists **on either node**, use a
+   new name for the new volume and keep the old one for now.
+2. Create the new volume on both nodes and follow the whole [first run](#first-run). Step 4
+   there overwrites a copy. Use the **new** volume's name in that command, never the old one.
+3. Copy the files from the backup into the mounted volume.
+4. Check the files, and check that both nodes report `uptodate`.
+
+### When a lost node comes back
+
+If the lost node was the primary, first
+[recover on the remaining node](../volume-failover/user.md#recover-when-the-active-node-has-died).
+
+**If the disk of the old node is intact,** attach the volume there and do not promote it. If
+the state is `standalone`, both copies may have changed; see
+[Troubleshooting](#troubleshooting).
+
+**If its disk is gone or was replaced, stop.** The remaining node holds your only copy:
+
+- Back up the files on the remaining node, and check that you can read the backup.
+- Keep the volume on the remaining node. Do not delete it or create it again.
+- Do not create the volume on the new or repaired node.
+- Do not run `drbdadm primary --force` on either node.
+
+This guide has no tested procedure to add a new second node. Until you have one that you
+have tested with data you can lose, run on the remaining node and back up more often.
+
+### Recover a lost state directory
+
+The records are gone, but the volumes and their data are not. The library reports the
+volumes as not found.
+
+**Do not create or delete any volume on this node until the records are back.** A new
+volume could take a number or port that an existing volume uses. A volume that is running
+can keep running.
+
+1. Find a copy of the records first: this node's backup, or the files on the other node. If
+   there is none, do not unmount anything. Go to the last paragraph of this section.
+2. If this node is the primary, stop the application and unmount the volume. If your program
+   cannot unmount it, use `sudo umount <target>`. Then stop your program on this node.
+3. Restore the records from this node's backup into `state_dir`. Set the owner to root,
+   the directory mode to `0700` and the file mode to `0600`.
+4. If a resource file is missing too, restore it to `config_dir` with mode `0600`.
+5. Compare each record with the system. `lv` and `vg` must match `sudo lvs`. `minor` and
+   `port` must match `/etc/drbd.d/<volume>.res`.
+6. Start your program and check the status of each volume. Do this before you create
+   anything.
+7. If a volume has grown since the backup, attach it and request the resize again. Use
+   `size_bytes` from the other node's record. Do not use the size from `lvs`: it is larger,
+   and a volume cannot shrink.
+
+If this node has no backup, copy the files from the other node. Both nodes store the same
+name, size, minor and port, and the resource file describes both nodes. This works only if
+both nodes use the same volume group name and the volume was created with the same values.
+Not tested with this library.
+
+If neither node has the files, the library has no way to rebuild them. Do not write a
+record by hand, and do not create a volume with the same name. If the volume is still
+mounted, copy its files now. Then
+[restore them into a new volume](#restore-a-replicated-volume-from-a-backup). The library cannot
+see which numbers the lost records used, so set the minor and port labels to values that no
+`.res` file on either node uses.
+
 ### Delete a volume
 
 Delete its snapshots, unmount and demote it, then delete it on both nodes. Deleting
 on one node leaves the other copy in place.
 
 ### Encrypt a volume
+
+Do this only for new volumes. The setting applies to every volume of the provider.
 
 Set `encrypted` to `true` and `luks_key_file` to the same key on both nodes. The
 replication secret does not encrypt anything; it only proves who the peer is. See
@@ -130,11 +227,14 @@ Backups of `/etc/drbd.d` contain the secret. Protect them like the secret itself
 | What you see | Cause | What to do |
 |---|---|---|
 | Startup refuses the configuration without a secret | Peers would not be authenticated | Set `replication_secret_file`. Set `allow_unauthenticated_peers` only on a link that nobody else can reach |
-| State stays `connecting` | The peer is down, the port is blocked, or minor, port or secret differ | Compare the two files in `/etc/drbd.d`, then check the firewall |
+| State stays `connecting` | The peer is down or `standalone`, the port is blocked, or minor, port or secret differ | Look at the state on the peer. If it is `standalone`, see the next row. Otherwise compare the two files in `/etc/drbd.d`, then check the firewall |
 | State is `standalone` | DRBD gave up the connection, for example after split-brain | Decide which copy to keep, then reconnect with DRBD's own tools |
-| State is `inconsistent` right after creation | The first synchronisation has not run | Run step 4 of the first run |
+| Volumes are reported as not found, but `sudo lvs` shows them | The files in `state_dir` are missing, or the setting points to another directory | Check the setting. Then see [Recover a lost state directory](#recover-a-lost-state-directory). Do not create the volumes again |
+| State is `inconsistent` right after creation | The first synchronisation has not run | If the volume is new on **both** nodes, run step 4 of the first run. If the other node already holds data in this volume, stop: do not run that step. Keep the good copy and back it up |
 | Mount fails with "not primary" | This node is the secondary | Promote it, or mount on the primary |
 | Demote fails | The volume is still mounted or in use | Unmount it and stop what uses it |
-| Create fails with "already exists" after an earlier failure | Parts of the first attempt remain | Delete the volume on this node, then create it again |
+| Create fails with "already exists" after an earlier failure | Parts of the first attempt remain, or the files in `state_dir` are missing | First check that the files in `state_dir` are there. If they are missing, stop and see [Recover a lost state directory](#recover-a-lost-state-directory). Otherwise run `lvs` on this node. If a logical volume with this name exists, make sure that it holds no data and is not used by anything else. Only then delete the volume on this node and create it again |
 | Delete is refused | Snapshots exist, or the node is primary | Delete the snapshots, or demote first |
 | Resize reports a stale mapping | The encrypted volume still has its old size | Unmount, demote, promote, then resize again |
+| Detach or delete fails with `replication role could not be determined` | DRBD did not report a role that the library knows | Run `drbdadm status <volume>`. Try again when it shows `Secondary` |
+| Create fails with `state record for "<volume>" is unreadable` | A file in `state_dir` is damaged, or belongs to another volume group | Restore the file, or use a separate `state_dir` for each volume group. Do not delete it while its volume exists |

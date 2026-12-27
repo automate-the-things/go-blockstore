@@ -99,7 +99,7 @@ Checks that can run before any mount exists belong to
   still sees nothing.
 - The key-file check covers a key file named in the settings. A key from an injected
   provider cannot be checked.
-- The library contains no implementation of the oracle. Without one, every mapping made
-  since the last boot of this node is reported as `live`, even if its user is gone.
+- The library contains no implementation of the oracle. Without one, every mapping
+  that this node has tagged since its last boot is reported as `live`, even if its user is gone.
 - If the mount table cannot be read, a refused mount cannot be undone and stays in
   place. The error says so.

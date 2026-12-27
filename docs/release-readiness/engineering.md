@@ -18,9 +18,12 @@ A pull request to `main` and a push to `main` run these jobs
 | Build | The build with the `drbd` tag, then the build and `go vet` without it |
 | Security | `gosec`, `govulncheck`, `go mod verify` |
 | Test | Unit tests with the `drbd` tag and the race detector, and 90% coverage |
+| CI Gate | Fails unless the four jobs above all succeeded. A skipped job counts as a failure |
 
 A nightly workflow (`.github/workflows/nightly.yml`) runs the unit tests in FIPS mode,
-without the `drbd` tag, and a Trivy scan.
+without the `drbd` tag, and a Trivy scan. A CodeQL scan (`.github/workflows/codeql.yml`)
+runs on a push to `main`, on each merge queue entry and once a week. It is skipped unless the repository variable
+`CODEQL_ADVANCED` is `true`.
 
 CI runs none of the [suites that need a real host](#suites-that-need-a-real-host). A
 green CI run says nothing about them.
@@ -74,6 +77,7 @@ A new scanner needs planted violations in `internal/guards/testdata/dirty` and a
 ## Suites that need a real host
 
 An operator runs these suites by hand. Neither CI nor `make ci` runs them.
+[Integration coverage](../../test/integration/COVERAGE.md) lists what they check.
 
 | Target | Build tags | Needs |
 |---|---|---|
@@ -83,7 +87,7 @@ An operator runs these suites by hand. Neither CI nor `make ci` runs them.
 | `make test-kernel-mountinfo` | `kernel_mountinfo` | Unprivileged user and mount namespaces. See [mount guards](../mount-guards/engineering.md#test-strategy) |
 | `make test-kernel-keypath` | `kernel_keypath` | Unprivileged user and mount namespaces. See [mount guards](../mount-guards/engineering.md#test-strategy) |
 | `make test-kernel-dm` | `kernel_dm` | A readable `/dev/mapper/control`. See [mount guards](../mount-guards/engineering.md#test-strategy) |
-| `make preflight-matrix` | None | Docker and `/dev/mapper/control`. See [the preflight matrix](../privilege-preflight/engineering.md#the-preflight-matrix) |
+| `make preflight-matrix` | None | Docker, Go and `/dev/mapper/control`. See [the preflight matrix](../privilege-preflight/engineering.md#the-preflight-matrix) |
 
 - **The three `integration-test-*` targets in this table create and destroy real storage
   on the host.** The `ALLOW_DESTRUCTIVE` variable confirms that you accept this. Use

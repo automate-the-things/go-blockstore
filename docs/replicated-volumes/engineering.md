@@ -29,6 +29,15 @@ counts as not set.
 The provider implements `common.ReplicatedProvider`. `Config` returns a copy of
 the parsed configuration.
 
+`Mounter`, `MountTable`, `MountPropagationReader` and `BlockDevices` are the same interfaces as in [local volumes](../local-volumes/engineering.md#replaceable-parts). `CommandRunner` differs: `Run(ctx, name string, args ...string) ([]byte, error)`. It has no standard input. Return a failed command as `*CommandError` with the exit code, because some exit codes are read as answers. The code is `-1` if the program did not start or was killed.
+
+| Name | Values or use |
+|---|---|
+| `LabelMinor`, `LabelPort` | The labels `drbd.minor` and `drbd.port` |
+| `PreflightMode` | `PreflightConfigured` (default), `PreflightAll`, `PreflightOff` |
+| `MountPropagationPolicy` | `MountPropagationUnchecked` (default), `MountPropagationShared` |
+| `Setting...` constants | One per settings key (`pkg/drbd/config.go:32`) |
+
 ## Configuration
 
 Unknown keys fail with `common.ErrInvalidArgument`. Booleans accept only `true`
@@ -48,7 +57,7 @@ and `false`; empty means `false`. The parser is `ParseConfig` in
 | `minor_base` | `0` | 0 to 1048575 |
 | `port_base` | `7789` | 1 to 65535 |
 | `snapshot_size_percent` | `20` | 1 to 100, of the origin's size |
-| `replication_secret_file` | none | See [Replication secret](#replication-secret) |
+| `replication_secret_file` | none | Absolute, clean path. See [Replication secret](#replication-secret) |
 | `allow_unauthenticated_peers` | `false` | Refused together with `replication_secret_file` |
 | `encrypted` | `false` | Needs `luks_key_file` or `WithKeyProvider` |
 | `luks_key_file` | none | Absolute, clean path. Must differ from `replication_secret_file`. All bytes count, including a trailing newline |
@@ -76,6 +85,15 @@ no call that rewrites the file. Changing the source therefore affects new volume
 only; [user.md](user.md#change-the-replication-secret) has the procedure for
 existing ones.
 
+### Write a secret provider
+
+`SecretProvider` is `func(ctx context.Context, resource string) (enclave.ByteAccess, error)`. Pass it with `WithSecretProvider`. `FileSecretProvider(path)` is the built-in one.
+
+- It is called with the volume name each time a resource file is written.
+- Both nodes must return the same secret for the same volume. The library cannot check this from one node.
+- Return a new enclave on every call. The library destroys the one it receives. A nil enclave is refused.
+- Return 1 to 64 printable ASCII characters, without spaces, quotes or backslashes. One newline at the end is removed.
+
 ## Generated resource
 
 The template is `pkg/drbd/resource.go:37`. It sets protocol C, `crc32c` for
@@ -83,6 +101,8 @@ The template is `pkg/drbd/resource.go:37`. It sets protocol C, `crc32c` for
 internal metadata. It sets no `fencing` policy and no quorum option. With
 `allow_unauthenticated_peers` the file carries a comment saying that there is no
 peer authentication.
+
+`crc32c` detects corruption on the link. It does not identify the peer. The shared secret does.
 
 ## Invariants
 
@@ -95,6 +115,8 @@ peer authentication.
 4. An encrypted container is created only on an empty device. Any other signature
    is refused.
 5. `Promote` never forces.
+   The only `drbdadm` command that runs with `--force` is `create-md`. It skips the overwrite
+   prompt on a backing volume that the provider has just created.
 6. No operation touches the peer's half.
 
 All operations that change state share one mutex per `Provider`. It protects one
@@ -116,6 +138,11 @@ same `state_dir`. `Status`, `ReplicationState` and `ListSnapshots` take no lock.
 | `Snapshot` | Primary only. LVM copy-on-write, crash-consistent, local to the node. |
 | `Delete` | Refused with snapshots present, on a Primary, or when the role is unknown. This node only. |
 
+**Snapshot.** On a Secondary, no filesystem orders the writes that reach the backing volume. A
+snapshot there could hold a state that no filesystem ever had, so it is refused. On the Primary, a
+snapshot holds what a power cut would leave. The caller quiesces the application first if it needs
+more than that.
+
 **Minor and port.** Without labels, `Provision` picks the lowest minor and port
 free in the local `state_dir`. Two nodes with different histories can pick
 different numbers. Pass the labels `drbd.minor` and `drbd.port`, always together,
@@ -129,10 +156,11 @@ what it kept. The next `Provision` then returns `common.ErrAlreadyExists` until
 **Size.** The backing volume is larger than the request: DRBD metadata, plus
 16 MiB for the LUKS2 header when encrypted. DRBD keeps the device at the smaller
 of the two backing volumes. A resize therefore takes effect when the second node
-has been resized. Resize the Secondary first. If the Primary goes first, nothing grows
-there, but its record already shows the new size.
+has been resized. Resize the Secondary first. If the Primary goes first, its backing volume
+grows but its device and filesystem do not, and its record already shows the new
+size. Repeat the `Resize` there after the Secondary.
 
-An encrypted volume that is open on the Primary always ends the second step with
+If the volume is encrypted and open on the Primary, and its device grew, the second step ends with
 `ErrMappingStale`: the device has grown, the open container has not. Unmount, `Demote`,
 `Promote` and repeat the `Resize`.
 
@@ -144,6 +172,14 @@ filesystem on a Secondary), the grow is recorded as pending and completed at the
 leave `FSType` empty and cannot be smaller than the snapshot. The snapshot must be on
 the same node. The peer has no such snapshot and cannot restore from it. How to build
 the peer's copy is not defined or tested.
+
+**Mount flags.** Allowed: `acl`, `async`, `barrier`, `data=journal`, `data=ordered`,
+`data=writeback`, `discard`, `errors=continue`, `errors=panic`, `errors=remount-ro`,
+`lazytime`, `noacl`, `noatime`, `nobarrier`, `nodev`, `nodiratime`, `nodiscard`,
+`noexec`, `nolazytime`, `noquota`, `nosuid`, `nouser_xattr`, `nouuid`, `relatime`,
+`strictatime`, `sync`, `user_xattr`. Any other flag, including `ro` and `rw`, returns
+`common.ErrInvalidArgument`. Use `MountOptions.ReadOnly` for a read-only mount.
+`nouuid` lets a restored XFS volume mount beside its source.
 
 **Names.** `^[a-z0-9][a-z0-9_-]{0,47}$`. Refused: `all`, digits only, the prefix
 `minor-`, and names LVM reserves (`pkg/drbd/validate.go:29`).
@@ -176,17 +212,17 @@ diskless.
 | Error | When |
 |---|---|
 | `ErrPrimary` | `Detach` or `Delete` on a Primary |
-| `ErrRoleUnknown` | The role could not be determined. Fails closed: the operation is refused |
+| `ErrRoleUnknown` | `Detach` or `Delete` when the role could not be determined. Fails closed: the operation is refused |
 | `ErrNotUnlocked` | `Mount` while the container is closed |
 | `ErrMappingStale` | The open container is smaller than the device, for example after a resize |
 | `common.ErrNotPrimary` | `Mount` or `Snapshot` on a Secondary, or `Snapshot` while the resource is down |
 | `common.ErrNotAttached` | `Mount` or `Resize` while the resource is down |
-| `common.ErrNotFound` | An unknown volume, or an incomplete one in any call except `Delete` |
+| `common.ErrNotFound` | An unknown volume, or an incomplete one in any call except `Delete` and `Provision` |
 | `common.ErrSnapshotNotFound` | An unknown snapshot, or one this provider did not take |
 | `common.ErrHasSnapshots` | `Delete` with snapshots present |
-| `common.ErrUnsupported` | Attach to the peer, shrink, a replica count other than 0 or 2, a storage class |
-| `common.ErrAlreadyExists` | The volume exists, or an incomplete one was left behind |
-| `common.ErrInvalidArgument` | A bad name, setting, label or signature |
+| `common.ErrUnsupported` | Attach to or detach from the peer, shrink, a restore smaller than the snapshot, a positive replica count other than 2, a storage class |
+| `common.ErrAlreadyExists` | The volume exists, an incomplete one was left behind, or the snapshot name is taken |
+| `common.ErrInvalidArgument` | A bad name, setting, label or signature, or a negative replica count |
 
 A failed command returns a `CommandError` with at most 4096 bytes of its error
 output (`pkg/drbd/exec.go`).
@@ -202,6 +238,18 @@ Both are written to a temporary file, synced and renamed. `New` creates missing
 directories: `config_dir` with `0750`, `state_dir` with `0700`. A record that
 belongs to another volume group is refused.
 
+### Compatibility
+
+The record is JSON without a version number. An unknown field is ignored, and a missing field means "nothing pending".
+
+- **Upgrade:** records from earlier releases are read as they are. Nothing has to be converted.
+- **Downgrade below 0.4.0-alpha:** the older release does not know `fs_grow_pending`, and drops it when it writes the record. A filesystem that was still waiting to grow then stays small. Before you downgrade, mount each volume whose grow is still pending (see **Grow** above), on this node as primary.
+- **An unreadable record blocks new volumes.** The library cannot tell which minor and port it holds, so `Provision` fails and names the record. Files in `state_dir` that do not end in `.json` are ignored.
+- **The record is local.** DRBD does not copy it to the peer. Each node has its own record and its own `.res` file.
+- **`encrypted` cannot be turned on for existing data.** `Promote` formats a container only on an empty device. It refuses a device that holds anything else.
+
+No run with a different release on each node is recorded.
+
 ## Test strategy
 
 | Target | Covers | Needs |
@@ -212,9 +260,24 @@ belongs to another volume group is refused.
 `make test` compiles this package, because `TAGS` in the `Makefile` defaults to `drbd`.
 `make test TAGS=` and a plain `go test ./...` leave it out.
 
-No run of the integration suite on a real pair is recorded. It reads variables that
-start with `GO_BLOCKSTORE_DRBD_` and destroys data (`pkg/drbd/integration_test.go`). It
-needs `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1`.
+No run of the integration suite on a real pair is recorded. The suite destroys data.
+
+The suite needs root and reads these variables (`pkg/drbd/integration_test.go`). A missing required value fails the run; it does not skip.
+
+| Variable | Provider setting | Required |
+|---|---|---|
+| `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE` | None. Must be `1` | yes |
+| `GO_BLOCKSTORE_DRBD_VG` | `volume_group` | yes |
+| `GO_BLOCKSTORE_DRBD_NODE_ADDRESS` | `node_address` | yes |
+| `GO_BLOCKSTORE_DRBD_PEER` | `peer_node` | yes |
+| `GO_BLOCKSTORE_DRBD_PEER_ADDRESS` | `peer_address` | yes |
+| `GO_BLOCKSTORE_DRBD_SECRET_FILE` | `replication_secret_file`. The same secret on both nodes | yes |
+| `GO_BLOCKSTORE_DRBD_NODE` | `node_name` | no |
+| `GO_BLOCKSTORE_DRBD_CONFIG_DIR` | `config_dir` | no |
+| `GO_BLOCKSTORE_DRBD_STATE_DIR` | `state_dir` | no |
+
+It creates and deletes volumes whose names start with `gobs-integration`. It works on one node only and does not create the volume on the peer. The lifecycle test needs it there: first create `gobs-integration` on the peer with the same size, minor and port. The test overwrites the peer's copy.
+
 Until a run is recorded, these points are assumptions:
 
 - `drbdadm up` can be repeated on a resource that is already up.

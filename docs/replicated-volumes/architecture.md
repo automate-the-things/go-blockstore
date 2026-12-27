@@ -42,6 +42,7 @@ node runs its own provider and manages only its own half.
 | Forced promotion inside the library | Forcing discards the peer's data when the local copy is behind. That is an operator decision, so `Promote` never forces. |
 | Automatic first synchronisation | The library cannot know which side holds the data to keep. The operator names the source once. |
 | A channel between the two providers | It would need its own authentication and failure handling. The caller already reaches both nodes and passes the same request to each. |
+| LINSTOR | It places volumes across a changing pool of nodes. A fixed pair needs no placement, and it would add a controller daemon, an agent on each node and a database. |
 
 ## Component boundaries
 

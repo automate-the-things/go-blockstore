@@ -31,7 +31,7 @@ go func() { errs <- ctrl.Manage(ctx, volumeID) }()
 
 ## Configuration
 
-An invalid value fails with `common.ErrInvalidArgument`.
+An invalid value fails with `common.ErrInvalidArgument`. A duration of zero or less becomes the default.
 
 | Field | Default | Rule |
 |---|---|---|
@@ -40,12 +40,14 @@ An invalid value fails with `common.ErrInvalidArgument`.
 | `RenewInterval` | `LeaseTTL` / 3 | At most `LeaseTTL` / 3 |
 | `RetryInterval` | `RenewInterval` | Pause between attempts |
 | `PromoteGuard` | `RenewInterval` | Lease time that must remain before a promotion. Less than `LeaseTTL` |
-| `ActionTimeout` | 30 s | Budget for a demotion after a lost lease or at shutdown, and for releasing the lease. A promotion is bounded only by the lease |
+| `ActionTimeout` | 30 s | Budget for a demotion after a lost lease or at shutdown, and for releasing the lease. A promotion is bounded by the lease and the `Manage` context |
 | `ReleaseAttempts` | 3 | A value below 1 becomes 3 |
 | `KeyPrefix` | `blockstore/ha/primary/` | The volume ID is appended |
-| `Observer` | none | Called on every change |
+| `Observer` | none | Called when the phase, `Primary` or the error text changes |
 | `Logger` | discards | A `*slog.Logger` |
 | `Clock` | `SystemClock{}` | Replaced in tests |
+
+`Clock` has two methods: `Now() time.Time` and `After(d time.Duration) <-chan time.Time`. The other defaults are the constants `DefaultActionTimeout`, `DefaultReleaseAttempts` and `DefaultKeyPrefix`. `Config.Validate` applies the rules above; `New` fills in the defaults and then calls it.
 
 After the primary's node dies, the peer holds the lease within `LeaseTTL` plus one
 `RetryInterval`, but it does not promote. Its state is `connecting`, and only
@@ -64,19 +66,25 @@ itself, the peer promotes within the same time, plus the promotion itself.
 Both times assume that the coordinator expires leases on time. Coordinators count
 whole seconds, so a fractional `LeaseTTL` is rounded up.
 
+The wait before a renewal is `RenewInterval` or half of the remaining lease, whichever is shorter.
+It is at least 20 ms and never passes the deadline. After a failed renewal the next attempt
+therefore comes sooner as the deadline gets closer.
+
 ## States
 
 | Phase | Meaning |
 |---|---|
 | `idle` | Not started yet |
-| `campaigning` | Waiting for the lease, or for a copy that can be promoted |
+| `campaigning` | Waiting for the lease |
 | `leading` | Holds the lease |
-| `fenced` | Lost the lease; demoting |
+| `fenced` | Lost the lease, or stopped during a promotion; demoting |
 | `stopped` | `Manage` is returning. The Observer sees it; `Status` then returns `ErrNotManaged` |
+
+The phases are the constants `PhaseIdle`, `PhaseCampaigning`, `PhaseLeading`, `PhaseFenced` and `PhaseStopped`.
 
 `Status` carries `VolumeID`, `NodeID`, `Phase`, `LeaseKey`, `Epoch`, `Primary`,
 `Repl`, `LeaseDeadline`, `Err` and `UpdatedAt`. `Epoch` counts how often this
-controller acquired the lease.
+`Manage` call acquired the lease.
 
 **Act on `Status.Primary`, not on the phase.** A node can be `leading` without
 being primary, for example while it waits to be promotable.
@@ -93,6 +101,11 @@ being primary, for example while it waits to be promotable.
 `ErrNotServiceable` withdraws the announcement but does not demote. The node stays
 DRBD primary until the lease ends or an operator acts.
 
+The two columns differ on purpose. A promotion brings a copy into service, so its rule is narrow.
+An existing primary is already in use. A primary whose peer died reads `connecting`, so a refusal
+there would withdraw the last working copy. `sync-source` is not promoted because it says only that
+the peer is behind. It does not say whether the local disk is current.
+
 A read of the replication state that fails keeps the last announcement
 (`pkg/ha/volume.go:155`). One failed read is not evidence that the data is bad.
 
@@ -106,17 +119,24 @@ A read of the replication state that fails keeps the last announcement
    Fencing follows the lease's `Done` channel.
 4. The lease is released only after a successful demotion. Otherwise it expires.
 5. A failed renewal alone does not fence. The end of the lease does.
+6. Provider calls made while leading are cancelled when the lease ends. A promotion that completes
+   after that is void and is not announced.
+7. `PromoteGuard` is checked before the state read and again immediately before `Promote`.
+8. If the lease ends and `Manage` is cancelled at the same time, the status records a fence.
 
 ## Shutdown
 
-Cancel the context and wait for `Manage` to return. The controller keeps renewing
+Cancel the context and wait for `Manage` to return. A controller without the lease only
+stops; a node that is still primary stays primary. A controller with the lease keeps renewing
 the lease while it demotes, and then releases it. This can take up to
 `ActionTimeout`. Unmount before cancelling, because a mounted volume cannot be
 demoted. Do not wait for the Observer to tell you: in a clean shutdown `Primary`
 becomes false only after the demotion has returned.
 
 `Manage` returns nil after a clean stop. It returns an error only for an invalid
-volume ID or `ErrAlreadyManaged`. All other failures appear in the status.
+volume ID or `ErrAlreadyManaged`. All other failures appear in the status. The last one
+reaches only the Observer and the log, because `Status` then returns `ErrNotManaged`. A volume ID
+is invalid if it is empty or contains `/` or a control character.
 
 ## Observer
 
@@ -141,11 +161,13 @@ the error text changes.
 | `ErrFenced` | The lease ended |
 | `ErrRoleNotYielded` | The demotion after a lost lease failed. **The node may still be primary** |
 
-Everything fails closed except the last row, which the library cannot fix. Alert on:
+No error in this table proves that the node is secondary. Check the role with DRBD's own
+tools. Alert on:
 
 - `ErrRoleNotYielded`.
 - Phase `stopped` with a non-nil `Err`. A demotion that fails during a shutdown is
-  reported this way, without `ErrRoleNotYielded`.
+  reported this way. It carries `ErrRoleNotYielded` only if the lease also ended
+  before the demotion returned.
 
 The controller does not retry the demotion. The error is cleared when this controller
 acquires the lease again, not when the node is demoted. An operator must unmount and

@@ -16,6 +16,10 @@ Package `pkg/preflight`. The shape and its reasons are in
 | `Checker.Check`, `Checker.Capabilities` | Run the probes; list the registered capabilities |
 | `CapabilityError` | One failed capability: `Capability`, `Cause`, `Probe`, `Err` and `Remedy()` |
 
+A `Probe` is `func(ctx context.Context) error`. It returns nil when the capability is available, and a `*CapabilityError` when it is not. It must try the real operation and remove anything it creates.
+
+Each capability is a constant: `CapabilityDeviceMapper`, `CapabilityMount`, `CapabilityKernelKeyring`, `CapabilityNetAdmin`, `CapabilityDRBDControl` and `CapabilityMountPropagation`. Each cause is a constant too, named like its [sentinel](#causes) with `Cause` in place of `Err`: `CauseDeviceMissing` goes with `ErrDeviceMissing`.
+
 ```go
 err := preflight.Check(ctx,
     preflight.CapabilityDeviceMapper,
@@ -27,7 +31,7 @@ err := preflight.Check(ctx,
 
 | Name | Probe | Needs |
 |---|---|---|
-| `device-mapper` | Opens `/dev/mapper/control` and asks for the version | The device, `CAP_SYS_ADMIN` |
+| `device-mapper` | Opens `/dev/mapper/control` and asks for the version | The device and permission to open it, `CAP_SYS_ADMIN`, `ioctl` in seccomp |
 | `mount` | Tries a remount of a temporary directory that is not a mount. `EINVAL` is the pass | `CAP_SYS_ADMIN`, seccomp, a security profile that allows it |
 | `kernel-keyring` | Exercises the keyring calls through go-luks2 | `add_key`, `keyctl`, `request_key` in seccomp |
 | `net-admin` | A privileged ethtool read on `lo` | `CAP_NET_ADMIN` |
@@ -113,6 +117,8 @@ Everything fails closed.
 - An empty list returns `ErrNoCapabilities`. A capability without a probe returns an
   `UnknownCapabilityError`. Both match `ErrUnavailable`.
 - An error that a probe does not recognise becomes `indeterminate`.
+- A device-mapper or mount probe that passes but cannot clean up after itself is `indeterminate`,
+  not a pass.
 - A provider whose preflight fails is not returned.
 
 ## Invariants
@@ -120,7 +126,8 @@ Everything fails closed.
 1. No probe leaves anything behind. Some create a temporary file or directory, or a
    throwaway key, and remove it again. The mount probe never creates a mount.
 2. A capability that was not probed is never reported as passed.
-3. A remedy never recommends `--privileged`.
+3. A remedy never recommends `--privileged`. The remedy for `mount-not-propagated` names
+   `privileged: true`, because Kubernetes demands it for `Bidirectional`.
 
 ## Persistence
 
@@ -131,7 +138,7 @@ None.
 | Target | Covers | Needs |
 |---|---|---|
 | `make test` | Classification, against injected probes and errnos | Nothing |
-| `make preflight-matrix` | The real probes in real containers | A container runtime, `/dev/mapper/control` |
+| `make preflight-matrix` | The real probes in real containers | Docker, Go and `/dev/mapper/control` |
 
 `make ci` does not include the matrix. `PREFLIGHT_MATRIX_IMAGE` replaces the default
 image `alpine:3`.

@@ -22,6 +22,41 @@
 - Return an error when the key is unavailable. The operation then fails and the volume stays closed.
 - Never keep the passphrase in a Go string. Strings cannot be erased.
 
+- **Use locked memory from go-enclave.** Build the enclave with `enclave.NewMemory`, `enclave.NewMemoryCopy` or `enclave.NewMemorySized`. Any other kind of enclave is refused with `luks2.ErrNotLockedMemory`.
+- Return 8 to 512 bytes. A nil, empty or destroyed enclave is refused.
+- Do not add a newline. Every byte counts.
+
+This provider reads the passphrase straight into locked memory. `open` is your own function. It returns a reader and the exact length of the passphrase.
+
+```go
+func keysFrom(open func(ctx context.Context, volID string) (io.ReadCloser, int, error)) local.KeyProvider {
+	return func(ctx context.Context, volID string) (enclave.ByteAccess, error) {
+		r, size, err := open(ctx, volID)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+
+		if size < 8 || size > 512 {
+			return nil, fmt.Errorf("passphrase for %q is %d bytes, want 8 to 512", volID, size)
+		}
+		enc, err := enclave.NewMemorySized(size)
+		if err != nil {
+			return nil, err
+		}
+		if err := enc.WithBytes(func(buf []byte) error {
+			_, err := io.ReadFull(r, buf)
+			return err
+		}); err != nil {
+			return nil, errors.Join(err, enc.Destroy())
+		}
+		return enc, nil
+	}
+}
+```
+
+Import go-enclave as `enclave "github.com/jeremyhahn/go-enclave"`.
+
 ### Built-in providers
 
 `FileKeyProvider` (`internal/luks/key.go:77`):
@@ -32,7 +67,7 @@
 
 `StaticKeyProvider` (`internal/luks/key.go:141`):
 
-- Takes ownership of the enclave given to it, which must be live.
+- Takes ownership of the enclave given to it. Returns `(KeyProvider, error)`, with an error if the enclave is nil or no longer live.
 
 ## Configuration
 
@@ -48,7 +83,7 @@
 
 ## Container format
 
-Pinned in `internal/luks/manager.go:45` onwards, except the sector size in `internal/luks/native_linux.go:60`.
+Pinned in `internal/luks/manager.go:45` onwards, except the sector size (`internal/luks/native_linux.go:60`) and the calibration target (`internal/luks/native_linux.go:63`).
 
 | Parameter | Value |
 |---|---|
@@ -76,7 +111,7 @@ A mapping belongs to a volume only if its backing device has the volume's major 
 | Event | Local | Replicated |
 |---|---|---|
 | Format | Provision | First promotion, only if the device has no signature |
-| Open | Attach | Promote |
+| Open | Attach. Also, for the length of the call: Provision, a restore that encrypts a plaintext snapshot, and Resize of a detached volume | Promote |
 | Close | Detach, Delete | Demote, and before Detach and Delete |
 | Unlock fails | Attach fails and deactivates what it activated | Promote fails and demotes again if this call promoted |
 
@@ -93,9 +128,11 @@ A mapping belongs to a volume only if its backing device has the volume's major 
 For the local provider:
 
 - An encrypted snapshot is copied with its header. The copy has the same UUID, master key and passphrase as its source.
+  It is not formatted again. A new master key would make the copied data unreadable.
 - The key provider is asked for the new volume's ID, and that key is tested against the snapshot before anything is created. A mismatch returns `ErrInvalidArgument`.
 - A provider that keys by volume ID must therefore return the source's passphrase for the new ID.
 - A plaintext snapshot restored with encryption on gets a new container and its own master key.
+  The data is copied through the opened mapping, so no plaintext is written to the new volume.
 
 ## Key changes
 
@@ -110,6 +147,7 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 | `ErrNotUnlocked` (`pkg/drbd/luks.go:123`) | The replicated volume's container is closed. Promote first |
 | No sentinel. Text built by `LockedMemoryError` (`internal/luks/key.go:176`) | Locked memory could not be allocated. The text names `RLIMIT_MEMLOCK` and how to raise it |
 | `ErrUnsupported` | Not running on Linux |
+| `luks2.ErrNotLockedMemory` (go-luks2) | The key is not in go-enclave locked memory. Build it with one of the constructors under [Write a key provider](#write-a-key-provider) |
 
 ## Invariants
 
@@ -125,7 +163,7 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 1. Enclave contents are read only in named functions.
 2. Formatting, opening and key testing on the backend are called only from `internal/luks`.
 3. A byte-slice parameter named `key` or `passphrase` may only be passed on as a call argument. It may not be stored or copied.
-4. No exported function or method has a parameter or named result that carries key material as a string or byte slice.
+4. No exported function or method has a parameter or named result that carries key material as a string or byte slice. A string named only `key` is allowed, because it is a lookup key.
 
 If any code reads an enclave, `FileKeyProvider` must exist and read one exactly once. Otherwise the scan fails, so the check cannot pass without examining anything.
 
@@ -134,6 +172,11 @@ It examines the Linux and Windows builds with the `drbd` tag. It does not examin
 ## Persistence
 
 The container header is on the volume itself. The local provider also records the header size in the LVM tag `blockstore.luks-header=<bytes>`, so a detached volume can report its usable size. No key material is written.
+
+### Compatibility
+
+- Containers made by earlier releases open, and so do containers that `cryptsetup` formatted, if the passphrase is 8 to 512 bytes long.
+- **Before 0.4.0-alpha that limit was not enforced.** A volume with a shorter or longer passphrase does not open with a later release. Before you upgrade, copy its data to a volume with a passphrase inside the limit.
 
 ## Test strategy
 

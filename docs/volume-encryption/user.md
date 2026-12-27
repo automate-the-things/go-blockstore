@@ -11,7 +11,7 @@ This guide is for whoever configures encryption in a program that uses this libr
 - A locked-memory limit high enough to hold keys.
 - Somewhere safe to back up the passphrase. **If you lose it, the data is gone.**
 
-`cryptsetup` is not required.
+`cryptsetup` is not required for normal use. You need it to back up or restore a header.
 
 ## First run
 
@@ -19,8 +19,11 @@ This guide is for whoever configures encryption in a program that uses this libr
 
    ```sh
    sudo install -d -m 0700 <install-dir>/keys
-   sudo sh -c 'umask 077; openssl rand -hex 32 | tr -d "\n" > <install-dir>/keys/volumes.key'
+   sudo sh -c 'set -C; umask 077; openssl rand -hex 32 | tr -d "\n" > <install-dir>/keys/volumes.key'
    ```
+
+   `set -C` makes the command fail if the file exists. Never replace a passphrase file that is
+   in use: volumes made with it no longer open.
 
    The passphrase must be 8 to 512 bytes. Every byte in the file counts, including a newline.
 
@@ -71,11 +74,66 @@ One key file opens all volumes with the same passphrase, so the old and new volu
 
 A snapshot restore does not change the passphrase of an encrypted volume. The copy keeps the original's.
 
+### Back up the passphrase and the header
+
+You need both to open an encrypted volume:
+
+- **The passphrase.** Store it on another machine or offline. Test that the copy is
+  identical, byte for byte.
+- **The header.** This is the first 16 MiB of the volume. It holds the encrypted key for
+  the data. If the header is damaged and you have no copy, the passphrase is useless.
+
+The library does not back up the header. Use `cryptsetup`, which only reads the volume
+here. Attach a local volume first. For a replicated volume, do this on the primary, and
+take the `minor` number from `<volume>.json` in `state_dir`.
+Not tested with this library:
+
+```sh
+# local volume
+sudo cryptsetup luksHeaderBackup /dev/vg0/<volume> --header-backup-file <backup-dir>/<volume>.header
+# replicated volume
+sudo cryptsetup luksHeaderBackup /dev/drbd<minor> --header-backup-file <backup-dir>/<volume>.header
+```
+
+Back up the header once for each volume: after you create a local volume, or after the first
+promotion of a replicated one. You do not need a new copy when the volume grows. If you
+delete a volume and create it again, the old header file does not fit the new volume.
+
+Store the header and the passphrase in different places. Anyone who has both and can read
+the disk can read the data.
+
+A header backup contains none of your data. You still need a backup of the files, for
+[local](../local-volumes/user.md#back-up-a-volume) or
+[replicated](../replicated-volumes/user.md#back-up-a-replicated-volume) volumes.
+
+### Recover from a lost passphrase
+
+**If every copy of the passphrase is gone, the data cannot be recovered.** A header
+backup does not help, because it needs the same passphrase. The library has no second
+passphrase and no recovery key.
+
+Before you give up:
+
+1. If the volume is still open and mounted, **do not unmount it, and do not restart the
+   machine**. Copy the files to a safe place now. This is your last chance.
+2. Look for another copy: the other node of a replicated volume, your backups, or another
+   machine that uses the same key file.
+3. If the key file was only edited, the old content may be in a backup. See
+   [Troubleshooting](#troubleshooting).
+
+Then create a new encrypted volume with a new passphrase and restore the files from a
+backup. One program normally uses one key file for all its volumes, so read
+[Change the passphrase](#change-the-passphrase) first. Do not overwrite a key file that
+still opens other volumes.
+
 ### Retire a disk
 
 First check that no volume you still need uses the same passphrase. One key file normally opens every volume of a program, the other node's copy of a replicated volume, and volumes restored from an encrypted snapshot. Move those to another passphrase first.
 
 Then detach the volumes and destroy every copy of the passphrase, including backups. Data on volumes that were encrypted from the start cannot then be read.
+
+Destroy the header backups as well. With an old header and its passphrase, the data can be
+read again.
 
 ## Troubleshooting
 

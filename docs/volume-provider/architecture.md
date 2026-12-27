@@ -48,14 +48,14 @@ flowchart LR
 
 A volume moves through its states in this order:
 
-1. `Provision` creates it. It is `available`.
+1. `Provision` creates it. A local volume is then `available`. A replicated volume is already `attached`, because provisioning brings its resource up.
 2. `Attach` exposes a block device on a node. It is `attached`.
-3. `Mount` puts its filesystem at a target path. It is `mounted`.
-4. `Unmount`, `Detach` and `Delete` reverse those steps.
+3. `Mount` puts its filesystem at a target path. It is `mounted`. A replicated volume needs `Promote` first.
+4. `Unmount`, `Detach` and `Delete` reverse those steps. A replicated volume needs `Demote` before `Detach`.
 
 ## Trust boundaries
 
-- **Caller strings are hostile.** Volume names, snapshot names, mount targets and mount flags can come from an end user. A provider checks each against an allowlist, passes it as a separate argument and never through a shell. A rejected value returns `ErrInvalidArgument` before any command runs.
+- **Caller strings are hostile.** Volume names, snapshot names, mount targets and mount flags can come from an end user. A provider checks each before use, passes it as a separate argument and never through a shell. A malformed value returns `ErrInvalidArgument` before any command runs. A mount target that contains a symbolic link is refused before anything is formatted or mounted.
 - **Settings are not a place for secrets.** Configuration maps get logged and copied. Settings carry the path of a key file, never a key.
 - **The registry is process-wide.** Any package linked into the binary can register a name.
 

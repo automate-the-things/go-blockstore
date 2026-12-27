@@ -26,7 +26,10 @@ imported.
 | none | `Options.LivenessOracle` | An implementation | none |
 
 The oracle cannot be set through settings, and therefore not through the factory. Use
-`local.New`. The key-file check has no switch.
+`local.New`. The key-file check has no switch. It runs only for a provider built from
+settings with `luks_key_file` (`local.NewFromSettings` or the factory). A provider built
+with `local.New` has no key-file check, even with `FileKeyProvider`, so the check cannot
+be combined with an oracle.
 
 ## Mount propagation
 
@@ -56,7 +59,7 @@ Applies to `luks_key_file` in the local provider (`pkg/local/keypath.go`).
 | Error | When |
 |---|---|
 | `ErrKeyFileInsideVolume` | The key file is at or below the mount target, or at or below a path where any volume of this provider is mounted |
-| `ErrKeyFileUnresolvable` | The key path or the mount target is relative, not clean, or cannot be resolved, or the mount table cannot be read |
+| `ErrKeyFileUnresolvable` | The key path is relative or not clean, the key path or the mount target cannot be resolved, or the mount table cannot be read. A relative or unclean mount target is refused earlier, with `common.ErrInvalidArgument` |
 
 `ErrKeyFileInsideVolume` also matches `ErrInvalidArgument`.
 
@@ -73,10 +76,11 @@ then names nothing, or a file from inside the volume, which the workload may con
 One key file serves the whole provider. A key inside volume A is therefore refused even
 while volume B is mounted.
 
-If `luks_key_file` is set, the check runs at every `Attach`, encrypted volume or not,
-before `Mount`, and again after it. A failure after the mount undoes the mount. This undo
-works by path, and only while this volume is the visible mount at the target. Snapshots
-are not checked.
+If `luks_key_file` is set, `Attach` checks that the key file is not inside any path where a
+volume of this provider is mounted. This runs for every volume, encrypted or not. `Mount`
+runs the target check and the volumes check before `mount(2)`, and both again after it. A
+failure after the mount undoes the mount. This undo works by path, and only while this
+volume is the visible mount at the target. Snapshots are not checked.
 
 Only volumes in this provider's own volume group are considered. A key file inside a
 directory that reaches the workload by another way is not detected.
@@ -100,11 +104,25 @@ compares the tag with the running system.
 | `unattributable` | No tag, an unreadable tag, a backing device that is not this volume, or an identity that cannot be read | no |
 | `liveness unknown` | This node and boot; the oracle could not answer | yes |
 
+The verdicts are constants of type `MappingVerdict`, in the order of the table: `VerdictLive`, `VerdictForeignNode`, `VerdictOrphaned`, `VerdictUnattributable`, `VerdictLivenessUnknown`. Compare with the constants, not with the text.
+
+Each `MappingFinding` has these fields. `String()` prints them as one line for a log.
+
+| Field | Meaning |
+|---|---|
+| `VolumeID` | The volume |
+| `Mapping` | The device-mapper name |
+| `Backing`, `BackingID` | The device below the mapping, and its `major:minor` |
+| `Owner`, `Recorded` | The node and boot from the tag, and whether a tag was found |
+| `Verdict`, `Reason` | The verdict, and why |
+
 Without an oracle, `live` means only "made since the last boot". A mapping left by a
 crashed process stays `live` until the node restarts.
 
 Only `orphaned` calls for cleanup. `unattributable` is not an orphan: writing the tag
-is best effort, and a failure to write it does not stop the attach. Provision and the
+is best effort, and a failure to write it does not stop the attach. If a tag from an
+earlier attach could not be replaced, a mapping in use can read as `orphaned`. Confirm
+that nothing uses the mapping before you act. Provision and the
 resize of a detached volume also open the container for a short time, and write no tag. If
 the process crashes there, the mapping is `unattributable`.
 
@@ -129,8 +147,12 @@ deployment can write a small adapter around `Controller.Status`.
 
 ### RunReaper
 
-Despite its name, `RunReaper` removes nothing. It passes each result to `report` until
-`ctx` ends. The caller decides what to do.
+Despite its name, `RunReaper` removes nothing. It inspects once at the start and
+once per `tick`. It passes each result, or the error of a failed inspection, to `report`
+and continues. The caller decides what to do.
+
+`tick` is a `<-chan struct{}`, so a `time.Ticker` channel needs a small forwarding
+goroutine. `RunReaper` returns `ctx.Err()` when `ctx` ends, and nil when `tick` is closed.
 
 ## Posture
 
@@ -174,7 +196,7 @@ The report describes the configuration. It does not probe anything again.
 | Mount table unreadable while `shared` is set | Fails closed |
 | Key path cannot be resolved | Fails closed |
 | Undo of a refused mount fails | The error reports both; the mount may remain |
-| Ownership tag cannot be written | **Fails open**: the attach succeeds, later `unattributable` |
+| Ownership tag cannot be written | **Fails open**: the attach succeeds. The mapping is later `unattributable`, or, if a tag from an earlier attach is still there, `orphaned` or `another node's` |
 | Oracle returns an error | `liveness unknown`, never `orphaned` |
 | `mount_propagation` not set | **No check**. Visible in the posture report |
 
