@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -773,6 +774,57 @@ func TestNativeErrorsFoundByTypeNameTheCallersDevice(t *testing.T) {
 				t.Errorf("the original was written: %v", original)
 			}
 		})
+	}
+}
+
+// An error of a type that translate does not know is given back as its owner made it,
+// whatever it wraps: only the message, and the errors of the known types under it,
+// name the caller's device.
+func TestNativeGivesAnUnknownWrapperBackAsItsOwnerMadeIt(t *testing.T) {
+	device := newFastContainerFile(t)
+	build := func(path string) (*url.Error, *os.PathError) {
+		cause := &os.PathError{Op: "open", Path: path, Err: unix.EIO}
+		return &url.Error{Op: "Get", URL: "file://" + path, Err: cause}, cause
+	}
+	var descriptor string
+	var wrapper *url.Error
+	var cause *os.PathError
+	err := withCheckedVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
+		descriptor = v.Path()
+		wrapper, cause = build(descriptor)
+		return wrapper
+	})
+
+	if text := err.Error(); !strings.Contains(text, device) || strings.Contains(text, descriptor) {
+		t.Errorf("the error reads %q, want the device %s and not the descriptor %s", text, device, descriptor)
+	}
+
+	var gotWrapper *url.Error
+	if !errors.As(err, &gotWrapper) {
+		t.Fatalf("errors.As finds no *url.Error in %v", err)
+	}
+	if gotWrapper != wrapper {
+		t.Errorf("errors.As gives %p, want the caller's own %p", gotWrapper, wrapper)
+	}
+	if want, _ := build(descriptor); !reflect.DeepEqual(wrapper, want) {
+		t.Errorf("the wrapper was written: %#v, want %#v", wrapper, want)
+	}
+
+	var gotCause *os.PathError
+	if !errors.As(err, &gotCause) {
+		t.Fatalf("errors.As finds no *os.PathError in %v", err)
+	}
+	if _, want := build(device); !reflect.DeepEqual(gotCause, want) {
+		t.Errorf("errors.As gives %#v, want %#v", gotCause, want)
+	}
+	if _, want := build(descriptor); !reflect.DeepEqual(cause, want) {
+		t.Errorf("the cause was written: %#v, want %#v", cause, want)
+	}
+
+	for _, target := range []error{wrapper, cause, unix.EIO} {
+		if !errors.Is(err, target) {
+			t.Errorf("errors.Is does not find %v in %v", target, err)
+		}
 	}
 }
 
