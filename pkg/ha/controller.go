@@ -247,8 +247,10 @@ func (c *Controller) serve(ctx context.Context, v *volume, lease common.Lease, i
 				// A failed renewal neither extends the deadline nor fences; Done decides.
 				c.cfg.Logger.Warn("lease renewal failed",
 					"node", c.cfg.NodeID, "volume", v.volID, "key", lease.Key(), "err", err)
-				v.renewFailed(fmt.Errorf("%w: renewing the primary lease for %q: %w",
-					ErrRenewFailed, v.volID, err))
+				v.renewFailed(&VolumeError{
+					Op: "renewing the primary lease for", VolumeID: v.volID,
+					Sentinel: ErrRenewFailed, Err: err,
+				})
 				continue
 			}
 			v.acknowledged(renewIssued.Add(c.cfg.LeaseTTL))
