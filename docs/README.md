@@ -1,6 +1,6 @@
 # go-blockstore documentation
 
-> **Status: REFERENCE** · Scope: the documents in this repository · Last verified: 2026-12-23
+> **Status: REFERENCE** · Scope: the documents in this repository · Last verified: 2026-12-27
 
 Index of the documentation in this repository.
 
@@ -10,13 +10,16 @@ Index of the documentation in this repository.
 | [ROADMAP.md](../ROADMAP.md) | Planned work |
 | [CHANGELOG.md](../CHANGELOG.md) | Release history |
 | [Integration coverage](../test/integration/COVERAGE.md) | What the suites on real storage check, for each provider |
+| [LICENSE](../LICENSE) | GNU Affero General Public License v3.0 |
 | [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md) | Commercial license terms |
 | [NOTICE](../NOTICE) | Copyright, and the third-party components with their licenses |
 
 ## Features
 
 Each feature has a folder. The user guide is for people who run the library. The
-architecture and engineering pages are for people who change it.
+architecture page explains the design. For the library features,
+the engineering page holds the settings, the Go API and the errors. It is for people who
+call the library or change it.
 
 | Feature | Covers | Documents |
 |---|---|---|

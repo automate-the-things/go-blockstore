@@ -1,10 +1,10 @@
 # Release readiness: engineering
 
-> **Status: NORMATIVE** · Scope: release-readiness · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: release-readiness · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
-This page describes the checks that a change must pass, and the test suites that need
-a real host.
+This page describes the checks that a change must pass, the test suites that need a real
+host, and the checks on a release.
 
 ## What CI runs
 
@@ -14,19 +14,49 @@ A pull request to `main` and a push to `main` run these jobs
 
 | Job | Checks |
 |---|---|
-| Lint | Formatting, `go vet`, the whole-tree guards, `golangci-lint`, `actionlint` |
+| Lint | Formatting, `go vet`, the [whole-tree guards](#whole-tree-guards), `golangci-lint`, `actionlint` with `shellcheck` |
 | Build | The build with the `drbd` tag, then the build and `go vet` without it |
 | Security | `gosec`, `govulncheck`, `go mod verify` |
-| Test | Unit tests with the `drbd` tag and the race detector, and 90% coverage |
+| Test | Unit tests with the `drbd` tag and the race detector. Total coverage below 90% fails |
 | CI Gate | Fails unless the four jobs above all succeeded. A skipped job counts as a failure |
 
-A nightly workflow (`.github/workflows/nightly.yml`) runs the unit tests in FIPS mode,
-without the `drbd` tag, and a Trivy scan. A CodeQL scan (`.github/workflows/codeql.yml`)
-runs on a push to `main`, on each merge queue entry and once a week. It is skipped unless the repository variable
-`CODEQL_ADVANCED` is `true`.
+A nightly workflow (`.github/workflows/nightly.yml`) has two jobs:
+
+- **FIPS** builds the packages and runs the unit tests with `GODEBUG=fips140=only`. It does
+  not set the `drbd` tag, so it does not cover the DRBD provider.
+- **Trivy** scans the repository for vulnerable dependencies and secrets, and fails on a
+  `HIGH` or `CRITICAL` finding. It also reports misconfigurations, which do not fail it.
+
+A CodeQL scan (`.github/workflows/codeql.yml`) covers the Go code and the workflows. It runs
+on a push to `main`, on each merge queue entry and once a week. It is skipped unless the
+repository variable `CODEQL_ADVANCED` is `true`.
 
 CI runs none of the [suites that need a real host](#suites-that-need-a-real-host). A
 green CI run says nothing about them.
+
+## Run the checks locally
+
+`make install-tools` installs the pinned scanners and linters. Put `$(go env GOPATH)/bin` on
+your `PATH`.
+
+| Target | Runs |
+|---|---|
+| `make ci-fast` | `make lint`, `make build`, `make security` and `make coverage`, in that order |
+| `make ci` | `make ci-fast`, then `make integration-test` |
+
+These targets differ from the CI workflow in three ways:
+
+- `make security` includes the Trivy scan, which CI runs only at night.
+- `make coverage` first runs `scripts/check-build-tags.sh`. It checks that `GO_BUILD_TAGS`
+  reaches the build, test and lint commands.
+- They do not build without the `drbd` tag. Run `make build TAGS=` and `make vet TAGS=` for
+  that.
+
+`TAGS` replaces the default tag, `drbd`. `GO_BUILD_TAGS` adds tags to the ones a target
+already has.
+
+`make integration-test` does not touch a real volume. It adds the `integration` build tag,
+which no test file uses, so it runs the unit tests again.
 
 ## Whole-tree guards
 
@@ -94,10 +124,38 @@ An operator runs these suites by hand. Neither CI nor `make ci` runs them.
   `sudo -E` so that the variables reach the tests.
 - `make integration-test-cryptsetup` runs the whole local suite and one more test. That
   test checks that a volume formatted by `cryptsetup` still opens.
-- Build tags select these suites. If you select one on a host that cannot run it, it
-  fails. It does not skip.
-- These targets set their own build tags and ignore `TAGS`.
+- A suite that you start on a host that cannot run it fails. It does not skip.
+- The targets with build tags set their own and ignore `TAGS`. They do add `GO_BUILD_TAGS`.
+- If a local run is killed, `make integration-clean-local` removes the mappings, volume
+  groups and loop devices that it left.
 
-`make integration-test` is a different target, and `make ci` includes it. It adds the
-`integration` build tag, but no test file uses that tag. It runs the unit tests again and
-does not touch a real volume.
+## Release checks
+
+A push of a tag that starts with `v` runs the release workflow
+(`.github/workflows/release.yml`). To release a tag that already exists, start the workflow
+by hand and give it the tag. The workflow publishes a release only if all of these are true:
+
+- The tag is `vX.Y.Z`, or `vX.Y.Z` followed by `-alpha`, `-beta` or `-rc`. A numbered form
+  such as `-rc.1` is refused.
+- The tag exists, and does not move while the workflow runs.
+- `VERSION` holds the version without the `v`, and one newline.
+- `CHANGELOG.md` has a line that starts with `## [X.Y.Z]`, with the suffix if there is one,
+  and text below it.
+
+The release notes are that section of the changelog, the `go get` command and the list of
+commits since the previous tag. A version with a suffix is marked as a prerelease. The
+workflow does not build the code or run the tests, so check that CI passed on the commit
+first.
+
+`make release-alpha VERSION=vX.Y.Z-alpha` makes an alpha release. It accepts no other form. It
+writes `VERSION`, commits it, and pushes the commit and an annotated tag together. Before it
+changes anything it checks that:
+
+- you are on `main` and the working tree is clean;
+- the tag does not exist locally or on the remote, and the remote answers;
+- `CHANGELOG.md` has the heading for the version;
+- `AGENT_GIT` names an executable. For each git write, the target calls it with the
+  repository name and then the git arguments. It must sign the commit and the tag. The
+  default is not part of this repository, so set your own.
+
+`RELEASE_REMOTE` is the remote to push to. The default is `origin`.

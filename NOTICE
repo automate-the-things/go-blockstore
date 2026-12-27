@@ -19,7 +19,7 @@ THIRD-PARTY COMPONENTS
 This software uses the following open-source components:
 
 ## Go Standard Library
-Copyright (c) 2009 The Go Authors
+Copyright 2009 The Go Authors
 License: BSD 3-Clause
 https://golang.org/LICENSE
 
@@ -33,13 +33,23 @@ Copyright 2009 The Go Authors
 License: BSD 3-Clause
 https://github.com/golang/crypto
 
+## jeremyhahn/go-enclave
+Copyright (c) 2026 Jeremy Hahn
+License: MIT License
+https://github.com/jeremyhahn/go-enclave
+
+## jeremyhahn/go-luks2
+Author: Jeremy Hahn
+License: Apache License 2.0
+https://github.com/jeremyhahn/go-luks2
+
 ## anatol/devmapper.go
 Copyright (c) 2021 Anatol Pomazau
 License: MIT License
 https://github.com/anatol/devmapper.go
 
 ## google/uuid
-Copyright (c) 2009,2014 Google Inc.
+Copyright (c) 2009,2014 Google Inc. All rights reserved.
 License: BSD 3-Clause
 https://github.com/google/uuid
 

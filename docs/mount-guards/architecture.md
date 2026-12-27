@@ -1,6 +1,6 @@
 # Mount guards: architecture
 
-> **Status: NORMATIVE** · Scope: mount-guards · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: mount-guards · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Problem
@@ -21,7 +21,7 @@ Each fault has its own guard.
 
 | Guard | Acts | Result |
 |---|---|---|
-| Mount propagation | After each mount, if turned on | Refuses, and undoes the mount |
+| Mount propagation | After each mount, if turned on | Refuses, and tries to undo the mount |
 | Key-file placement | At attach, and before and after mount | Refuses |
 | Mapping inspection | When the caller asks | Reports, never removes |
 | Posture | When the caller asks | Lists every guard, including those that are off |
@@ -29,7 +29,7 @@ Each fault has its own guard.
 | Choice | Reason |
 |---|---|
 | Check propagation after the mount | A mount inherits propagation from its parent. Only the result is certain |
-| Undo a refused mount | The caller was told it failed, so nobody would unmount it |
+| Try to undo a refused mount | The caller was told it failed, so nobody would unmount it |
 | Propagation check off by default | On a host without containers a private mount is correct |
 | Report leftover mappings, never close them | Closing a mapping in use destroys data access. No local evidence proves it unused |
 | Ask an oracle about attachments | Only the deployment knows whether a volume is still in use |
@@ -57,6 +57,7 @@ An oracle is needed because local facts are not enough:
 |---|---|---|
 | `internal/mountinfo` | Reading the kernel mount table | Both providers |
 | `internal/mountguard` | The propagation policy and the undo | Both providers |
+| `internal/mount` | The mount and unmount calls; see [local volumes](../local-volumes/architecture.md) | Both providers |
 | `internal/posture` | The report format | Both providers |
 | `pkg/local/keypath.go` | Key-file placement | Local provider only |
 | `pkg/local/reaper.go` | Mapping inspection | Local provider only |
@@ -67,17 +68,25 @@ and the posture report. They have **no** key-file placement check and **no** map
 inspection.
 
 Checks that can run before any mount exists belong to
-[privilege-preflight](../privilege-preflight/architecture.md).
+[privilege-preflight](../privilege-preflight/architecture.md). `internal/guards` is not part
+of this folder: it checks source code, not mounts. See
+[release readiness](../release-readiness/engineering.md).
 
 ## Data flow of a guarded mount
 
-1. Check that the key file is not below the mount target.
+1. Check that the key file is not at or below the mount target, or a path where a volume
+   of this provider is already mounted.
 2. Mount.
 3. Check the key file again, now that the mount is in place. A symlink can point into
    the volume only once it is mounted.
-4. Read the new mount from `/proc/self/mountinfo` and check its propagation.
-5. If step 3 or 4 fails, unmount this mount and return the error. If step 1 fails, nothing
-   was mounted.
+4. If `mount_propagation` is `shared`, read the new mount from `/proc/self/mountinfo` and
+   check its propagation.
+5. If step 3 or 4 fails, try to unmount this mount, and return the error. If step 1
+   fails, nothing was mounted.
+
+Steps 1 and 3 run only in the local provider, and only if the settings name a key file.
+The local provider also checks the key file at attach, against the volumes that are
+mounted then.
 
 ## Trust boundaries
 
@@ -101,5 +110,5 @@ Checks that can run before any mount exists belong to
   provider cannot be checked.
 - The library contains no implementation of the oracle. Without one, every mapping
   that this node has tagged since its last boot is reported as `live`, even if its user is gone.
-- If the mount table cannot be read, a refused mount cannot be undone and stays in
-  place. The error says so.
+- If the mount table cannot be read, or another mount covers the target, a refused mount
+  is not undone and stays in place. The error says that the undo failed.
