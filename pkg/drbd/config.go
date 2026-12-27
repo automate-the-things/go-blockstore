@@ -566,7 +566,10 @@ func optionalBool(settings map[string]string, key string) (bool, error) {
 	case "false":
 		return false, nil
 	default:
-		return false, fmt.Errorf("%w: setting %q must be \"true\" or \"false\", got %q", common.ErrInvalidArgument, key, raw)
+		return false, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q must be \"true\" or \"false\", got %q", key, raw),
+		}
 	}
 }
 
