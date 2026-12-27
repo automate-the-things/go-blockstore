@@ -114,7 +114,7 @@
 // Two consequences follow, both enforced rather than documented away. A
 // snapshot is only meaningful on the node holding Primary, because the
 // Secondary's backing device receives replicated writes with no filesystem
-// consistency point above it; Snapshot returns common.ErrUnsupported on a
+// consistency point above it; Snapshot returns common.ErrNotPrimary on a
 // Secondary. And a snapshot taken while the volume is Primary and in use is
 // crash-consistent, not application-consistent: it captures the block device as
 // a power cut would, so a journaling filesystem replays cleanly but an
