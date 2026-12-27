@@ -392,17 +392,17 @@ func New(opts Options) (*Provider, error) {
 		bootID = readBootID
 	}
 
+	if !opts.MountPropagation.Valid() {
+		return nil, fmt.Errorf("%w: MountPropagation is %s, not one of %s",
+			common.ErrInvalidArgument, opts.MountPropagation, strings.Join(mountPropagationSpellings(), ", "))
+	}
+
 	// Requiring propagation over a table that cannot report it is refused at startup.
 	if opts.MountPropagation == MountPropagationShared {
 		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
 			return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
 				common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
 		}
-	}
-
-	if !opts.MountPropagation.Valid() {
-		return nil, fmt.Errorf("%w: MountPropagation is %s, not one of %s",
-			common.ErrInvalidArgument, opts.MountPropagation, strings.Join(mountPropagationSpellings(), ", "))
 	}
 
 	checked := requiredCapabilities(opts, opts.Preflight)
