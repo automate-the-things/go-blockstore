@@ -322,8 +322,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		cfg.StateDir = v
 	}
 	for key, dir := range map[string]string{SettingConfigDir: cfg.ConfigDir, SettingStateDir: cfg.StateDir} {
-		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, key, dir)
+		if err := validateCleanAbsPath(key, dir); err != nil {
+			return Config{}, err
 		}
 	}
 
@@ -376,8 +376,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 
 	if v := settings[SettingReplicationSecretFile]; v != "" {
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, SettingReplicationSecretFile, v)
+		if err := validateCleanAbsPath(SettingReplicationSecretFile, v); err != nil {
+			return Config{}, err
 		}
 		cfg.ReplicationSecretFile = v
 	}
@@ -408,8 +408,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if v := settings[SettingLUKSKeyFile]; v != "" {
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, SettingLUKSKeyFile, v)
+		if err := validateCleanAbsPath(SettingLUKSKeyFile, v); err != nil {
+			return Config{}, err
 		}
 		cfg.LUKSKeyFile = v
 	}
@@ -459,6 +459,14 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 		return 0, 0, fmt.Errorf("%w: %s and %s are both %d", common.ErrInvalidArgument, SettingNodeID, SettingPeerNodeID, nodeID)
 	}
 	return nodeID, peerNodeID, nil
+}
+
+// validateCleanAbsPath refuses a path setting that is relative or not in cleaned form.
+func validateCleanAbsPath(key, path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, key, path)
+	}
+	return nil
 }
 
 func requiredValue(settings map[string]string, key string) (string, error) {
