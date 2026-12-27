@@ -63,17 +63,19 @@ A nil field means the system implementation. In the default preflight mode, the 
 
 | Key | Default | Values |
 |---|---|---|
-| `volume_group` | none, required | An existing volume group, named as [Validation](#validation) allows |
+| `volume_group` | none, required | An existing volume group, named as [Validation](#validation) allows. Only the name is checked at startup. If the group does not exist, the first operation fails |
 | `node_id` | System hostname | A node identity. Use letters, digits and `-._+` only: any other character cannot be written to the ownership tag |
 | `encrypted` | `false` | A boolean. `true` needs `luks_key_file` |
-| `luks_key_file` | none | Absolute, clean path to a passphrase file. Never the passphrase. Checked at attach and mount, not at startup |
+| `luks_key_file` | none | Absolute, clean path to a passphrase file. Never the passphrase. Checked at attach and mount, not at startup. With a path that is not absolute and clean, `Mount` returns `ErrKeyFileUnresolvable` |
 | `snapshot_cow_percent` | `20` | `1` to `100`. An explicit `0` is refused |
 | `wipe_on_delete` | `false` | A boolean |
-| `lock_dir` | `/run/lock/go-blockstore` | An absolute path to a local directory, the same for every provider on the volume group |
+| `lock_dir` | `/run/lock/go-blockstore` | An absolute path to a local directory, the same for every provider on the volume group. Created if it is missing |
 | `preflight` | `configured` | `configured`, `all`, `off`. See [privilege-preflight](../privilege-preflight/engineering.md) |
 | `mount_propagation` | `unchecked` | `unchecked`, `shared`. See [mount-guards](../mount-guards/engineering.md) |
 
-An unknown key or a malformed value returns `ErrInvalidArgument`. An empty value counts as unset. Settings are the only source: the provider reads no environment variables or files of its own for configuration.
+A boolean is `true`, `t` or `1`, or `false`, `f` or `0`. `True`, `TRUE`, `T` and the same forms of `false` also work. `yes`, `no`, `on` and `off` are refused. The values of `preflight` and `mount_propagation` must be in lower case.
+
+An unknown key or a malformed value returns `ErrInvalidArgument` at startup, except where the table says otherwise. An empty value counts as unset. Settings are the only source: the provider reads no environment variables or files of its own for configuration.
 
 ## Validation
 
@@ -82,6 +84,8 @@ Rules are in `pkg/local/validate.go`.
 | Input | Rule |
 |---|---|
 | Volume and snapshot name | At most 56 characters. ASCII letters, digits and hyphens. No leading hyphen, no underscore. Must not start with `snapshot` or `pvmove`, which LVM reserves |
+| Size, in `Provision` and `Resize` | Above zero |
+| Snapshot ID | The form `<volume>_snap_<name>`, with both parts valid names |
 | Volume group name | The same rule as a volume name. A group whose name has an underscore, dot or plus sign is refused |
 | Lock directory | Absolute and clean, not `/`. No control characters, and no space at the start or end |
 | Filesystem | `ext2`, `ext3`, `ext4`, `xfs` |
@@ -103,12 +107,13 @@ Any other flag is refused, including `nofail`.
 - Runs `lvcreate`, formats and opens the container if encrypting, runs `mkfs`, then closes and deactivates. An empty `FSType` skips `mkfs` and leaves a raw device.
 - Sizes round up to whole extents. Encryption adds its header on top of `SizeBytes`.
 - A non-empty `StorageClass` or `Replicas` above 1 returns `ErrUnsupported`. A negative `Replicas` returns `ErrInvalidArgument`.
-- A failure removes the logical volume.
+- A failure removes the logical volume, unless the context has ended. See [Invariants](#invariants).
 
 ### Restore from a snapshot
 
 - Set `SourceSnapshotID` and leave `FSType` empty. Setting both returns `ErrInvalidArgument`, because the copy already has its filesystem.
 - The size must be at least the origin's usable size when the snapshot was taken. A smaller size returns `ErrUnsupported`.
+- In a larger volume the filesystem keeps its old size. To grow it, call `Resize` with the size you asked for, under the rules in [Resize](#resize).
 - A plaintext snapshot restored by an encrypting provider is encrypted in a new container.
 - An encrypted snapshot is copied as it is. See [volume-encryption](../volume-encryption/engineering.md#restored-volumes) for what the copy shares with its source.
 - An encrypted snapshot needs a key provider. The key it returns for the new volume's ID must open the snapshot's container. Otherwise the call returns `ErrInvalidArgument` before creating anything.
@@ -116,7 +121,7 @@ Any other flag is refused, including `nofail`.
 
 ### Attach and detach
 
-- `Attach` accepts this node's ID or an empty one.
+- `Attach` and `Detach` accept this node's ID or an empty one.
 - `DevicePath` is `/dev/mapper/bs-<vg>_<volume>` for an encrypted volume and the logical volume's path otherwise.
 - Attaching again returns the same device. A mapping of that name over a different device is an error.
 - A failed attach undoes the activation it made.
@@ -128,7 +133,7 @@ Any other flag is refused, including `nofail`.
 - The filesystem is probed when `MountOptions.FSType` is empty. A device with no filesystem returns `ErrInvalidArgument`.
 - A symlink anywhere in the target path is refused.
 - Unmount pins the parent directory of the target and passes `UMOUNT_NOFOLLOW`. A descriptor on the target itself would keep the filesystem busy.
-- A mount that fails a check made after mounting is undone.
+- If a check made after mounting fails, the provider tries to undo the mount. If it cannot, the error says so.
 - `Unmount` returns nil when the volume is not attached, or is not the filesystem visible at the target. That includes a target covered by another mount. It acts only in a mount namespace where the volume is visible.
 
 ### Resize
@@ -145,11 +150,14 @@ Any other flag is refused, including `nofail`.
 
 A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded size, so repeating a completed resize is safe. The repeat checks and grows the filesystem again.
 
+- **Snapshots:** LVM grows a volume that has snapshots only while the volume is inactive. Detach it first.
+- **Failed check:** `e2fsck` repairs only what is safe to repair without asking. If it finds more, the call fails after the device has grown. Repair the filesystem by hand and repeat the call.
+
 ### Snapshots
 
 - A snapshot's ID is `<volume>_snap_<name>`.
 - Its reservation is `snapshot_cow_percent` of the origin.
-- `ListSnapshots` returns only snapshots this provider named, in no fixed order. `SizeBytes` is the copy-on-write space used, not the size of the image.
+- `ListSnapshots` returns only snapshots this provider named, in no fixed order. `SizeBytes` is the copy-on-write space used, not the size of the image. It is zero while the snapshot is inactive, as it is when its origin is detached.
 - `CreatedAt` is zero when LVM's timestamp cannot be parsed.
 
 ### Delete
@@ -168,6 +176,7 @@ A smaller size returns `ErrUnsupported`. The comparison uses the extent-rounded 
 ## Invariants
 
 - State-changing operations hold the volume's lock. `Status` and `ListSnapshots` do not, so their result can be out of date when it arrives.
+- Clean-up after a failed operation uses the caller's context. If that context has ended, the clean-up fails too. A volume that was being created then stays: delete it before you use the name again. Other volumes can stay active: detach them. Undoing a mount does not depend on the caller's context.
 - Several locks are taken in sorted order, so two restores cannot deadlock.
 - A snapshot has no lock of its own. Creating or deleting one holds the lock of its origin.
 - Volumes are created with autoactivation off, which needs LVM 2.03.12 or later.

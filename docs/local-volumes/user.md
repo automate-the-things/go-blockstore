@@ -55,6 +55,7 @@ Set `encrypted = true` and `luks_key_file` to the path of a passphrase file. Fol
 - **Encrypted:** unmount and detach it, resize it, then attach it again.
 - **XFS, not encrypted:** resize it while mounted. If it was not mounted, mount it and request the same size again.
 - **XFS, encrypted:** unmount, detach, resize, attach and mount. The volume is now larger but the filesystem is not. Finish with `sudo xfs_growfs <target>`.
+- **With snapshots:** LVM grows the volume only while it is detached. Unmount and detach it first, or delete its snapshots.
 
 Volumes cannot shrink. Create a smaller volume and copy the files.
 
@@ -66,7 +67,7 @@ Watch how full snapshots are in the `Data%` column of `sudo lvs`. A full snapsho
 
 ### Restore a snapshot
 
-Create a new volume from the snapshot, at least as large as the original was when the snapshot was taken. It is a full copy, so it needs that much free space. Afterwards you can delete the snapshot and the original.
+Create a new volume from the snapshot, at least as large as the original was when the snapshot was taken. It is a full copy, so it needs that much free space. If you make the new volume larger, its filesystem keeps the old size until you [grow it](#grow-a-volume) to the size you asked for. Afterwards you can delete the snapshot and the original.
 
 ### Back up a volume
 
@@ -141,13 +142,16 @@ Deleting frees the space without erasing it. Choose one:
 
 ### Run two programs on one volume group
 
-Give both the same `lock_dir`, on a local filesystem. With different directories they can change the same volume at once.
+Give both the same `lock_dir`, on a local filesystem. With different directories they can change the same volume at once. Containers do not share `/run` by default, so mount the same host directory into each of them.
 
 ## Troubleshooting
 
 | Symptom | Cause | Action |
 |---|---|---|
 | `invalid argument` at startup | Misspelled setting or bad value | Compare your settings with [the list](engineering.md#configuration) |
+| `invalid argument` naming `encrypted` or `wipe_on_delete` | The value is not a boolean, such as `yes` or `on` | Use `true` or `false` |
+| The program starts, but every operation fails while listing logical volumes | The volume group does not exist, or LVM cannot read it | Compare `volume_group` with `sudo vgs`. If the group is damaged, see [this section](#if-lvm-cannot-read-the-volume-group) |
+| `already exists` after creating a volume failed | The program gave up before the library could clean up | Delete the volume if it is the unfinished one, then create it again |
 | `invalid argument` when creating a volume | The name is not allowed | Use letters, digits and hyphens, at most 56 characters. Do not start the name with a hyphen, `snapshot` or `pvmove` |
 | `invalid argument` when mounting | The volume has no filesystem, or a mount flag is not allowed | Remove the flag. If the volume is new, create it with a filesystem type. If it has ever held data, stop: do not format it or delete it |
 | `invalid argument` naming the volume group | The group's name has an underscore, dot or plus sign | Use a group named with letters, digits and hyphens |
@@ -155,7 +159,7 @@ Give both the same `lock_dir`, on a local filesystem. With different directories
 | Mount refused on a valid path | Part of the path is a symlink | Use the real path |
 | `cannot resize an encrypted volume while it is attached` | Encrypted volumes grow only when detached | Detach, resize, attach |
 | `volume has snapshots` | Snapshots block deletion | Delete the snapshots it names |
-| Filesystem is smaller than the volume | XFS was resized while unmounted | Mount it and repeat the resize. If it is encrypted, run `sudo xfs_growfs <target>` instead |
+| Filesystem is smaller than the volume | XFS was resized while unmounted, or a snapshot was restored into a larger volume | Repeat the resize as [Grow a volume](#grow-a-volume) says for that kind of volume |
 | An operation hangs | Another process holds the volume's lock | Wait for it, or stop it. The lock is freed when it exits. A program that sets a deadline on the call gets an error when the deadline passes |
 | Status reports a header tag mismatch | The recorded size is wrong | Attach the volume |
 | Delete fails with `volume is mounted beneath another filesystem` | Something else is mounted over the volume's directory | Unmount the filesystem on top, then delete again |

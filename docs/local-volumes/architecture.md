@@ -49,7 +49,7 @@ flowchart TB
     S -->|full copy| N[New volume]
 ```
 
-- **Provision** creates the logical volume, formats the container if encryption is on, makes the filesystem, then deactivates the volume. A failure at any step removes the logical volume.
+- **Provision** creates the logical volume, formats the container if encryption is on, makes the filesystem, then deactivates the volume. A failure at any step removes the logical volume, unless the caller's context has ended. See [Invariants](engineering.md#invariants).
 - **Attach** activates the volume, reads its signature, opens the container if there is one, and returns the device path. Encryption is discovered from the device, not from configuration.
 - **Restore** copies the whole snapshot into a new logical volume and zeroes the space past the copied image. The new volume does not depend on the snapshot or its origin.
 - **Delete** unmounts, closes the mapping, wipes if configured, and removes the logical volume.
@@ -66,7 +66,7 @@ flowchart TB
 - It does not create or extend the volume group.
 - It does not replicate. `Replicas` above 1 is refused.
 - It does not shrink volumes.
-- It does not reach other nodes. A foreign node ID in `Attach` returns `ErrUnsupported`.
+- It does not reach other nodes. A foreign node ID in `Attach` or `Detach` returns `ErrUnsupported`.
 - It does not delete snapshots as part of deleting a volume.
 
 ## Known limits
