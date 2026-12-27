@@ -216,7 +216,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 			return err
 		}
 		uuid := mappingUUID(header.UUID(), name)
-		before, err := findTarget(steps, uuid)
+		_, before, err := findTarget(steps, uuid)
 		if err != nil {
 			return err // the activation needs the same answers, and has made nothing yet
 		}
@@ -248,63 +248,48 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 
 // leftByActivation returns an error matching dmcrypt.ErrStillLive unless device-mapper
 // says that a failed activation left no target with the UUID it gives its own. before is
-// the target that had the UUID just before the activation, or nil if there was none.
+// the directory in sysfs of the target that had the UUID just before the activation, or
+// nil if none was found.
+//
+// The kernel gives a UUID to one target at a time, but a new one can have the UUID and the
+// number of one that was removed. Only one directory for both looks proves that the target
+// was there before. The kernel makes it when the target gets its first table.
 //
 // The header's lock is held from before the first look until after the second. It is a
 // shared one: it keeps the header, and so the UUID, from being rewritten, by programs
 // that take it. It does not exclude another activation of the same container, nor the
 // removal or a rename of any target. A target that another activation made in between is
 // reported as well, as nothing tells it from this one's.
-func leftByActivation(steps openSteps, uuid string, before *dmTarget) error {
-	left, err := findTarget(steps, uuid)
+func leftByActivation(steps openSteps, uuid string, before os.FileInfo) error {
+	left, dir, err := findTarget(steps, uuid)
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: whether there is a device-mapper device with the UUID %q is not known: %w",
 			dmcrypt.ErrStillLive, uuid, err)
-	case left == nil || before != nil && before.isStill(left):
+	case left == nil || os.SameFile(before, dir):
 		return nil
 	}
 	return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, which is not known to have been there before",
-		dmcrypt.ErrStillLive, left, uuid)
+		dmcrypt.ErrStillLive, describe(left), uuid)
 }
 
-// dmTarget is a device-mapper target as device-mapper describes it.
-type dmTarget struct {
-	unix.DmIoctl
-	number string // <major>:<minor>, as sysfs writes it
-
-	// dir is its directory in sysfs, or nil if none was found: the kernel makes it when
-	// the target gets its first table.
-	dir os.FileInfo
+// describe names a target for an operator.
+func describe(target *unix.DmIoctl) string {
+	return fmt.Sprintf("dm-%d (%s), called %q", unix.Minor(target.Dev), deviceNumber(target.Dev), unix.ByteSliceToString(target.Name[:]))
 }
 
-func (t *dmTarget) String() string {
-	return fmt.Sprintf("dm-%d (%s), called %q", unix.Minor(t.Dev), t.number, unix.ByteSliceToString(t.Name[:]))
-}
-
-// isStill reports whether later, which has the same UUID, is the same target. The kernel
-// gives a UUID to one target at a time, but a new one can have the UUID and the number of
-// one that was removed. The two have different directories in sysfs. Without those, only
-// targets that have no table are taken for the same: they carry no plaintext.
-func (t *dmTarget) isStill(later *dmTarget) bool {
-	return os.SameFile(t.dir, later.dir) ||
-		t.Dev == later.Dev && (t.Flags|later.Flags)&unix.DM_ACTIVE_PRESENT_FLAG == 0
-}
-
-// findTarget returns the target whose UUID is uuid, or nil if there is none.
-func findTarget(steps openSteps, uuid string) (*dmTarget, error) {
-	status, err := steps.status(uuid)
-	if err != nil || status == nil {
-		return nil, err
+// findTarget returns the target whose UUID is uuid, or nil if there is none, and its
+// directory in sysfs, or nil if none was found.
+func findTarget(steps openSteps, uuid string) (*unix.DmIoctl, os.FileInfo, error) {
+	target, err := steps.status(uuid)
+	if err != nil || target == nil {
+		return nil, nil, err
 	}
-	target := &dmTarget{
-		DmIoctl: *status,
-		number:  fmt.Sprintf("%d:%d", unix.Major(status.Dev), unix.Minor(status.Dev)),
+	dir, err := os.Stat(filepath.Join(steps.sysfs, "dev", "block", deviceNumber(target.Dev)))
+	if err != nil {
+		return target, nil, nil // the target is there, whatever sysfs has of it
 	}
-	if dir, err := os.Stat(filepath.Join(steps.sysfs, "dev", "block", target.number)); err == nil {
-		target.dir = dir
-	}
-	return target, nil
+	return target, dir, nil
 }
 
 // mapperControl is the file that takes device-mapper's requests.
@@ -631,7 +616,7 @@ func closeMapping(ctx context.Context, name string, steps closeSteps) error {
 // same name: the plaintext is live then too.
 func stillLive(sysfs string, target *dmcrypt.Mapping) error {
 	numbers := filepath.Join(sysfs, "dev", "block")
-	number := deviceNumber(target)
+	number := deviceNumber(unix.Mkdev(target.Major, target.Minor))
 	dir := filepath.Join(numbers, number)
 	var uuid string
 	err := readAttribute(filepath.Join(dir, "dm", "uuid"), &uuid)
@@ -652,9 +637,9 @@ func stillLive(sysfs string, target *dmcrypt.Mapping) error {
 		dmcrypt.ErrStillLive, number, target.UUID, err)
 }
 
-// deviceNumber returns the number of target as sysfs writes it.
-func deviceNumber(target *dmcrypt.Mapping) string {
-	return fmt.Sprintf("%d:%d", target.Major, target.Minor)
+// deviceNumber returns a device's number as sysfs writes it.
+func deviceNumber(dev uint64) string {
+	return fmt.Sprintf("%d:%d", unix.Major(dev), unix.Minor(dev))
 }
 
 // The device-mapper UUIDs of cryptsetup's targets, which go-luks2 gives its own, and
@@ -693,7 +678,7 @@ func isPlain(sysfs string, target *dmcrypt.Mapping) bool {
 	if !strings.HasPrefix(target.UUID, luks2UUIDPrefix) {
 		return false
 	}
-	number := deviceNumber(target)
+	number := deviceNumber(unix.Mkdev(target.Major, target.Minor))
 	dir := filepath.Join(sysfs, "dev", "block", number)
 	device, err := readDMDevice(dir)
 	if err != nil || device.number != number || device.uuid != target.UUID {
