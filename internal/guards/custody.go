@@ -24,6 +24,7 @@ import (
 	"go/types"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -157,9 +158,12 @@ var custodyBuildConfigs = []struct {
 //     is not read out where it is lent. A WithBytes that reaches the same bytes
 //     through another type is the same borrow: that of a type which implements
 //     or embeds ByteAccess, such as internal/luks.lentKey, and that of an
-//     interface a ByteAccess can be assigned to. Taking the method as a value
-//     counts as calling it. Handing such a value to go-luks2 does not, as no
-//     method is selected here. The tree has six sites in five functions today,
+//     interface whose WithBytes has ByteAccess's signature, or can have it in
+//     an instance of a generic one: a ByteAccess or a wrapper of one can be
+//     in it. That holds in a package that has nothing to do with go-enclave
+//     too, whose callers hand it the value. Taking the method as a value
+//     counts as calling it, where it is taken. Handing an enclave to go-luks2
+//     does not, as no method is selected here. The tree has six sites in five functions today,
 //     and the table says what each function does: the providers fill and clone
 //     enclaves with the method (the clone borrows from both), lentKey forwards
 //     go-luks2's borrow without seeing the bytes, and pkg/drbd's replication
@@ -297,6 +301,13 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 	}
 	sort.Strings(dirs)
 
+	// All packages are type-checked before the first is judged: what an interface in one
+	// of them can hold is decided by go-enclave's type, which only another may import.
+	var (
+		scans   []custodyPackage
+		sources [][]*ast.File // those of each scan
+		checked []*types.Package
+	)
 	for _, dir := range dirs {
 		for _, config := range custodyBuildConfigs {
 			ctxt := build.Default
@@ -339,28 +350,37 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 			if dir == "." {
 				pkgPath = modulePath
 			}
-			checked, checkErr := typeCheck.Check(pkgPath, fset, parsed, info)
+			typed, checkErr := typeCheck.Check(pkgPath, fset, parsed, info)
 			if checkErr != nil || len(typeErrors) > 0 {
 				return Result{}, evidence, fmt.Errorf("custody: %s does not type-check under GOOS=%s tags=%v, so its key material cannot be followed: %w",
 					dir, config.GOOS, config.Tags, errors.Join(typeErrors...))
 			}
 
-			scan := custodyPackage{
+			scans = append(scans, custodyPackage{
 				root:     root,
 				dir:      dir,
 				fset:     fset,
 				info:     info,
-				enclave:  byteAccessSeenBy(checked),
 				anchor:   &anchor,
 				evidence: &evidence,
-			}
-			for _, file := range parsed {
-				for _, finding := range scan.file(file) {
-					key := fmt.Sprintf("%s:%d:%s", finding.File, finding.Line, finding.Message)
-					if _, dup := findings[key]; !dup {
-						findings[key] = finding
-						order = append(order, key)
-					}
+			})
+			sources = append(sources, parsed)
+			checked = append(checked, typed)
+		}
+	}
+
+	access, accessErr := byteAccessOf(checked)
+	if accessErr != nil {
+		return Result{}, evidence, accessErr
+	}
+	for i, scan := range scans {
+		scan.enclave = access
+		for _, file := range sources[i] {
+			for _, finding := range scan.file(file) {
+				key := fmt.Sprintf("%s:%d:%s", finding.File, finding.Line, finding.Message)
+				if _, dup := findings[key]; !dup {
+					findings[key] = finding
+					order = append(order, key)
 				}
 			}
 		}
@@ -471,8 +491,9 @@ type custodyPackage struct {
 	dir  string
 	fset *token.FileSet
 	info *types.Info
-	// enclave is enclave.ByteAccess, or nil when the package cannot reach it.
-	enclave  types.Type
+	// enclave is the scanned tree's enclave.ByteAccess, whatever this package imports. It
+	// is nil when no package of the tree reaches go-enclave: then the tree has none.
+	enclave  *types.Named
 	anchor   *custodyAnchor
 	evidence *custodyEvidence
 }
@@ -616,7 +637,10 @@ func (p custodyPackage) borrows(fn *types.Func) bool {
 	}
 	switch t := declaring.Underlying().(type) {
 	case *types.Interface:
-		return types.AssignableTo(p.enclave, declaring)
+		// What it holds can be a ByteAccess or a wrapper that has the method from one,
+		// whatever else it asks for. The method's own type is all that both share. An
+		// interface that constrains a type parameter comes here too.
+		return canBe(fn.Signature(), borrowMethodOf(p.enclave).Signature())
 	case *types.Struct:
 		// Its WithBytes can have another signature, and then it is no ByteAccess.
 		for field := range t.Fields() {
@@ -634,12 +658,55 @@ func (p custodyPackage) isEnclave(t types.Type) bool {
 	return ok && (types.Implements(t, access) || types.Implements(types.NewPointer(t), access))
 }
 
-// byteAccessSeenBy finds enclave.ByteAccess among everything pkg imports, directly or
-// not: a package can use a wrapper without importing go-enclave itself. It returns nil
-// when there is none, and then no value in pkg can be one.
-func byteAccessSeenBy(pkg *types.Package) types.Type {
+// canBe reports whether t is want, or can be for some type arguments: a generic function
+// is judged once, and not for each of its instances.
+func canBe(t, want types.Type) bool {
+	t, want = types.Unalias(t), types.Unalias(want)
+	switch t := t.(type) {
+	case *types.TypeParam:
+		return true
+	case *types.Slice:
+		want, ok := want.(*types.Slice)
+		return ok && canBe(t.Elem(), want.Elem())
+	case *types.Signature:
+		want, ok := want.(*types.Signature)
+		return ok && t.Variadic() == want.Variadic() &&
+			canAllBe(t.Params(), want.Params()) && canAllBe(t.Results(), want.Results())
+	}
+	return types.Identical(t, want)
+}
+
+// canAllBe is canBe for each of a signature's parameters or results.
+func canAllBe(t, want *types.Tuple) bool {
+	if t.Len() != want.Len() {
+		return false
+	}
+	for i := range t.Len() {
+		if !canBe(t.At(i).Type(), want.At(i).Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+// borrowMethodOf returns the WithBytes of an enclave type, or nil if it has none.
+func borrowMethodOf(enclave *types.Named) *types.Func {
+	method, _, _ := types.LookupFieldOrMethod(enclave, false, nil, borrowMethod)
+	if fn, ok := method.(*types.Func); ok {
+		return fn
+	}
+	return nil
+}
+
+// byteAccessOf returns the one enclave.ByteAccess of the packages of a tree, found among
+// everything they import, directly or not. It is nil when none of them reaches
+// go-enclave. When one does and the type is not there as the rules know it, or there are
+// two of it, which no comparison of types would find equal, that is an error: the scan
+// would judge nothing and pass.
+func byteAccessOf(pkgs []*types.Package) (*types.Named, error) {
+	var enclave *types.Package
 	visited := map[*types.Package]struct{}{}
-	pending := []*types.Package{pkg}
+	pending := slices.Clone(pkgs)
 	for len(pending) > 0 {
 		next := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
@@ -648,14 +715,26 @@ func byteAccessSeenBy(pkg *types.Package) types.Type {
 		}
 		visited[next] = struct{}{}
 		if next.Path() == enclavePackage {
-			if access := next.Scope().Lookup(enclaveType); access != nil {
-				return access.Type()
+			if enclave != nil {
+				return nil, fmt.Errorf("custody: %s was loaded twice, so its types cannot be compared", enclavePackage)
 			}
-			return nil
+			enclave = next
+			continue
 		}
 		pending = append(pending, next.Imports()...)
 	}
-	return nil
+	if enclave == nil {
+		return nil, nil
+	}
+
+	if object := enclave.Scope().Lookup(enclaveType); object != nil {
+		if access, ok := object.Type().(*types.Named); ok && types.IsInterface(access) && borrowMethodOf(access) != nil {
+			return access, nil
+		}
+	}
+	return nil, fmt.Errorf("custody: the tree uses %s, which has no interface %s with a method %s; "+
+		"the model has moved and the scanner must be pointed at it rather than left passing vacuously",
+		enclavePackage, enclaveType, borrowMethod)
 }
 
 // borrow records one WithBytes site and reports it if it is outside every
