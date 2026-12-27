@@ -981,6 +981,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return err
 	}
 	fsType = onDisk
+	// ensureFilesystem updates the stored record only; the deferred grow below reads this one.
+	meta.FSType = onDisk
 
 	flags, data := mount.Arguments(opts.ReadOnly, opts.Flags)
 	if err := p.mounter.Mount(ctx, dev, target, fsType, flags, data); err != nil {
