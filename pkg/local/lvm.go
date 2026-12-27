@@ -489,7 +489,7 @@ func dmName(vg, lv string) string {
 // mountpointsFor returns every path the volume is mounted at, matched by major:minor; an unreadable mount table is an error.
 func (p *Provider) mountpointsFor(ctx context.Context, device string) ([]string, error) {
 	if device == "" {
-		return nil, nil
+		return []string{}, nil
 	}
 	return p.mountTable.MountPointsFor(ctx, device)
 }
@@ -497,7 +497,7 @@ func (p *Provider) mountpointsFor(ctx context.Context, device string) ([]string,
 // visibleMountpointsFor returns the paths where the volume is the visible filesystem, the set safe to unmount by path.
 func (p *Provider) visibleMountpointsFor(ctx context.Context, device string) ([]string, error) {
 	if device == "" {
-		return nil, nil
+		return []string{}, nil
 	}
 	return p.mountTable.VisibleMountPointsFor(ctx, device)
 }
