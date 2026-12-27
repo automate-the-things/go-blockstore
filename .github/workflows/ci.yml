@@ -55,9 +55,10 @@ on:
                                         # only retry when a run was never
                                         # created
 
+# Lint, Build and Test run the code of a pull request, and in the merge queue
+# they do so before the merge. Only Security, which uploads findings, has more.
 permissions:
   contents: read
-  security-events: write
 
 env:
   # CUSTOMIZE (go-blockstore, #68): equal to the `go` directive in go.mod.
@@ -105,9 +106,10 @@ jobs:
   # Any doubt is `false`, which runs everything: another event, the label
   # `ci:full`, a checkout that failed or is neither this head nor its merge into
   # the event's base, a merge with a conflict or that git cannot compute, a diff
-  # that fails or is empty, a path git has to quote. The label is read from the
-  # event, so put it on before the push that should run in full; a re-run reads
-  # the old event. internal/guards/ci_workflow_test.go runs all of this.
+  # that fails or is empty, a list of files that cannot be written or read to its
+  # end. The label is read from the event, so put it on before the push that
+  # should run in full; a re-run reads the old event.
+  # internal/guards/ci_workflow_test.go runs all of this.
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -141,6 +143,15 @@ jobs:
         run: |
           set -euo pipefail
           docs_only=false
+          dir=
+          # The host takes a line that starts with `::`, or holds `##[`, as a
+          # command, and a file name can hold a newline. %q leaves one line, but
+          # not every `[` escaped.
+          show() {
+            local text
+            printf -v text '%q' "$2"
+            echo "$1: ${text//'##['/'##\['}"
+          }
           if [ "$EVENT" != pull_request ]; then
             echo "event $EVENT: full CI"
           elif [ "$CI_FULL_LABEL" != false ]; then
@@ -152,19 +163,29 @@ jobs:
             echo "::warning::could not read the checked-out commit: full CI"
           elif [ "$merge" != "$HEAD" ] && [ "$parents" != "$BASE $HEAD" ]; then
             echo "::warning::the checked-out commit is neither $HEAD nor its merge into $BASE: full CI"
+          elif ! dir=$(mktemp -d); then
+            echo "::warning::could not make a temporary directory: full CI"
           # The head is no merge: compute it. Fails on a conflict, and before git 2.38.
-          elif [ "$merge" = "$HEAD" ] && ! merge=$(git merge-tree --write-tree "$BASE" "$HEAD"); then
+          # What git complains about can be text of the pull request: see `show`.
+          elif [ "$merge" = "$HEAD" ] && ! merge=$(git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"); then
             echo "::warning::could not merge $HEAD into $BASE: full CI"
           # --no-renames: a Go file renamed to .md also lists the Go file.
-          elif ! branch_files=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
+          # -z: the real names, each ended by a NUL. No variable can hold that.
+          elif ! git diff --name-only -z --no-renames "$BASE...$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $BASE...$HEAD: full CI"
-          elif ! merge_files=$(git diff --name-only --no-renames "$BASE" "$merge"); then
+          elif ! git diff --name-only -z --no-renames "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $BASE with the merge: full CI"
-          elif [ -z "$branch_files" ] || [ -z "$merge_files" ]; then
+          elif [ ! -s "$dir/branch" ] || [ ! -s "$dir/merge" ]; then
             echo "empty diff: full CI"
+          # The last NUL makes an empty name, which git never lists: the end.
+          elif ! { cat "$dir/branch" "$dir/merge" && printf '\0'; } > "$dir/all"; then
+            echo "::warning::could not write the list of files: full CI"
           else
-            docs_only=true
-            while IFS= read -r f; do
+            while IFS= read -r -d '' f; do
+              if [ -z "$f" ]; then
+                docs_only=true
+                break
+              fi
               # The first pattern that matches wins, so the exceptions lead.
               case "$f" in
                 *.go|testdata/*|*/testdata/*) doc=false ;;
@@ -172,11 +193,13 @@ jobs:
                 *)                            doc=false ;;
               esac
               if [ "$doc" != true ]; then
-                echo "not documentation: $f"
-                docs_only=false
+                show "not documentation" "$f"
                 break
               fi
-            done <<< "$branch_files"$'\n'"$merge_files"
+            done < "$dir/all" || echo "::warning::could not read the list of files: full CI"
+          fi
+          if [ -s "$dir/stderr" ]; then
+            show "git said" "$(cat "$dir/stderr")"
           fi
           echo "docs_only=$docs_only"
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
@@ -188,20 +211,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false  # no step below needs the token
 
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
-
-      - name: Check formatting
-        run: |
-          UNFORMATTED=$(gofmt -l .)
-          if [ -n "${UNFORMATTED}" ]; then
-            echo "Files not formatted:"; echo "${UNFORMATTED}"; exit 1
-          fi
-
-      - name: Vet
-        run: go vet -tags="${BUILD_TAGS}" ./...
 
       # The whole-tree scanners (#47). This job is the gate `make lint` mirrors,
       # and `lint` depends on `guards`, so without this step the scanners would
@@ -216,6 +231,10 @@ jobs:
       # It prints the EXAMINED counts on a passing run, so the log carries the
       # evidence that the sweep read something. A sweep that printed nothing is
       # what opened #47, and it read as clean.
+      #
+      # FIRST, so that no step before it can change what it runs or where: this
+      # is what a docs-only pull request still needs from this job. The commands
+      # and their place are checked by internal/guards/ci_workflow_test.go.
       - name: Guards
         run: |
           go run ./internal/guards/cmd/guards
@@ -224,6 +243,18 @@ jobs:
           # a clean answer from a scanner nobody has watched fail is the defect
           # itself. No -run filter on purpose: one matching nothing prints ok.
           go test -count=1 ./internal/guards/
+
+      - name: Check formatting
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "${UNFORMATTED}" ]; then
+            # Quoted, on one line: see `show` in the changes job.
+            printf -v UNFORMATTED '%q' "${UNFORMATTED}"
+            echo "Files not formatted: ${UNFORMATTED//'##['/'##\['}"; exit 1
+          fi
+
+      - name: Vet
+        run: go vet -tags="${BUILD_TAGS}" ./...
 
       # PREFER THE BAKED BINARY; NEVER INSTALL OVER IT (#30).
       #
@@ -406,6 +437,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    permissions:                # replaces the workflow's, so it names both
+      contents: read
+      security-events: write    # upload the gosec findings
     # Needs only `changes`: starts with build and test, not after lint or them.
     # THE GO TOOLCHAIN IS CGROUP-UNAWARE. Inside a job container capped at
     # 16 GB, `nproc` still reports the HOST's cores and /proc/meminfo the
@@ -506,8 +540,8 @@ jobs:
         # Gitea has no code-scanning API; the upload 404s and fails the job.
         #
         # The fork guard is separate from that: GitHub downgrades the token to
-        # read-only for a pull_request from a fork REGARDLESS of the
-        # `permissions:` block above, so this step would fail with a
+        # read-only for a pull_request from a fork REGARDLESS of this job's
+        # `permissions:` block, so this step would fail with a
         # permissions error on an external contributor's PR even when gosec
         # itself passed — failing the PR for something the contributor cannot
         # fix. Defensive today (version-control.md §3 makes github.com a
@@ -622,6 +656,7 @@ jobs:
     runs-on: ubuntu-latest
     if: always()
     needs: [changes, lint, security, build, test]
+    permissions: {}             # it reads results, not the repository
     steps:
       - name: Fail closed on any non-success
         env:
