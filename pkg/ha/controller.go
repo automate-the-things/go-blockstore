@@ -459,23 +459,23 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 
 // releaseLease retries an unacknowledged release every RenewInterval until ReleaseAttempts or ActionTimeout, then leaves the key to the deadline.
 func (c *Controller) releaseLease(ctx context.Context, lease common.Lease) error {
-	var err error
-	for attempt := 1; attempt <= c.cfg.ReleaseAttempts; attempt++ {
-		if err = lease.Release(ctx); err == nil {
+	for attempt := 1; ; attempt++ {
+		err := lease.Release(ctx)
+		if err == nil {
 			return nil
 		}
-		// Stop at the timeout, not only the attempt count.
-		if ctx.Err() != nil {
-			break
-		}
-		if attempt < c.cfg.ReleaseAttempts {
+		if attempt < c.cfg.ReleaseAttempts && ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
 			case <-c.cfg.Clock.After(c.cfg.RenewInterval):
 			}
 		}
+		// Stop at the timeout, not only the attempt count. The context can end
+		// during the attempt or during the wait after it.
+		if attempt >= c.cfg.ReleaseAttempts || ctx.Err() != nil {
+			return fmt.Errorf("after %d attempts: %w", attempt, err)
+		}
 	}
-	return fmt.Errorf("after %d attempts: %w", c.cfg.ReleaseAttempts, err)
 }
 
 // guardRemaining refuses when too little acknowledged lease remains to start a promotion.

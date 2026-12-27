@@ -16,6 +16,7 @@ package ha
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -458,6 +459,104 @@ func TestReleaseRetriesStopAtTheActionTimeout(t *testing.T) {
 	}
 	if !r.coord.held(r.leaseKey(testVolume)) {
 		t.Fatal("the key was freed by releases the backend never acknowledged")
+	}
+}
+
+// hookedLease runs afterRelease once the wrapped lease has answered a Release.
+type hookedLease struct {
+	common.Lease
+	afterRelease func()
+}
+
+func (l hookedLease) Release(ctx context.Context) error {
+	err := l.Lease.Release(ctx)
+	l.afterRelease()
+	return err
+}
+
+// The error of a failed release names the attempts made, not the configured
+// limit, and no attempt starts once the context has ended.
+func TestReleaseErrorCountsTheAttemptsMade(t *testing.T) {
+	const limit = 3
+
+	cases := map[string]struct {
+		// afterRelease runs at the end of each attempt.
+		afterRelease func(cancel context.CancelFunc)
+		// drive runs while the release is in progress.
+		drive func(t *testing.T, r *rig, cancel context.CancelFunc)
+		want  int
+	}{
+		"all attempts used": {
+			drive: func(t *testing.T, r *rig, _ context.CancelFunc) {
+				for wait := 1; wait < limit; wait++ {
+					r.clock.awaitTimers(t, wait)
+					r.clock.Advance(r.ctrl.cfg.RenewInterval)
+				}
+			},
+			want: limit,
+		},
+		"the context ended during an attempt": {
+			afterRelease: func(cancel context.CancelFunc) { cancel() },
+			want:         1,
+		},
+		"the context ended during the wait": {
+			drive: func(t *testing.T, r *rig, cancel context.CancelFunc) {
+				r.clock.awaitTimers(t, 1)
+				cancel()
+			},
+			want: 1,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			prov := newFakeProvider(common.ReplStateUpToDate, common.ReplRoleSecondary)
+			r := newRig(t, prov, func(cfg *Config) { cfg.ReleaseAttempts = limit })
+
+			lease, err := r.coord.AcquireLease(context.Background(), r.leaseKey(testVolume), time.Hour)
+			if err != nil {
+				t.Fatalf("AcquireLease: %v", err)
+			}
+			unreachable := errors.New("coordinator unreachable")
+			r.coord.setReleaseErr(unreachable)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			hooked := hookedLease{Lease: lease, afterRelease: func() {
+				if tc.afterRelease != nil {
+					tc.afterRelease(cancel)
+				}
+			}}
+
+			result := make(chan error, 1)
+			go func() { result <- r.ctrl.releaseLease(ctx, hooked) }()
+			if tc.drive != nil {
+				tc.drive(t, r, cancel)
+			}
+
+			var got error
+			select {
+			case got = <-result:
+			case <-time.After(waitTimeout):
+				t.Fatal("releaseLease did not return")
+			}
+
+			if !errors.Is(got, unreachable) {
+				t.Errorf("releaseLease = %v, want it to wrap %v", got, unreachable)
+			}
+			if text := fmt.Sprintf("after %d attempts", tc.want); got == nil || !strings.Contains(got.Error(), text) {
+				t.Errorf("releaseLease = %v, want the text %q", got, text)
+			}
+			releases := 0
+			for _, op := range r.coord.recorded() {
+				if op == "Release" {
+					releases++
+				}
+			}
+			if releases != tc.want {
+				t.Errorf("Release was called %d times, want %d", releases, tc.want)
+			}
+		})
 	}
 }
 
