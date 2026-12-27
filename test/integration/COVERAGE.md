@@ -1,6 +1,6 @@
 # Integration coverage
 
-> **Status: REFERENCE** · Scope: the suites that run against real storage · Last verified: 2026-12-24
+> **Status: REFERENCE** · Scope: the suites that run against real storage · Last verified: 2026-12-27
 
 What each integration suite checks on real devices. go-blockstore is a Go library with no
 command line and no server, so the columns are the two providers, not transports.
@@ -26,19 +26,24 @@ Test names leave out the `TestIntegration` prefix.
 |---|---|---|
 | Provision, status, delete | `VolumeLifecycle` | `VolumeLifecycle` |
 | Attach and detach | `VolumeLifecycle` | No |
+| Hostile volume and snapshot names refused | `HostileNamesNeverReachLVM` | No |
 | Mount and unmount, ext4 | `VolumeLifecycle`, `MountOptionsReachTheKernel` | `VolumeLifecycle` |
 | Mount, XFS | No | No |
 | Resize | `VolumeLifecycle` | No |
 | Snapshot and restore | `SnapshotAndRestore` | `VolumeLifecycle` |
 | Restore after the origin has grown | `RestoreAfterGrowingTheOrigin` | No |
 | Restore into a larger volume | No | `VolumeLifecycle` |
+| Restore while the origin is attached | `RestoreDoesNotDisturbAnAttachedOrigin` | No |
 | Wipe on delete | `WipeOnDelete` | No |
-| Encrypted volume | `EncryptedVolume`, `WrongKeyIsRejected` | No |
-| Resize an encrypted volume | `EncryptedVolume`, `DetachedEncryptedResize` | No |
-| Restore an encrypted volume | `EncryptedSourceRestorePreservesTheHeader`, `ReencryptingRestore` | No |
+| Encrypted volume | `EncryptedVolume`, `WrongKeyIsRejected`, `ForeignMappingIsRefused` | No |
+| Usable size of an encrypted volume | `EncryptedVolumeDeliversTheRequestedCapacity`, `EncryptionIsRememberedAcrossDetach` | No |
+| Repair of a missing or wrong LVM tag for the encryption header size | `LegacyVolumeIsRetaggedOnAttach`, `WrongTagIsRefusedThenRepaired` | n/a |
+| Resize an encrypted volume | `EncryptedVolume`, `DetachedEncryptedResize`, `ResizeDoesNotDestroyTheMappingItCannotGrow` | No |
+| Restore an encrypted volume | `EncryptedSourceRestorePreservesTheHeader`, `ReencryptingRestore`, `EncryptedRestoreRefusesAKeyThatWouldNotOpenIt`, `DetachedForeignHeaderReportsCorrectly` | No |
 | Open a volume formatted by `cryptsetup` | `VolumeFormattedByCryptsetupStillOpens` | No |
-| Mount target and propagation checks | `MountRefusesASymlinkedTarget`, `MountPropagationGuard` | No |
+| Mount target and propagation checks | `MountRefusesASymlinkedTarget`, `MountTargetWithASpace`, `MountPropagationGuard`, `MountTableIdentifiesTheDeviceByNumber` | No |
 | Key file placement checks | `KeyFileContainment` | No |
+| Block device size, zeroing and copy | `BlockDeviceOperations`, `CopyMovesAWholeDevice` | No |
 | Leftover mapping report | `OrphanReaper` | n/a |
 | Replication state, promote, demote | n/a | `VolumeLifecycle` |
 | Snapshot refused on a secondary | n/a | `SnapshotRefusedOnSecondary` |
