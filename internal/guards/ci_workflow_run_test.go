@@ -39,7 +39,7 @@ import (
 // its classify and gate steps against small git repositories, and carry the
 // answer from one to the other through the workflow's own names: step id,
 // output, `needs`, `if:` and `env:`. They also run the steps of lint that print
-// names from the tree. The steps are written for a Unix host, and some of the
+// names from the tree, and the one that checks out the commit. The steps are written for a Unix host, and some of the
 // file names here are refused by Windows.
 //
 // The host treats a name it does not know as an empty string, silently. The
