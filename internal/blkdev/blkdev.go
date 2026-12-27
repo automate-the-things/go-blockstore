@@ -26,8 +26,7 @@ import (
 )
 
 // CopyBufferSize is the transfer size, matching the bs=4M the dd invocations
-// used. Large enough that the per-call overhead disappears against the I/O, and
-// small enough to stay off the large-object heap path.
+// used. Large enough that the per-call overhead disappears against the I/O.
 const CopyBufferSize = 4 << 20
 
 // Copy writes the whole of src onto dst and flushes it to stable storage.

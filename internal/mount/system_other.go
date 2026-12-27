@@ -50,21 +50,3 @@ func (systemMounter) Mount(context.Context, string, string, string, uintptr, str
 }
 
 func (systemMounter) Unmount(context.Context, string) error { return errNoMounter }
-
-// The MS_* bits, exported for callers that assert on what a mount was given.
-// The table above is written against the lowercase aliases; these are the same
-// values under the names a caller outside this package would look for.
-const (
-	ReadOnly    = msRDONLY
-	NoSUID      = msNOSUID
-	NoDev       = msNODEV
-	NoExec      = msNOEXEC
-	Synchronous = msSYNCHRONOUS
-	DirSync     = msDIRSYNC
-	NoATime     = msNOATIME
-	NoDirATime  = msNODIRATIME
-	RelATime    = msRELATIME
-	StrictATime = msSTRICTATIME
-	LazyTime    = msLAZYTIME
-	NoSymFollow = msNOSYMFOLLOW
-)
