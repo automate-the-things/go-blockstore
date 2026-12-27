@@ -60,12 +60,34 @@ expect integration-test-drbd "GO_BUILD_TAGS=x" "go test -tags=drbd,drbd_integrat
 expect integration-test-local "GO_BUILD_TAGS=x" "go test -tags=local_integration,x -count=1" GO_BUILD_TAGS=x
 expect security-go "GO_BUILD_TAGS=x" "-severity=medium -confidence=medium -tags=drbd,x ./..." GO_BUILD_TAGS=x
 expect security-go "GO_BUILD_TAGS=x (govulncheck)" 'GOFLAGS="-tags=drbd,x"' GO_BUILD_TAGS=x
+expect gosec "GO_BUILD_TAGS=x" "-severity=medium -confidence=medium -tags=drbd,x ./..." GO_BUILD_TAGS=x
+expect vuln "GO_BUILD_TAGS=x" 'GOFLAGS="-tags=drbd,x"' GO_BUILD_TAGS=x
+expect coverage-report "GO_BUILD_TAGS=x" "go test -tags=drbd,x -race" GO_BUILD_TAGS=x
+expect all "GO_BUILD_TAGS=x (build)" "go build -tags=drbd,x ./..." GO_BUILD_TAGS=x
+expect all "GO_BUILD_TAGS=x (test)" "go test -tags=drbd,x -race" GO_BUILD_TAGS=x
+# From the directories, not the Makefile's PKGS, so a package missing there fails.
+for d in pkg/*/; do
+	p=$(basename "$d")
+	if ! dry "test-$p" >/dev/null; then
+		echo "  FAIL pkg/$p has no test-$p target: add it to PKGS in the Makefile" >&2
+		exit 1
+	fi
+	expect "test-$p" "GO_BUILD_TAGS=x" "go test -tags=drbd,x -race -count=1 -timeout=900s ./pkg/$p/" GO_BUILD_TAGS=x
+	expect "coverage-$p" "GO_BUILD_TAGS=x" "go test -tags=drbd,x -race" GO_BUILD_TAGS=x
+	expect "bench-$p" "GO_BUILD_TAGS=x" "go test -tags=drbd,x -run='^\$' -bench=. -benchmem ./pkg/$p/" GO_BUILD_TAGS=x
+done
 expect golangci-lint "GO_BUILD_TAGS='x y'" "run --timeout=5m --build-tags=drbd,x,y ./..." "GO_BUILD_TAGS=x y"
 expect build "TAGS= GO_BUILD_TAGS=x" "go build -tags=x ./..." TAGS= GO_BUILD_TAGS=x
 
 echo "→ an empty GO_BUILD_TAGS changes nothing"
-for t in build test coverage integration-test integration-test-drbd integration-test-local security-go golangci-lint; do
+for t in build test coverage integration-test integration-test-drbd integration-test-local security-go golangci-lint gosec vuln coverage-report all; do
 	same "$t"
+done
+for d in pkg/*/; do
+	p=$(basename "$d")
+	same "test-$p"
+	same "coverage-$p"
+	same "bench-$p"
 done
 expect build "unset" "go build -tags=drbd ./..."
 expect test "unset" "go test -tags=drbd -race -count=1"
