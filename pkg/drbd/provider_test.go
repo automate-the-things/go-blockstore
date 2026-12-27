@@ -3358,6 +3358,9 @@ func TestMountRejectsABadTargetBeforeFormatting(t *testing.T) {
 			if !errors.Is(err, common.ErrInvalidArgument) {
 				t.Fatalf("Mount = %v, want ErrInvalidArgument", err)
 			}
+			if n := strings.Count(err.Error(), common.ErrInvalidArgument.Error()); n != 1 {
+				t.Errorf("Mount = %q says %q %d times, want once", err, common.ErrInvalidArgument, n)
+			}
 			r.assertNotRan(t, "mkfs")
 			assertNoMount(t, m)
 

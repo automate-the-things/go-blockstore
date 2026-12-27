@@ -971,6 +971,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	// Check the target with mount.Check before the format; Mount pins it again.
 	if targetErr := mount.Check(target); targetErr != nil {
+		// A symlinked target is already reported as an invalid argument.
+		if errors.Is(targetErr, common.ErrInvalidArgument) {
+			return fmt.Errorf("mount target %q: %w", target, targetErr)
+		}
 		return fmt.Errorf("%w: mount target %q: %w", common.ErrInvalidArgument, target, targetErr)
 	}
 
