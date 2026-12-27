@@ -589,6 +589,9 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // dmcrypt.ErrStillLive when that is still there, or when sysfs cannot tell. If nothing was
 // found at first, there is no device to look for.
 //
+// The removal itself is by name too, in go-luks2. So when another mapping takes the name
+// between go-luks2's look and that removal, that other mapping is the one removed.
+//
 // Every other error is returned as it is.
 func (Native) Close(ctx context.Context, name string) error {
 	return closeMapping(ctx, name, closeSteps{
