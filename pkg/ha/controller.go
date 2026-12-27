@@ -552,15 +552,20 @@ func (c *Controller) wait(ctx context.Context, d time.Duration) bool {
 // validateVolumeID rejects separators and control characters, since the id is appended to Config.KeyPrefix.
 func validateVolumeID(volID string) error {
 	if volID == "" {
-		return fmt.Errorf("%w: volume id is empty", common.ErrInvalidArgument)
+		return &common.ArgumentError{Name: "volume id", Reason: "volume id is empty"}
 	}
 	if strings.ContainsRune(volID, '/') {
-		return fmt.Errorf("%w: volume id %q contains %q, which would place its lease key outside the configured prefix",
-			common.ErrInvalidArgument, volID, "/")
+		return &common.ArgumentError{
+			Name:   "volume id",
+			Reason: fmt.Sprintf("volume id %q contains %q, which would place its lease key outside the configured prefix", volID, "/"),
+		}
 	}
 	for _, r := range volID {
 		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: volume id %q contains the control character %U", common.ErrInvalidArgument, volID, r)
+			return &common.ArgumentError{
+				Name:   "volume id",
+				Reason: fmt.Sprintf("volume id %q contains the control character %U", volID, r),
+			}
 		}
 	}
 	return nil
