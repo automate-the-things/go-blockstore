@@ -1893,11 +1893,12 @@ func readCIOutput(file string) map[string]string {
 func TestCIOutputForms(t *testing.T) {
 	t.Parallel()
 	file := filepath.Join(t.TempDir(), "GITHUB_ENV")
-	read := func(content string) (values map[string]string, err error) {
+	read := func(content string) (map[string]string, error) {
 		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err = catchWiring(func() { values = readCIOutput(file) })
+		var values map[string]string
+		err := catchWiring(func() { values = readCIOutput(file) })
 		return values, err
 	}
 	for content, want := range map[string]map[string]string{
