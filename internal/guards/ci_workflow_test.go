@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // These tests ask which jobs .github/workflows/ci.yml runs for an event, and
@@ -572,11 +573,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 		return sc
 	}
 	changing := func(name string, docsOnly bool, files ...string) ciScenario {
-		return pull(name, newCIPull(t, nil, func(r *ciRepo) {
-			for _, file := range files {
-				r.write(file, "changed\n")
-			}
-		}), docsOnly)
+		return pull(name, newCIAdding(t, files...), docsOnly)
 	}
 	// checkedOut is the documentation-only pull request with another commit
 	// checked out than its merge into main.
@@ -1616,6 +1613,26 @@ func newCIPull(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	return p
 }
 
+// newCIAdding is newCIPull for a pull request that adds these files. They are
+// in the commits alone, as no step looks at the files on disk: a file system can
+// refuse a name that git keeps, such as one that is not UTF-8.
+func newCIAdding(t *testing.T, files ...string) ciPull {
+	t.Helper()
+	p := newCIPull(t, nil, nil)
+	r := &ciRepo{t: t, dir: p.dir}
+	blob := r.hash("blob", "changed\n")
+	adding := func(commit string) (tree string) {
+		r.git("read-tree", commit)
+		for _, file := range files {
+			r.git("update-index", "--add", "--cacheinfo", "100644,"+blob+","+file)
+		}
+		return r.git("write-tree")
+	}
+	p.head = r.commitTree(adding(p.head), p.head)
+	r.git("update-ref", "--no-deref", "HEAD", r.commitTree(adding(p.base), p.base, p.head))
+	return p
+}
+
 // newCIHead is the same pull request with its head checked out, not merged.
 func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	t.Helper()
@@ -1714,6 +1731,9 @@ func ciPage(last string) string {
 
 func (r *ciRepo) write(name, content string) {
 	r.t.Helper()
+	if !utf8.ValidString(name) {
+		r.t.Fatalf("not every file system takes the name %q: see newCIAdding", name)
+	}
 	path := filepath.Join(r.dir, filepath.FromSlash(name))
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		r.t.Fatal(err)
@@ -1758,11 +1778,17 @@ func (r *ciRepo) hashCommit(tree string, parents ...string) string {
 	}
 	who := "Test <test@example.invalid> 1700000000 +0000\n"
 	text += "author " + who + "committer " + who + "\nmade by hand\n"
-	file := filepath.Join(r.t.TempDir(), "commit")
+	return r.hash("commit", text)
+}
+
+// hash puts an object into the repository.
+func (r *ciRepo) hash(kind, text string) string {
+	r.t.Helper()
+	file := filepath.Join(r.t.TempDir(), kind)
 	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
 		r.t.Fatal(err)
 	}
-	return r.git("hash-object", "-t", "commit", "-w", file)
+	return r.git("hash-object", "-t", kind, "-w", file)
 }
 
 func (r *ciRepo) git(args ...string) string {
