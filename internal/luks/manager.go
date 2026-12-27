@@ -242,7 +242,7 @@ func (m *Manager) Open(ctx context.Context, volID, device string) error {
 		return m.backend.Open(ctx, device, m.MappingName(volID), key)
 	})
 	if err != nil {
-		return fmt.Errorf("%s: unlocking %s: %w", m.errScope, device, err)
+		return &ManagerError{Scope: m.errScope, Op: opUnlock, Device: device, Err: err}
 	}
 	return nil
 }
