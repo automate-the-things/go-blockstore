@@ -345,12 +345,17 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 	}
 }
 
+// ciUsedName is the scenario of a workspace with the files of an older run.
+const ciUsedName = "a workspace used before"
+
 // ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
 type ciCheckoutCase struct {
 	name   string
 	repo   string // the repository on the host
 	server string // the address of the host; empty for the directory that repo is in
 	commit string // the commit that the host starts the run for
+
+	used func(workspace *ciRepo) // leaves there what an older run left
 }
 
 // The step that lint, build, security and test begin with, against repositories on
@@ -359,11 +364,12 @@ type ciCheckoutCase struct {
 func TestCIWorkflowCheckout(t *testing.T) {
 	t.Parallel()
 	source := readCIWorkflow(t)
+	bare := ciBare(source)
+	cases := ciCheckoutCases(t)
 	for name, source := range map[string]string{
 		"the step":                      source,
-		"the step without its comments": ciBare(source),
+		"the step without its comments": bare,
 	} {
-		cases := ciCheckoutCases(t)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			for i := range cases {
@@ -373,6 +379,25 @@ func TestCIWorkflowCheckout(t *testing.T) {
 						t.Error(err)
 					}
 				})
+			}
+		})
+	}
+
+	// Each mistake names the scenario that must fail for it, and what that one must
+	// say: a scenario that fails for another reason shows nothing.
+	for _, m := range []struct{ name, old, broken, scenario, says string }{
+		{"the old files stay", " -delete\n", "\n", ciUsedName, "the files that differ from the commit"},
+		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			i := slices.IndexFunc(cases, func(c ciCheckoutCase) bool { return c.name == m.scenario })
+			if i < 0 {
+				t.Fatalf("no scenario %q", m.scenario)
+			}
+			broken := replaceInCIStep(t, bare, "lint", "name: "+ciCheckout+"\n", m.old, m.broken)
+			if err := checkCICheckout(t, broken, &cases[i]); err == nil || !strings.Contains(err.Error(), m.says) {
+				t.Errorf("%q with %q in place of %q: %v, want an error with %q", m.scenario, m.broken, m.old, err, m.says)
 			}
 		})
 	}
@@ -387,6 +412,18 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	r.git("tag", "v1", commit) // which the step leaves where it is
 	return []ciCheckoutCase{
 		{name: "a good run", repo: p.dir, commit: commit},
+		{name: ciUsedName, repo: p.dir, commit: commit, used: func(workspace *ciRepo) {
+			workspace.git("init", "--quiet")
+			workspace.git("config", "old.setting", "left")
+			workspace.write("tracked ##[error]a", "left\n")
+			workspace.commit("an older run")
+			workspace.write("a ##[error]b", "left\n")
+			workspace.write("a\n::error::b", "left\n")
+			// Empty, so that its owner can remove it without being root.
+			if err := os.Mkdir(filepath.Join(workspace.dir, "read-only"), 0o500); err != nil {
+				workspace.t.Fatal(err)
+			}
+		}},
 	}
 }
 
@@ -401,6 +438,10 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	if c.used != nil {
+		c.used(workspace)
 	}
 
 	var stdout, stderr string
@@ -464,6 +505,10 @@ func checkCIWorkspace(workspace *ciRepo, commit string) []error {
 	ask("HEAD", commit, "rev-parse", "HEAD")
 	ask("the branch of HEAD", "HEAD", "rev-parse", "--abbrev-ref", "HEAD")
 	ask("the files that differ from the commit", "", "status", "--porcelain", "--ignored")
+	// Git says nothing of an empty directory.
+	if _, err := os.Lstat(filepath.Join(workspace.dir, "read-only")); !errors.Is(err, fs.ErrNotExist) {
+		wrong = append(wrong, fmt.Errorf("the read-only directory of an older run: %w, want none", err))
+	}
 	ask("the branches and tags", "", "for-each-ref")
 	ask("the remotes", "", "remote")
 	// What git init writes is in `core` alone.
