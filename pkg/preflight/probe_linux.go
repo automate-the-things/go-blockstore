@@ -527,15 +527,15 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 			return &CapabilityError{
 				Capability: CapabilityNetAdmin,
 				Cause:      CauseSyscallBlocked,
-				Probe: probe + ", and an UNPRIVILEGED ethtool read on the same socket was refused too, " +
-					"so the ioctl path itself is filtered rather than the capability being absent",
+				Probe: probe + ", and an UNPRIVILEGED ethtool read through the same ioctl did not reach the driver either, " +
+					"which points to a filter on the ioctl path rather than to an absent capability",
 				Err: err,
 			}
 		}
 		return &CapabilityError{
 			Capability: CapabilityNetAdmin,
 			Cause:      CausePrivilegeMissing,
-			Probe: probe + ", and an UNPRIVILEGED ethtool read on the same socket succeeded, " +
+			Probe: probe + ", and an UNPRIVILEGED ethtool read through the same ioctl reached the driver, " +
 				"so the ioctl path is live and the refusal is the capability itself",
 			Err: err,
 		}

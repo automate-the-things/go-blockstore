@@ -1172,6 +1172,36 @@ func TestNetAdminRemedyMatchesTheWitness(t *testing.T) {
 	}
 }
 
+// TestNetAdminProbeDetailMatchesTheReads keeps the finding to what the two
+// reads show: each opens a socket of its own, EOPNOTSUPP counts as reaching the
+// driver without the read succeeding, and a witness can fail without a refusal.
+func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
+	cases := map[string]struct {
+		witness error
+		want    string
+	}{
+		"the driver has no answer to give": {unix.EOPNOTSUPP, "reached the driver"},
+		"the read succeeds":                {nil, "reached the driver"},
+		"the read is refused":              {unix.EPERM, "did not reach the driver either"},
+		"no socket could be made":          {unix.EMFILE, "did not reach the driver either"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyNetAdmin(unix.EPERM, func() error { return tc.witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin(EPERM) reported a pass")
+			}
+			if !strings.Contains(got.Probe, tc.want) {
+				t.Errorf("the finding does not say the unprivileged read %q: %q", tc.want, got.Probe)
+			}
+			if strings.Contains(got.Probe, "same socket") {
+				t.Errorf("the finding says the two reads share a socket: %q", got.Probe)
+			}
+		})
+	}
+}
+
 // TestIsEthtoolReachable pins what counts as the witness having got through.
 func TestIsEthtoolReachable(t *testing.T) {
 	cases := map[string]struct {
