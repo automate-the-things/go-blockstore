@@ -1059,7 +1059,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		fsType = meta.FSType
 	}
 	if fsType == "" {
-		return fmt.Errorf("%w: volume %q was provisioned as a raw device; mounting needs a filesystem type", common.ErrInvalidArgument, meta.Name)
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: fmt.Sprintf("volume %q was provisioned as a raw device; mounting needs a filesystem type", meta.Name),
+		}
 	}
 
 	if primaryErr := p.requirePrimary(ctx, meta.Name); primaryErr != nil {
@@ -1075,9 +1078,9 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	if targetErr := mount.Check(target); targetErr != nil {
 		// A symlinked target is already reported as an invalid argument.
 		if errors.Is(targetErr, common.ErrInvalidArgument) {
-			return fmt.Errorf("mount target %q: %w", target, targetErr)
+			return &DeviceError{Op: opCheckTarget, Target: target, Err: targetErr}
 		}
-		return fmt.Errorf("%w: mount target %q: %w", common.ErrInvalidArgument, target, targetErr)
+		return &common.ArgumentError{Name: "mount target", Reason: fmt.Sprintf("mount target %q", target), Err: targetErr}
 	}
 
 	dev := p.fsDevice(&meta)
@@ -1092,7 +1095,7 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	flags, data := mount.Arguments(opts.ReadOnly, opts.Flags)
 	if err := p.mounter.Mount(ctx, dev, target, fsType, flags, data); err != nil {
-		return fmt.Errorf("mounting volume %q at %q: %w", meta.Name, target, err)
+		return &DeviceError{Op: opMount, Volume: meta.Name, Device: dev, Target: target, Err: err}
 	}
 
 	// Check propagation now, when it is set; off unless configured (MountPropagationPolicy), and a refusal unwinds the mount.
