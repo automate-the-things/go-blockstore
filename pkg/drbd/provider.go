@@ -924,7 +924,7 @@ func (p *Provider) restoreSource(ctx context.Context, spec *common.VolumeSpec) (
 // copyDevice copies one block device onto another.
 func (p *Provider) copyDevice(ctx context.Context, src, dst string) error {
 	if err := p.blockDevices.Copy(ctx, src, dst); err != nil {
-		return fmt.Errorf("copying %q to %q: %w", src, dst, err)
+		return &DeviceError{Op: opCopy, Device: src, Target: dst, Err: err}
 	}
 	return nil
 }
