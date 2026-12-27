@@ -1183,8 +1183,10 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 	// largest write there is. Refusing says so plainly; going ahead would
 	// format a volume for a caller who asked not to change it.
 	if readOnly {
-		return "", fmt.Errorf("%w: volume %q carries no filesystem and a read-only mount cannot create one: mount it read-write once first",
-			common.ErrInvalidArgument, meta.Name)
+		return "", &common.ArgumentError{
+			Name:   "read-only mount",
+			Reason: fmt.Sprintf("volume %q carries no filesystem and a read-only mount cannot create one: mount it read-write once first", meta.Name),
+		}
 	}
 	if mkfsErr := p.mkfs(ctx, fsType, dev); mkfsErr != nil {
 		return "", mkfsErr
