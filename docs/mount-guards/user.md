@@ -92,9 +92,11 @@ This report is not available for replicated volumes.
 
 | What you see | Cause | What to do |
 |---|---|---|
-| Mount refused with `mount-not-propagated` | The directory is private | Follow the steps for your runtime above |
-| Mount refused with `indeterminate` | `/proc` cannot be read, another mount covers the target, or the request ended during the check | Mount `/proc` in the storage container, or remove the other mount. The refused mount can still be in place: look with `findmnt <target>`, and unmount it before you try again |
+| Mount refused with `mount-not-propagated` | The directory is private, or only receives mounts (`rslave`) | Follow the steps for your runtime above |
+| Mount refused with `indeterminate` | `/proc` cannot be read, another mount covers the target, or the request ended during the check | Mount `/proc` in the storage container, without `hidepid`, or remove the other mount. The refused mount can still be in place: look with `findmnt <target>`, and unmount it before you try again |
 | The mount succeeds, but the application sees an empty directory | The check is off, or the application container has the wrong setting | Set `mount_propagation` to `shared`, then check the application's setting |
-| Attach or mount refused: the key file is inside a path handed to the workload | The application could read the key | Move the key file to another place, then change the setting |
-| Attach or mount refused: the key file cannot be resolved | The path is relative, contains `..` or `//`, ends with a slash, or a directory or `/proc` is not readable | Use a clean absolute path, and check that the service can read the directories and `/proc` |
+| Attach or mount refused: the key file is inside a path handed to the workload (`ErrKeyFileInsideVolume`) | The application could read the key | Move the key file to another place, then change the setting |
+| Attach or mount refused: the key file cannot be resolved (`ErrKeyFileUnresolvable`) | The path is relative, contains `..` or `//`, ends with a slash, or a directory or `/proc` is not readable | Use a clean absolute path, and check that the service can read the directories and `/proc` |
+| Startup refused: `mount_propagation` is not one of `unchecked`, `shared` | A misspelling, or upper case | Write `unchecked` or `shared` in lower case |
+| The report of open volumes fails: the node ID cannot be recorded | `node_id`, or the host name, has a character other than letters, digits, `-`, `.`, `_` and `+` | Set `node_id` to a name with only those characters |
 | `orphaned dm-crypt mappings` always says `NOT CHECKED` | Expected. They are reported and never removed | Nothing |
