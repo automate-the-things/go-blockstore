@@ -244,28 +244,34 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 		o(p)
 	}
 	if p.runner == nil {
-		return nil, fmt.Errorf("%w: command runner is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "command runner", Reason: "command runner is nil"}
 	}
 	if p.mounter == nil {
-		return nil, fmt.Errorf("%w: mounter is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "mounter", Reason: "mounter is nil"}
 	}
 	if p.mountTable == nil {
-		return nil, fmt.Errorf("%w: mount table is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "mount table", Reason: "mount table is nil"}
 	}
 	if p.blockDevices == nil {
-		return nil, fmt.Errorf("%w: block devices is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "block devices", Reason: "block devices is nil"}
 	}
 	if p.luks == nil {
-		return nil, fmt.Errorf("%w: luks backend is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "luks backend", Reason: "luks backend is nil"}
 	}
 	// Requiring propagation over a mount table that cannot report it is refused at startup.
 	if !p.mountGuard().Policy.Valid() {
-		return nil, fmt.Errorf("%w: %s is %s, not one of %s",
-			common.ErrInvalidArgument, SettingMountPropagation, cfg.MountPropagation, strings.Join(mountguard.Spellings(), ", "))
+		return nil, &common.ArgumentError{
+			Name: SettingMountPropagation,
+			Reason: fmt.Sprintf("%s is %s, not one of %s",
+				SettingMountPropagation, cfg.MountPropagation, strings.Join(mountguard.Spellings(), ", ")),
+		}
 	}
 	if cfg.MountPropagation == MountPropagationShared && !p.mountGuard().CanReport() {
-		return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
-			common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
+		return nil, &common.ArgumentError{
+			Name: SettingMountPropagation,
+			Reason: fmt.Sprintf("%s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
+				SettingMountPropagation, MountPropagationShared),
+		}
 	}
 	// An injected provider wins over the file setting, for the reason it does
 	// with the replication secret: a caller unsealing from a TPM should not also
@@ -275,14 +281,18 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 	}
 	// Encryption without a key source is refused at construction.
 	if cfg.Encrypted && p.keyProvider == nil {
-		return nil, fmt.Errorf("%w: %s is set but there is no way to obtain the passphrase: set %s or inject a KeyProvider",
-			common.ErrInvalidArgument, SettingEncrypted, SettingLUKSKeyFile)
+		return nil, &common.ArgumentError{
+			Name:   SettingEncrypted,
+			Reason: SettingEncrypted + " is set but there is no way to obtain the passphrase: set " + SettingLUKSKeyFile + " or inject a KeyProvider",
+		}
 	}
 	// And the other way round, because a key that is configured and never used
 	// is a deployment that believes it is encrypting and is not.
 	if !cfg.Encrypted && p.keyProvider != nil {
-		return nil, fmt.Errorf("%w: a LUKS passphrase is configured but %s is not set, so nothing would be encrypted",
-			common.ErrInvalidArgument, SettingEncrypted)
+		return nil, &common.ArgumentError{
+			Name:   SettingEncrypted,
+			Reason: "a LUKS passphrase is configured but " + SettingEncrypted + " is not set, so nothing would be encrypted",
+		}
 	}
 	p.crypt = luks.NewManager(p.luks, p.keyProvider, p.mappingNamespace(), errScope)
 	// An injected provider wins over the file setting, so a caller unsealing
@@ -294,16 +304,19 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 	// brought up with no way to authenticate its peer is a deployment mistake,
 	// and finding out when the first volume is created is finding out late.
 	if p.secrets == nil && !cfg.AllowUnauthenticatedPeers {
-		return nil, fmt.Errorf("%w: no peer authentication is configured: set %s, inject a SecretProvider, or acknowledge the exposure with %s=true",
-			common.ErrInvalidArgument, SettingReplicationSecretFile, SettingAllowUnauthenticatedPeers)
+		return nil, &common.ArgumentError{
+			Name: SettingReplicationSecretFile,
+			Reason: "no peer authentication is configured: set " + SettingReplicationSecretFile +
+				", inject a SecretProvider, or acknowledge the exposure with " + SettingAllowUnauthenticatedPeers + "=true",
+		}
 	}
 
 	// 0750: only root and its group may read the replication topology.
 	if err := os.MkdirAll(cfg.ConfigDir, 0o750); err != nil {
-		return nil, fmt.Errorf("creating %s %q: %w", SettingConfigDir, cfg.ConfigDir, err)
+		return nil, &StateError{Op: opCreateConfigDir, Path: cfg.ConfigDir, Err: err}
 	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating %s %q: %w", SettingStateDir, cfg.StateDir, err)
+		return nil, &StateError{Op: opCreateStateDir, Path: cfg.StateDir, Err: err}
 	}
 
 	// Preflight runs last, after every setting is validated; see requiredCapabilities.
