@@ -494,7 +494,7 @@ func (c *Controller) releaseLease(ctx context.Context, lease common.Lease) error
 		// Stop at the timeout, not only the attempt count. The context can end
 		// during the attempt or during the wait after it.
 		if attempt >= c.cfg.ReleaseAttempts || ctx.Err() != nil {
-			return fmt.Errorf("after %d attempts: %w", attempt, err)
+			return &RetryError{Attempts: attempt, Err: err}
 		}
 	}
 }
