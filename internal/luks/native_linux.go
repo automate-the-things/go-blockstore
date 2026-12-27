@@ -216,6 +216,14 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		if err != nil {
 			return err
 		}
+		if invalid := dmcrypt.ValidateName(name); invalid != nil {
+			// The activation's first check; the look below would run before it.
+			var refusal *dmcrypt.Error
+			if errors.As(invalid, &refusal) {
+				refusal.Op = "Activate"
+			}
+			return invalid
+		}
 		uuid := mappingUUID(header.UUID(), name)
 		_, before, err := findTarget(steps, uuid)
 		if err != nil {
