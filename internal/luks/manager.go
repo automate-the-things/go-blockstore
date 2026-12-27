@@ -156,21 +156,25 @@ func (m *Manager) CryptPath(volID string) string {
 // without a way to obtain keys.
 func (m *Manager) key(ctx context.Context, volID string) (enclave.ByteAccess, error) {
 	if m.keys == nil {
-		return nil, fmt.Errorf("%s: volume %q is encrypted but no KeyProvider is configured", m.errScope, volID)
+		return nil, &ManagerError{Scope: m.errScope, Op: opRequireKeys, VolumeID: volID, Err: ErrNoKeyProvider}
 	}
 	enc, err := m.keys(ctx, volID)
 	if err != nil {
-		return nil, fmt.Errorf("%s: obtaining key for %q: %w", m.errScope, volID, LockedMemoryError(m.errScope, err))
+		return nil, &ManagerError{
+			Scope: m.errScope, Op: opObtainKey, VolumeID: volID, Err: LockedMemoryError(m.errScope, err),
+		}
 	}
 	if enc == nil {
 		// A nil ByteAccess has no methods to call: go-enclave leaves a nil
 		// receiver outside its contract.
-		return nil, fmt.Errorf("%s: KeyProvider returned no usable key for %q", m.errScope, volID)
+		return nil, &ManagerError{Scope: m.errScope, Op: opCheckKey, VolumeID: volID, Err: ErrNoUsableKey}
 	}
 	if !enc.IsAlive() || enc.Size() == 0 {
-		refusal := fmt.Errorf("%s: KeyProvider returned no usable key for %q", m.errScope, volID)
+		refusal := &ManagerError{Scope: m.errScope, Op: opCheckKey, VolumeID: volID, Err: ErrNoUsableKey}
 		if destroyErr := enc.Destroy(); destroyErr != nil {
-			return nil, errors.Join(refusal, fmt.Errorf("%s: releasing it: %w", m.errScope, destroyErr))
+			return nil, errors.Join(refusal, &ManagerError{
+				Scope: m.errScope, Op: opDiscardKey, VolumeID: volID, Err: destroyErr,
+			})
 		}
 		return nil, refusal
 	}
