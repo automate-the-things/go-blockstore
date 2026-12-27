@@ -33,7 +33,6 @@ package luks
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -377,26 +376,28 @@ func (m *Manager) MeasureMapping(ctx context.Context, volID, backing string) (Ma
 		return MappingSize{}, err
 	}
 	if !open {
-		return MappingSize{}, fmt.Errorf("%s: %s has no open mapping to measure", m.errScope, backing)
+		return MappingSize{}, &ManagerError{Scope: m.errScope, Op: opMeasure, Device: backing, Err: ErrNoOpenMapping}
 	}
 
 	offset, err := m.DataOffset(ctx, backing)
 	if err != nil {
 		return MappingSize{}, err
 	}
+	refuse := func(problem string) error {
+		return &MappingError{
+			Scope: m.errScope, Problem: problem, Name: m.MappingName(volID), Device: backing,
+			MappingBytes: info.SizeBytes, DeviceBytes: info.BackingSizeBytes, HeaderBytes: offset,
+		}
+	}
 	if info.SizeBytes <= 0 {
-		return MappingSize{}, fmt.Errorf("%s: the mapping over %s reports a length of %d bytes, which cannot be right",
-			m.errScope, backing, info.SizeBytes)
+		return MappingSize{}, refuse(problemLength)
 	}
 	if info.BackingSizeBytes <= offset {
-		return MappingSize{}, fmt.Errorf("%s: %s is %d bytes, which is no larger than its own %d-byte LUKS header",
-			m.errScope, backing, info.BackingSizeBytes, offset)
+		return MappingSize{}, refuse(problemHeader)
 	}
 	size := MappingSize{MappingBytes: info.SizeBytes, DataBytes: info.BackingSizeBytes - offset}
 	if size.MappingBytes > size.DataBytes {
-		return MappingSize{}, fmt.Errorf("%s: the mapping over %s is %d bytes but the device now holds only %d past its header; "+
-			"the device shrank under a live mapping and no size can be established for it",
-			m.errScope, backing, size.MappingBytes, size.DataBytes)
+		return MappingSize{}, refuse(problemShrunk)
 	}
 	return size, nil
 }
