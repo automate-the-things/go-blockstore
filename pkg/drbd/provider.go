@@ -395,10 +395,15 @@ func (p *Provider) requirePrimary(ctx context.Context, name string) error {
 		return err
 	}
 	if !up {
-		return fmt.Errorf("volume %q: resource is not up: %w", name, common.ErrNotAttached)
+		return &VolumeError{
+			Op:     opRequirePrimary,
+			Volume: name,
+			Reason: fmt.Sprintf("volume %q: resource is not up", name),
+			Err:    common.ErrNotAttached,
+		}
 	}
 	if role != common.ReplRolePrimary {
-		return fmt.Errorf("volume %q: role is %s: %w", name, role, common.ErrNotPrimary)
+		return &RoleError{Op: opRequirePrimary, Volume: name, Role: string(role), Err: common.ErrNotPrimary}
 	}
 	return nil
 }
