@@ -100,5 +100,5 @@ func livenessDetail(configured bool) string {
 	return "NO ORACLE — a mapping made on this boot is reported as " + string(VerdictLive) +
 		" whether or not whatever attached it still exists, so an init container that attached, " +
 		"mounted and exited leaves a mapping nothing here can call abandoned; set Options.LivenessOracle " +
-		"to have the question asked (issue #41)"
+		"to have the question asked"
 }
