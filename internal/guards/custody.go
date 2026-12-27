@@ -176,7 +176,10 @@ var custodyBuildConfigs = []struct {
 //     nothing else: its one allowed borrow passes the method's own callback,
 //     unchanged, to the WithBytes of the ByteAccess it embeds. A closure, another
 //     function value, another enclave and a method value are findings there too, and
-//     so is any other use of the callback or the receiver in the method's body. Nothing calls lentKey's own WithBytes
+//     so is any other use of the callback or the receiver in the method's body. The
+//     forward must also be evaluated in the method's own body, outside any function
+//     literal, with its result kept: on the right of an assignment or a definition, or
+//     returned. Nothing calls lentKey's own WithBytes
 //     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
@@ -816,8 +819,10 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 		if window.Forwards && !p.forwards(sel, call) {
 			return []Finding{{
 				File: rel, Line: p.line(sel.Sel.Pos()),
-				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s). "+
-					"This borrow hands the bytes to another function, through another value or from another enclave, or the method uses its callback or its receiver elsewhere, where either can be changed or handed on, and that function can read them.",
+				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s), "+
+					"in its own body and outside any function literal, keeping the result: assigned, defined or returned. "+
+					"This borrow hands the bytes to another function, through another value or from another enclave, or the method uses its callback or its receiver elsewhere, where either can be changed or handed on, "+
+					"or the borrow can outlive the method or lose its error.",
 					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
 			}}
 		}
@@ -842,7 +847,8 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 
 // forwards reports whether call, the call of the borrow sel in the method p.decl, passes
 // that method's own function parameter to the WithBytes of the ByteAccess its receiver
-// embeds, and the method uses that parameter and its receiver nowhere else.
+// embeds, the method uses that parameter and its receiver nowhere else, and it keeps the
+// call's result in its own body (resultUsed).
 func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
 	decl := p.decl
 	if call == nil || len(call.Args) != 1 || decl == nil || decl.Recv == nil ||
@@ -877,7 +883,7 @@ func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool
 			isParam = isParam || param != nil && p.info.Defs[name] == param
 		}
 	}
-	return isParam && p.usedOnlyBy(decl.Body, recv, arg)
+	return isParam && resultUsed(decl.Body, call) && p.usedOnlyBy(decl.Body, recv, arg)
 }
 
 // usedOnlyBy reports whether body uses what the identifiers in call refer to, the receiver
@@ -899,6 +905,39 @@ func (p custodyPackage) usedOnlyBy(body ast.Node, call ...*ast.Ident) bool {
 		return only
 	})
 	return only
+}
+
+// resultUsed reports whether call is evaluated in body itself, outside every function
+// literal, as the whole of an operand whose value is kept: the right side of an
+// assignment or a definition to a name other than _, or a result of a return. Only then
+// has the borrow ended when the method goes on, and its error reaches somebody. A call
+// run by go or deferred, one in a function literal, and one whose result is dropped, given
+// to _ or passed on, are none of these.
+func resultUsed(body ast.Node, call *ast.CallExpr) bool {
+	is := func(expr ast.Expr) bool { return ast.Unparen(expr) == call }
+	kept := func(name ast.Expr) bool {
+		id, ok := name.(*ast.Ident)
+		return !ok || id.Name != "_"
+	}
+	used := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.AssignStmt:
+			for i, rhs := range n.Rhs {
+				used = used || is(rhs) && len(n.Lhs) == len(n.Rhs) && kept(n.Lhs[i])
+			}
+		case *ast.ValueSpec:
+			for i, value := range n.Values {
+				used = used || is(value) && len(n.Names) == len(n.Values) && kept(n.Names[i])
+			}
+		case *ast.ReturnStmt:
+			used = used || slices.ContainsFunc(n.Results, is)
+		}
+		return !used
+	})
+	return used
 }
 
 // genDecl applies rule 4 to exported interface methods and func types.

@@ -1,10 +1,10 @@
 // A fixture, not real code: lentKey's WithBytes as the linux build has it. It is
 // in the forwarding window, but it does more than forward: it passes a callback of its
-// own, so the bytes reach a function that can read them, or forwards from a receiver it
-// has changed or let change: by an assignment, through an address, or by a method on a
-// pointer, called or taken as a value, of the receiver or of a field of it. The scan reads
-// one declaration of the method for each configuration, so these share this body, and
-// each forwards from a branch of its own.
+// own, forwards from a receiver it has changed or let change (by an assignment, through
+// an address, by a method on a pointer of the receiver or of a field), or forwards in a
+// way whose result is not used in its own body: run by go, deferred, in a function
+// literal, or dropped. The scan reads one declaration for each configuration, so these
+// share this body, and each forwards from a branch of its own.
 
 package luks
 
@@ -36,6 +36,20 @@ func (k lentKey) WithBytes(fn func([]byte) error) error {
 	case 5:
 		_ = k.m.Format(nil, "", "") // a method on the pointer of a field
 		return k.ByteAccess.WithBytes(fn)
+	case 6:
+		go k.ByteAccess.WithBytes(fn) // run by go: it returns while fn reads
+		return nil
+	case 7:
+		defer k.ByteAccess.WithBytes(fn) // deferred: its error is lost
+		return nil
+	case 8:
+		go func() error { return k.ByteAccess.WithBytes(fn) }() // in a function literal run by go
+		return nil
+	case 9:
+		return func() error { return k.ByteAccess.WithBytes(fn) }() // in a function literal called at once
+	case 10:
+		k.ByteAccess.WithBytes(fn) // its result dropped
+		return nil
 	}
 	return k.ByteAccess.WithBytes(func(b []byte) error { return fn(b) })
 }

@@ -106,7 +106,12 @@ var plantedViolations = map[string][]Finding{
 		{File: "internal/luks/lentkey_linux.go", Line: 31},  // a method on its pointer
 		{File: "internal/luks/lentkey_linux.go", Line: 35},  // the same, as a method value
 		{File: "internal/luks/lentkey_linux.go", Line: 38},  // a method on a field's pointer
-		{File: "internal/luks/lentkey_linux.go", Line: 40},  // a callback of its own
+		{File: "internal/luks/lentkey_linux.go", Line: 40},  // run by go
+		{File: "internal/luks/lentkey_linux.go", Line: 43},  // deferred
+		{File: "internal/luks/lentkey_linux.go", Line: 46},  // in a function literal run by go
+		{File: "internal/luks/lentkey_linux.go", Line: 49},  // in a function literal called at once
+		{File: "internal/luks/lentkey_linux.go", Line: 51},  // its result dropped
+		{File: "internal/luks/lentkey_linux.go", Line: 54},  // a callback of its own
 		{File: "internal/luks/lentkey_windows.go", Line: 9}, // its parameter, assigned to first
 		// Rule 2: each key-taking Backend method, called from outside internal/luks.
 		{File: "pkg/other/custody_fixture.go", Line: 33}, // b.Format
@@ -241,6 +246,8 @@ func (k *lentKey) swap() { k.ByteAccess = other }
 
 func keep(lentKey) {}
 
+func wrap(err error) error { return err }
+
 var (
 	other   enclave.ByteAccess
 	discard = func([]byte) error { return nil }
@@ -269,6 +276,16 @@ func (k lentKey) WithBytes(fn func([]byte) error) error {
 		"the same, as a method value":   {"\tswap := k.swap\n\tswap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"the same, on a field":          {"\tk.slot.clear()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
 		"the receiver, passed on":       {"\tkeep(k)\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"its result defined":            {"\tvar err = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"its result assigned":           {"\tvar err error\n\terr = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"its result looked at in an if": {"\tif err := k.ByteAccess.WithBytes(fn); err != nil {\n\t\treturn err\n\t}\n\treturn nil\n", false},
+		"run by go":                     {"\tgo k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"deferred":                      {"\tdefer k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"in a literal run by go":        {"\tgo func() error { return k.ByteAccess.WithBytes(fn) }()\n\treturn nil\n", true},
+		"in a literal called at once":   {"\treturn func() error { return k.ByteAccess.WithBytes(fn) }()\n", true},
+		"its result dropped":            {"\tk.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"its result given to the blank": {"\t_ = k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"its result passed on":          {"\treturn wrap(k.ByteAccess.WithBytes(fn))\n", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
