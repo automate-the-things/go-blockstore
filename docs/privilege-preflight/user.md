@@ -1,6 +1,6 @@
 # Privilege preflight: user guide
 
-> **Status: NORMATIVE** · Scope: privilege-preflight · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: privilege-preflight · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 At startup, the storage service tests whether it may use the kernel features it needs.
@@ -51,6 +51,8 @@ Use the setting `preflight`.
 | `all` | Checks everything, for example before you turn on encryption |
 | `off` | Checks nothing. Only for a service that never attaches or mounts |
 
+The service refuses any other value.
+
 Do not use `off` to get past a refusal. The same operation fails later, with a less
 helpful message.
 
@@ -63,7 +65,9 @@ make preflight-matrix
 ```
 
 It starts containers with known faults and checks that each is recognised. It needs
-Docker, Go and `/dev/mapper/control` on the host.
+Docker, Go and `/dev/mapper/control` on the host. The host must use Docker's default
+AppArmor profile, and the `drbd` module must not be loaded. Otherwise the test for that
+fault fails.
 
 ## Troubleshooting
 
