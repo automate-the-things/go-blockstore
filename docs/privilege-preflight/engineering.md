@@ -36,11 +36,14 @@ err := preflight.Check(ctx,
 | Name | Probe | Needs |
 |---|---|---|
 | `device-mapper` | Opens `/dev/mapper/control` and asks for the version | The device and permission to open it, `CAP_SYS_ADMIN`, `ioctl` in seccomp |
-| `mount` | Tries a remount of a temporary directory that is not a mount. `EINVAL` is the pass | `CAP_SYS_ADMIN`, seccomp, a security profile that allows it |
+| `mount` | Tries a remount of a temporary directory that is not a mount. `EINVAL` is the pass | `CAP_SYS_ADMIN`, `mount` in seccomp, a security profile that allows it, a writable temporary directory |
 | `kernel-keyring` | Exercises the keyring calls through go-luks2 | `add_key`, `keyctl`, `request_key` in seccomp |
-| `net-admin` | A privileged ethtool read on `lo` | `CAP_NET_ADMIN` |
-| `drbd-control` | Looks up the generic-netlink family `drbd` | The `drbd` module, socket calls in seccomp |
+| `net-admin` | A privileged ethtool read on `lo` | `CAP_NET_ADMIN`, `socket` and `ioctl` in seccomp |
+| `drbd-control` | Looks up the generic-netlink family `drbd` | The `drbd` module, `socket`, `sendto` and `recvfrom` in seccomp |
 | `mount-propagation` | None. Reported by [mount-guards](../mount-guards/engineering.md) only | |
+
+The temporary directory is `$TMPDIR`, or `/tmp` if that is not set. In a container with a
+read-only root filesystem and no writable `/tmp`, the `mount` probe is `indeterminate`.
 
 Passing `mount-propagation` to `Check` returns an `UnknownCapabilityError`, because
 propagation is a property of a mount that does not exist yet.
@@ -48,7 +51,9 @@ propagation is a property of a mount that does not exist yet.
 ## Modes
 
 Both providers read the setting `preflight`. An empty value means `configured`. Any
-other value that is not in the table is refused with `common.ErrInvalidArgument`.
+other value that is not in the table is refused with `common.ErrInvalidArgument`. In Go,
+`local.New` takes the mode as `Options.Preflight`: `local.PreflightConfigured`,
+`local.PreflightAll` or `local.PreflightOff`. `drbd.New` takes only the settings map.
 
 | Mode | Probes |
 |---|---|
@@ -124,8 +129,9 @@ The device-mapper ioctl serves as a witness, because it needs the same
 
 Everything fails closed.
 
-- `Check` runs each named probe once and joins the failures. Use `errors.As` to get a
-  `CapabilityError`.
+- `Check` runs each named probe once, in the order of the capability names, and joins the
+  failures with `errors.Join`. `errors.As` finds only the first `CapabilityError`. To
+  handle each one, take the list from the error's `Unwrap() []error` method.
 - An empty list returns `ErrNoCapabilities`. A capability without a probe returns an
   `UnknownCapabilityError`. Both match `ErrUnavailable`.
 - An error that a probe does not recognise becomes `indeterminate`.
@@ -155,7 +161,8 @@ None.
 | `make preflight-matrix` | The real probes in real containers | Docker, Go and `/dev/mapper/control` |
 
 `make ci` does not include the matrix. `PREFLIGHT_MATRIX_IMAGE` replaces the default
-image `alpine:3`. Row 5 needs a host where Docker applies its default AppArmor profile.
+image `alpine:3`. To use another Docker-compatible command, pass it to the script as its
+first argument. Row 5 needs a host where Docker applies its default AppArmor profile.
 Row 14 needs a host where the `drbd` module is not loaded.
 
 ### The preflight matrix
