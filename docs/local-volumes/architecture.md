@@ -1,6 +1,6 @@
 # Local volumes: architecture
 
-> **Status: NORMATIVE** · Scope: local-volumes · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: local-volumes · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Problem
@@ -10,7 +10,7 @@ A single node needs durable volumes that can be resized, snapshotted and encrypt
 ## Chosen shape
 
 - A volume is one LVM logical volume in one volume group. The volume ID is the logical volume's name.
-- LVM, the device's signature and the kernel mount table are the only state. The provider keeps no database and no in-memory table, so a restarted process sees the same volumes.
+- LVM, the device's signature, the open device-mapper mappings and the kernel mount table are the only state. The provider keeps no database and no in-memory table, so a restarted process sees the same volumes.
 - Facts that cannot be read back from a detached volume are stored as LVM tags on it.
 - LVM and filesystem tools run as subprocesses with separate arguments. Mounting, reading the mount table, block copies and zeroing use system calls. The provider does not run `mount`, `umount`, `findmnt`, `dd` or `blkdiscard`, and they need not be installed.
 - A per-volume file lock serializes state changes between processes on the node.
@@ -23,7 +23,7 @@ A single node needs durable volumes that can be resized, snapshotted and encrypt
 | `mount(8)` and `umount(8)` | They resolve the target path again, so a symlink could redirect the mount. The system calls act on a pinned target |
 | An in-process mutex | It does not serialize two processes over one volume group |
 | Snapshot-backed clones as restored volumes | A restored volume would depend on its source. A full copy can outlive it |
-| Automatic activation of volumes at boot | Attachment is an explicit decision, so volumes are created with autoactivation off |
+| Automatic activation of volumes at boot | Attachment is an explicit decision, so volumes are created with autoactivation off. LVM does not accept that setting for a snapshot, whose activation follows its origin |
 
 ## Component boundaries
 
