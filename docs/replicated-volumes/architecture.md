@@ -1,6 +1,6 @@
 # Replicated volumes: architecture
 
-> **Status: NORMATIVE** · Scope: replicated-volumes · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: replicated-volumes · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Problem
@@ -62,9 +62,11 @@ The provider implements the interface described in
 
 1. The caller provisions the volume on both nodes. Each node writes a state
    record, creates the backing volume, writes the resource file, creates the
-   DRBD metadata and brings the resource up.
+   DRBD metadata and brings the resource up. A restore copies the snapshot into
+   the new backing volume before the resource file is written.
 2. The operator runs the first synchronisation from one side.
-3. One node is promoted. Promotion opens the encrypted container, if there is one.
+3. One node is promoted. If the volume is encrypted, promotion opens the container.
+   The first promotion creates the container on the empty device.
 4. That node mounts the volume. The first read-write mount creates the
    filesystem on an empty device.
 5. While the nodes are connected, every write goes to both backing volumes before it
@@ -84,7 +86,9 @@ mode `0600`. Anyone who can read a backup of the directory has the secret.
 container. The feature does not defend against that.
 
 **Commands.** The provider runs a fixed list of programs without a shell
-(`pkg/drbd/exec.go`). Names are validated before they reach a command line.
+(`allowedBinaries` in `pkg/drbd/exec.go`). Names are validated before they reach a
+command line. Mounting, copying, zeroing and encryption run inside the process, not
+through a program.
 
 ## What it deliberately does not do
 
