@@ -1916,7 +1916,7 @@ func (p *Provider) Promote(ctx context.Context, volID string) error {
 	}
 
 	if err := p.drbdadm(ctx, "primary", meta.Name); err != nil {
-		return fmt.Errorf("promoting volume %q: %w", meta.Name, err)
+		return &VolumeError{Op: opPromote, Volume: meta.Name, Err: err}
 	}
 
 	// Open the container after the role change; a no-op for an unencrypted volume.
@@ -1928,7 +1928,12 @@ func (p *Provider) Promote(ctx context.Context, volID string) error {
 		cleanupCtx, cancel := cleanupContext(ctx)
 		defer cancel()
 		if demoteErr := p.drbdadm(cleanupCtx, "secondary", meta.Name); demoteErr != nil {
-			return errors.Join(err, fmt.Errorf("demoting volume %q after a failed unlock: %w", meta.Name, demoteErr))
+			return errors.Join(err, &VolumeError{
+				Op:     opDemote,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("demoting volume %q after a failed unlock", meta.Name),
+				Err:    demoteErr,
+			})
 		}
 		return err
 	}
