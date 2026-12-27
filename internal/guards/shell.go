@@ -14,8 +14,6 @@
 package guards
 
 import (
-	"bufio"
-	"os"
 	"strings"
 )
 
@@ -62,58 +60,20 @@ func FailOpenShell() Scanner {
 		Name: "no-unexplained-fail-open",
 		What: "a swallowed exit status makes a failing command look like a clean one",
 		Scan: func(root string) (Result, error) {
-			files, err := walk(root, func(rel string) bool {
-				if _, managed := fleetManagedFiles[rel]; managed {
-					return false
-				}
-				return hasExt(rel, ".sh", ".yml", ".yaml") ||
-					rel == "Makefile" || strings.HasSuffix(rel, "/Makefile")
-			})
-			if err != nil {
-				return Result{}, err
-			}
-
-			result := Result{Examined: files}
-			for _, rel := range files {
-				findings, err := scanShellForFailOpen(root, rel)
-				if err != nil {
-					return Result{}, err
-				}
-				result.Findings = append(result.Findings, findings...)
-			}
-			return result, nil
+			return scanFiles(root, func(rel string) bool {
+				_, managed := fleetManagedFiles[rel]
+				return !managed && isShellBearing(rel)
+			}, scanShellForFailOpen)
 		},
 	}
 }
 
 // scanShellForFailOpen reads one file and reports unexplained exit-swallows.
 func scanShellForFailOpen(root, rel string) ([]Finding, error) {
-	// #nosec G304 -- rel comes from walk over the repository tree.
-	handle, err := os.Open(filepathJoin(root, rel))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = handle.Close() }()
-
-	var (
-		findings []Finding
-		previous string
-		number   int
-	)
-
-	scanner := bufio.NewScanner(handle)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		number++
-
-		if !isFailOpen(line) {
-			previous = line
-			continue
-		}
-		if strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
-			previous = line
-			continue
+	var findings []Finding
+	err := scanLines(root, rel, func(number int, previous, line string) {
+		if !isFailOpen(line) || strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
+			return
 		}
 		findings = append(findings, Finding{
 			File: rel, Line: number,
@@ -122,9 +82,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 				"Either handle the failure, or keep it and say why with a `# " + failOpenMarker + " <reason>` " +
 				"comment on this line or the one above.",
 		})
-		previous = line
-	}
-	if err := scanner.Err(); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 	return findings, nil
