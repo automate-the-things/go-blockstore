@@ -1,6 +1,6 @@
 # Privilege preflight: architecture
 
-> **Status: NORMATIVE** · Scope: privilege-preflight · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: privilege-preflight · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Problem
@@ -50,8 +50,9 @@ The workload needs no privilege at all. If it does, the deployment has the wrong
 shape. There is one exception on the storage side: see the Kubernetes limit below.
 
 - **Do not hand the key to the workload** by environment variable, shared file or API.
-  The key-file guard in [mount-guards](../mount-guards/architecture.md) refuses one
-  mistake: a key file inside a mounted volume. The rest is a review rule. No test in
+  For local volumes, the key-file guard in
+  [mount-guards](../mount-guards/architecture.md) refuses one mistake: a key file
+  inside a mounted volume. The rest is a review rule. No test in
   this repository covers it.
 - **Name an owner for detach.** An init container may attach and mount for a pod, if the
   mount outlives it and stays in the pod's mount namespace. When it exits, nobody is
@@ -81,10 +82,13 @@ Granting one lifts none of the others.
 
 ## Data flow
 
-1. The provider derives the needed capabilities from its configuration.
+1. The provider validates its configuration and derives the needed capabilities from
+   it. If none are needed, or the checks are switched off, no probe runs.
 2. The preflight runs one probe for each capability against the running kernel.
 3. Each failed probe gives a cause and a fix. All failures are returned together.
-4. If any probe fails, the provider is not built. Nothing is stored.
+4. If any probe fails, the provider is not built. No volume is touched. The DRBD
+   provider creates its configuration and state directories before the preflight, so
+   they remain after a refusal.
 
 ## Trust boundaries
 
