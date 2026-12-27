@@ -98,9 +98,10 @@
 // it is a MEASURED constant: see luksHeaderBytes for the derivation, against
 // cryptsetup 2.7.0 and again against go-luks2. Two tests re-derive it from a
 // real container rather than trusting the comment —
-// TestNativeFormatProducesTheHeaderTheSizingConstantAssumes on every `go test`,
-// and TestIntegrationEncryptedVolumeDeliversTheRequestedCapacity on every
-// integration run.
+// TestNativeFormatProducesTheHeaderTheSizingConstantAssumes, in
+// internal/luks/native_linux_test.go, on every `go test`, and
+// TestIntegrationEncryptedVolumeDeliversTheRequestedCapacity, in this package,
+// on every integration run.
 //
 // What an EXISTING container costs is read from that container's own header
 // instead of assumed, because a volume restored from an encrypted snapshot
