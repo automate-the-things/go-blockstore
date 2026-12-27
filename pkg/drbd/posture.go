@@ -16,8 +16,6 @@
 package drbd
 
 import (
-	"sort"
-
 	"github.com/jeremyhahn/go-blockstore/internal/posture"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
@@ -56,27 +54,11 @@ var guardNames = map[preflight.Capability]string{
 // package can do in general. The capability half is derived by the same function
 // New runs, so the report cannot claim a check New did not make.
 func (p *Provider) Posture() Posture {
-	report := Posture{Component: "drbd"}
-
-	checked := make(map[preflight.Capability]struct{})
 	// The same arguments New passes to runPreflight; keep them identical.
-	for _, capability := range requiredCapabilities(p.injected, p.cfg.Encrypted, p.cfg.Preflight) {
-		checked[capability] = struct{}{}
-	}
-
-	all := make([]preflight.Capability, 0, len(guardNames))
-	for capability := range guardNames {
-		all = append(all, capability)
-	}
-	sort.Slice(all, func(i, j int) bool { return guardNames[all[i]] < guardNames[all[j]] })
-
-	for _, capability := range all {
-		_, active := checked[capability]
-		report.Guards = append(report.Guards, GuardStatus{
-			Name:   guardNames[capability],
-			Active: active,
-			Detail: preflightDetail(active),
-		})
+	checked := requiredCapabilities(p.injected, p.cfg.Encrypted, p.cfg.Preflight)
+	report := Posture{
+		Component: "drbd",
+		Guards:    posture.CapabilityGuards(guardNames, checked, SettingPreflight),
 	}
 
 	report.Guards = append(report.Guards,
@@ -98,14 +80,6 @@ func (p *Provider) Posture() Posture {
 		},
 	)
 	return report
-}
-
-// preflightDetail says why a startup check is or is not running.
-func preflightDetail(active bool) string {
-	if active {
-		return "verified at startup"
-	}
-	return "not required by this configuration, or preflight is off (" + SettingPreflight + ")"
 }
 
 // propagationDetail says what the propagation guard will do, or what turns it
