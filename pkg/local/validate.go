@@ -106,10 +106,16 @@ func sortedFSTypes() []string {
 func validateMountFlags(readOnly bool, flags []string) error {
 	for _, f := range flags {
 		if _, ok := mount.Lookup(f); !ok {
-			return fmt.Errorf("%w: mount flag %q is not permitted", common.ErrInvalidArgument, f)
+			return &common.ArgumentError{
+				Name:   "mount flag",
+				Reason: fmt.Sprintf("mount flag %q is not permitted", f),
+			}
 		}
 		if readOnly && f == "rw" {
-			return fmt.Errorf("%w: mount flag %q contradicts MountOptions.ReadOnly", common.ErrInvalidArgument, f)
+			return &common.ArgumentError{
+				Name:   "mount flag",
+				Reason: fmt.Sprintf("mount flag %q contradicts MountOptions.ReadOnly", f),
+			}
 		}
 	}
 	return nil
