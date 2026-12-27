@@ -26,6 +26,16 @@ type ContentsAs[T any] interface {
 
 func ReadAs[T any](c ContentsAs[T], fn func(T) error) error { return c.WithBytes(fn) }
 
+// A constraint that []byte satisfies lets the method be an enclave's.
+
+func ReadBytes[T ~[]byte](c ContentsAs[T], fn func(T) error) error { return c.WithBytes(fn) }
+
+func ReadSlice[S ~[]E, E any](c ContentsAs[S], fn func(S) error) error { return c.WithBytes(fn) }
+
+type Same[T any] interface{ ~[]byte | ~[]T }
+
+func ReadSame[S Same[E], E any](c ContentsAs[S], fn func(S) error) error { return c.WithBytes(fn) }
+
 // Call selects no method: its caller did.
 
 func Call(borrow func(func([]byte) error) error) error { return borrow(nil) }
@@ -43,3 +53,15 @@ type BufferOf[T any] interface {
 }
 
 func FillOf[T any](b BufferOf[T]) error { return b.WithBytes(nil) }
+
+// []byte does not satisfy these constraints, so no enclave has the method.
+
+func ReadText[T ~string](c ContentsAs[T], fn func(T) error) error { return c.WithBytes(fn) }
+
+func ReadKey[T comparable](c ContentsAs[T], fn func(T) error) error { return c.WithBytes(fn) }
+
+type SliceOf[E any] interface {
+	WithBytes(fn func([]E) error) error
+}
+
+func ReadWords[E ~uint32](c SliceOf[E], fn func([]E) error) error { return c.WithBytes(fn) }

@@ -664,7 +664,9 @@ func canBe(t, want types.Type) bool {
 	t, want = types.Unalias(t), types.Unalias(want)
 	switch t := t.(type) {
 	case *types.TypeParam:
-		return true
+		constraint, ok := t.Constraint().Underlying().(*types.Interface)
+		// With another type parameter in it, the constraint has no answer of its own.
+		return !ok || mentionsTypeParam(t.Constraint()) || types.Satisfies(want, constraint)
 	case *types.Slice:
 		want, ok := want.(*types.Slice)
 		return ok && canBe(t.Elem(), want.Elem())
@@ -687,6 +689,42 @@ func canAllBe(t, want *types.Tuple) bool {
 		}
 	}
 	return true
+}
+
+// mentionsTypeParam reports whether t is written with a type parameter. What a defined
+// type is made of can only have those it is given as arguments.
+func mentionsTypeParam(t types.Type) bool {
+	var parts []types.Type
+	switch t := types.Unalias(t).(type) {
+	case *types.TypeParam:
+		return true
+	case *types.Named:
+		parts = slices.Collect(t.TypeArgs().Types())
+	case *types.Map:
+		parts = []types.Type{t.Key(), t.Elem()}
+	case interface{ Elem() types.Type }: // an array, a channel, a pointer or a slice
+		parts = []types.Type{t.Elem()}
+	case *types.Signature:
+		parts = []types.Type{t.Params(), t.Results()}
+	case *types.Tuple:
+		for v := range t.Variables() {
+			parts = append(parts, v.Type())
+		}
+	case *types.Struct:
+		for field := range t.Fields() {
+			parts = append(parts, field.Type())
+		}
+	case *types.Union:
+		for term := range t.Terms() {
+			parts = append(parts, term.Type())
+		}
+	case *types.Interface:
+		parts = slices.Collect(t.EmbeddedTypes())
+		for method := range t.ExplicitMethods() {
+			parts = append(parts, method.Signature())
+		}
+	}
+	return slices.ContainsFunc(parts, mentionsTypeParam)
 }
 
 // borrowMethodOf returns the WithBytes of an enclave type, or nil if it has none.
