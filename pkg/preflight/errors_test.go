@@ -410,6 +410,13 @@ func TestIndeterminatePropagationHasItsOwnRemedy(t *testing.T) {
 	if !strings.Contains(err.Remedy(), "/proc") {
 		t.Errorf("the remedy does not point at /proc: %s", err.Remedy())
 	}
+	// hidepid hides other users' processes, never a process from itself.
+	if strings.Contains(err.Remedy(), "hidepid") {
+		t.Errorf("the remedy blames hidepid, which cannot hide /proc/self: %s", err.Remedy())
+	}
+	if !strings.Contains(err.Remedy(), "another PID namespace") {
+		t.Errorf("the remedy does not name a /proc of another PID namespace: %s", err.Remedy())
+	}
 	if !errors.Is(err, ErrIndeterminate) {
 		t.Error("an indeterminate propagation finding does not match ErrIndeterminate")
 	}
