@@ -1707,7 +1707,7 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			activate: appears(tableless), err: context.Canceled, stillLive: []string{"dm-1", own.uuid}},
 		"device-mapper does not answer afterwards": {
 			activate:  func(_ *testing.T, m *fakeMapper) { m.err = errStatus },
-			stillLive: []string{own.uuid, errStatus.Error()}},
+			stillLive: []string{own.uuid, errStatus.Error(), "another caller's"}},
 
 		"a clean rollback":                             {},
 		"another container's mapping":                  {activate: appears(foreign)},
@@ -1757,6 +1757,107 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			}
 			if want := device + ": " + failure.Error(); tc.stillLive == nil && err.Error() != want {
 				t.Errorf("openMapping = %q, want %q as it was", err, want)
+			}
+		})
+	}
+}
+
+// The header's lock is shared, so another open of the same container and name can succeed
+// between an open's look at device-mapper and its activation. An open that fails then, and
+// is known to have made no target, does not report the other's healthy mapping. One that
+// is not known to have made none reports it, and says that it can be another's.
+func TestFailedOpenRacesOneThatSucceeds(t *testing.T) {
+	device := newFastContainerFile(t)
+	const mapping = "bs-vg_vol"
+	own := fakeTarget{fakeBlock: fakeBlock{kname: "dm-1", dev: "252:1", name: mapping, uuid: requireOwnUUID(t, device, mapping)}}
+
+	// race is what the open that fails runs with.
+	type race struct {
+		ctx    context.Context
+		cancel context.CancelFunc
+		other  func() // the other open, from its beginning to its success
+		volume *luks2.Volume
+		key    *luks2.Key
+	}
+	// before is a race that the other open wins, and in which this one is canceled, before use.
+	before := func(use func(r race) error) func(race) error {
+		return func(r race) error {
+			r.other()
+			r.cancel()
+			return use(r)
+		}
+	}
+	readHeader := func(r race) error { _, err := r.volume.Header(r.ctx); return err }
+	readTarget := func(r race) error { _, err := r.volume.Target(r.ctx, r.key); return err }
+
+	for name, tc := range map[string]struct {
+		looked    func(r race)       // what happens right after the look before the activation
+		activate  func(r race) error // the activation; nil when there is to be none
+		stillLive bool
+	}{
+		"canceled before the activation":                {looked: func(r race) { r.other(); r.cancel() }},
+		"canceled before the activation reads a header": {activate: before(readHeader)},
+		"canceled before the activation has its table":  {activate: before(readTarget)},
+		"the other was first at the kernel": {activate: before(func(race) error {
+			return &dmcrypt.Error{Op: "Activate", Kind: dmcrypt.ErrActive}
+		})},
+
+		// go-luks2 returns the same type for its first check of the context, which comes
+		// before the creation, and says nowhere that nothing later returns it.
+		"canceled at a point that is not known": {stillLive: true, activate: before(func(r race) error {
+			return &dmcrypt.Error{Op: "Activate", Kind: r.ctx.Err()}
+		})},
+		// What go-luks2 returns once it has made its target: the failure, joined with the
+		// rollback's.
+		"canceled after its own target was made": {stillLive: true, activate: before(func(r race) error {
+			return errors.Join(readTarget(r), nil)
+		})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mapper := &fakeMapper{root: newSysfs(t)}
+			r := race{ctx: ctx, cancel: cancel, other: func() {
+				err := openMapping(context.Background(), device, mapping, luksTestPassphrase(t), openSteps{
+					activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
+						mapper.has(t, own)
+						return &dmcrypt.Mapping{Name: name}, nil
+					},
+					release: (*containerLock).release,
+					status:  mapper.status,
+				})
+				if err != nil {
+					t.Errorf("the other open = %v, want nil", err)
+				}
+			}}
+
+			looks := 0
+			err := openMapping(ctx, device, mapping, luksTestPassphrase(t), openSteps{
+				activate: func(_ context.Context, v *luks2.Volume, key *luks2.Key, _ string) (*dmcrypt.Mapping, error) {
+					if tc.activate == nil {
+						t.Error("the container was activated under a context that was done")
+						return nil, &dmcrypt.Error{Op: "Activate", Kind: ctx.Err()}
+					}
+					r.volume, r.key = v, key
+					return nil, tc.activate(r)
+				},
+				release: (*containerLock).release,
+				status: func(uuid string) (*unix.DmIoctl, error) {
+					status, err := mapper.status(uuid)
+					if looks++; looks == 1 && tc.looked != nil {
+						tc.looked(r)
+					}
+					return status, err
+				},
+			})
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, dmcrypt.ErrActive) {
+				t.Errorf("openMapping = %v, want the activation's own failure", err)
+			}
+			if got := errors.Is(err, dmcrypt.ErrStillLive); got != tc.stillLive {
+				t.Errorf("openMapping = %v, which matches ErrStillLive: %v, want %v", err, got, tc.stillLive)
+			}
+			if tc.stillLive && (!strings.Contains(fmt.Sprint(err), own.uuid) || !strings.Contains(fmt.Sprint(err), "another caller's")) {
+				t.Errorf("openMapping = %v, want it to name the UUID %s and say that the device can be another caller's", err, own.uuid)
 			}
 		})
 	}
