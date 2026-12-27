@@ -344,8 +344,18 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
-            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
           git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
@@ -633,8 +643,18 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
-            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
           git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
@@ -749,8 +769,18 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
-            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
           git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
@@ -1003,8 +1033,18 @@ jobs:
           # could store it.
           # shellcheck disable=SC2016
           helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
-          git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
-            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
           git checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6

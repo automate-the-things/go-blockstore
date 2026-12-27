@@ -371,6 +371,18 @@ const (
 // is not, the checkout fails too, and nobody can tell which of the two ended the step.
 const ciHalfFetch = "git fetches everything and fails"
 
+// ciRetryName is the scenario of a fetch that fails twice, and then passes.
+const ciRetryName = "the third fetch passes"
+
+// ciFetches is a git for the shell of the step. It counts the fetches, and lets as many
+// of them fail as FAILING says, each one when it has done its work.
+const ciFetches = `BASH_FUNC_git%%=() {
+	command git "$@" || return
+	[[ "$*" == *" fetch "* ]] || return 0
+	builtin echo fetch >> "$HOME/fetches"
+	[ "$(command wc -l < "$HOME/fetches")" -gt "$FAILING" ] || { builtin echo 'the connection broke'; return 1; }
+}`
+
 // ciOthersName is the scenario of a workspace that belongs to another user, as it can
 // in a container, and ciOthers makes git believe it. See refusesOthers.
 const (
@@ -422,6 +434,8 @@ type ciCheckoutCase struct {
 	used func(workspace *ciRepo) // leaves there what an older run left
 	env  []string                // more environment
 
+	fetches int // how many the step must make, and all but the last fail; 0 where nobody counts them
+
 	fails string // the step must fail, and its log hold this; empty for a step that must pass
 }
 
@@ -456,6 +470,9 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		origin   = ciStepIndent + `git remote add origin "${SERVER%/}/$REPOSITORY"` + "\n"
 		linked   = `if [ -L "${GITHUB_WORKSPACE%/}" ]; then` + "\n"
 
+		failedFetch = `echo "error: could not fetch the commit, try $try of 3"`
+		lastFetch   = `if [ "$try" -ge 3 ]; then` + "\n" + ciStepIndent + "    exit 1\n"
+
 		remove     = `find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete` + "\n" + ciStepIndent
 		mountsRead = "here=$(pwd -P && echo .)\n"
 		mountsFail = `if ! mounts=$(cut -d ' ' -f 5 ` + ciMountTable + `) || [ -z "$mounts" ]; then` + "\n"
@@ -486,6 +503,12 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
 		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
 		{"a fetch that fails is no failure", fetch, fetch + " || :", ciHalfFetch, "the step passed"},
+		{"one fetch only", `"$try" -ge 3`, `"$try" -ge 1`, ciRetryName, "the step made 1 fetches"},
+		{"a fetch too many", `"$try" -ge 3`, `"$try" -ge 4`, ciHalfFetch, "the step made 4 fetches"},
+		{"a last fetch that fails is no failure", lastFetch, strings.Replace(lastFetch, "exit 1", "break", 1), ciHalfFetch, "the step passed"},
+		{"no pause between two fetches", ciStepIndent + "  sleep 10\n", "", ciRetryName, "the step made 0 pauses"},
+		{"a fetch that fails without a word", failedFetch, ":", ciRetryName, "the log has no line"},
+		{"a fetch that fails prints the token", failedFetch, failedFetch + `; echo "$TOKEN"`, ciRetryName, "the log holds the token"},
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
 	}
 	has := func(scenario string) bool {
@@ -560,10 +583,13 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			`BASH_FUNC_find%%=() { builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 1; }`}},
 		{name: ciLongName, repo: p.dir, commit: long, fails: ciLongFile},
 		{name: "the repository is not there", repo: filepath.Join(t.TempDir(), "not-there"), commit: commit, fails: "not-there"},
-		{name: ciHalfFetch, repo: p.dir, commit: commit, fails: "the fetch failed", env: []string{
-			`BASH_FUNC_git%%=() { command git "$@" || return; [[ "$*" != *" fetch "* ]] || { builtin echo 'the fetch failed'; return 1; }; }`}},
+		{name: ciHalfFetch, repo: p.dir, commit: commit, fetches: 3, fails: "the connection broke", env: []string{ciFetches, "FAILING=9"}},
 	}
-	if server := ciPrivate(t, p.dir); server != "" {
+	server := ciPrivate(t, p.dir)
+	// From the private repository where there is one: each try asks for the token.
+	cases = append(cases, ciCheckoutCase{name: ciRetryName, repo: p.dir, server: server, commit: commit, fetches: 3,
+		env: []string{ciFetches, "FAILING=2", ciStoring(t)}})
+	if server != "" {
 		cases = append(cases,
 			ciCheckoutCase{name: ciPrivateName, repo: p.dir, server: server, commit: commit, env: []string{ciStoring(t)}},
 			// git got an answer, and did not ask at a terminal for a better one.
@@ -598,11 +624,15 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		}
 	}
 	workspace := &ciRepo{t: t, dir: filepath.Join(parent, cmp.Or(c.dir, "workspace"))}
-	home := filepath.Join(work, "home")
-	for _, dir := range []string{workspace.dir, home} {
+	home, bin := filepath.Join(work, "home"), filepath.Join(work, "bin")
+	for _, dir := range []string{workspace.dir, home, bin} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// The pause between two fetches, which takes no time here and leaves a line.
+	if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\necho \"$*\" >> \"$HOME/pauses\"\n"), 0o700); err != nil {
+		t.Fatal(err)
 	}
 
 	if c.used != nil {
@@ -650,7 +680,8 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		if err := os.WriteFile(environment, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+environment)
+		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+environment,
+			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		env = append(env, c.env...)
 		later = slices.Clone(env)
 		for name, value := range ciCheckoutEnv {
@@ -694,6 +725,9 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			wrongf("the workspace holds %q, %w, want the files that were there, %q", held, err, left)
 		}
 	}
+	if c.fetches > 0 {
+		wrong = append(wrong, checkCIFetches(home, stdout+stderr, c)...)
+	}
 	switch {
 	case c.fails == "" && status != 0:
 		wrongf("the step ended with %d, want 0", status)
@@ -709,6 +743,35 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		wrongf("the step printed:\n%s%s", stdout, stderr)
 	}
 	return errors.Join(wrong...)
+}
+
+// checkCIFetches compares what ciFetches and the `sleep` of a scenario counted with the
+// fetches it wants: a pause between two of them, and a line in the log for each that
+// failed.
+func checkCIFetches(home, log string, c *ciCheckoutCase) []error {
+	var wrong []error
+	count := func(name string, want int) {
+		// Where there was none, there is no file.
+		content, err := os.ReadFile(filepath.Join(home, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+		if got := strings.Count(string(content), "\n"); err != nil || got != want {
+			wrong = append(wrong, fmt.Errorf("the step made %d %s, %w, want %d", got, name, err, want))
+		}
+	}
+	count("fetches", c.fetches)
+	count("pauses", c.fetches-1)
+	failed := c.fetches
+	if c.fails == "" {
+		failed--
+	}
+	for try := 1; try <= failed; try++ {
+		if line := fmt.Sprintf("could not fetch the commit, try %d of 3\n", try); !strings.Contains(log, line) {
+			wrong = append(wrong, fmt.Errorf("the log has no line %q", line))
+		}
+	}
+	return wrong
 }
 
 // ciPrepareMounts writes the mount table of a scenario, as Linux would for these mount
