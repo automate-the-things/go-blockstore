@@ -881,20 +881,35 @@ func (p *Provider) restoreSource(ctx context.Context, spec *common.VolumeSpec) (
 	// what the restore has to hold.
 	src := entry.originSizeBytes()
 	if src <= 0 {
-		return nil, fmt.Errorf("snapshot %q: lvs reported no origin_size for %q, so the restore cannot be sized: %w",
-			spec.SourceSnapshotID, entry.Name, common.ErrUnsupported)
+		return nil, &VolumeError{
+			Op:       opRestore,
+			Volume:   spec.Name,
+			Snapshot: string(spec.SourceSnapshotID),
+			Reason: fmt.Sprintf("snapshot %q: lvs reported no origin_size for %q, so the restore cannot be sized",
+				spec.SourceSnapshotID, entry.Name),
+			Err: common.ErrUnsupported,
+		}
 	}
 
 	// Refuse sizes whose backing size would overflow.
 	if limit := maxDataBytes(entry.extentSizeBytes(), p.cfg.Encrypted); spec.SizeBytes > limit {
-		return nil, fmt.Errorf("%w: size %d exceeds the largest usable capacity representable on this volume group, %d (extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
-			common.ErrInvalidArgument, spec.SizeBytes, limit, entry.extentSizeBytes())
+		return nil, &common.ArgumentError{
+			Name: "size",
+			Reason: fmt.Sprintf("size %d exceeds the largest usable capacity representable on this volume group, %d (extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
+				spec.SizeBytes, limit, entry.extentSizeBytes()),
+		}
 	}
 	// Compare against the extent-rounded size lvcreate would give the destination, header included when encrypted.
 	dst := roundUpTo(backingBytes(spec.SizeBytes, p.cfg.Encrypted), entry.extentSizeBytes())
 	if src > dst {
-		return nil, fmt.Errorf("%w: restoring snapshot %q needs a %d-byte backing volume, but %d usable (%d backing) was requested: this provider does not shrink during restore",
-			common.ErrUnsupported, spec.SourceSnapshotID, src, spec.SizeBytes, dst)
+		return nil, &VolumeError{
+			Op:       opRestore,
+			Volume:   spec.Name,
+			Snapshot: string(spec.SourceSnapshotID),
+			Reason: fmt.Sprintf("restoring snapshot %q needs a %d-byte backing volume, but %d usable (%d backing) was requested: this provider does not shrink during restore",
+				spec.SourceSnapshotID, src, spec.SizeBytes, dst),
+			Kind: common.ErrUnsupported,
+		}
 	}
 
 	// A growing restore runs resizeLocked after bring-up; the filesystem grow is deferred to the first Mount.
