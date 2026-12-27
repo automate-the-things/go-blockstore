@@ -1,0 +1,1065 @@
+// Copyright (c) 2025 Jeremy Hahn
+// Copyright (c) 2025 Automate The Things, LLC
+//
+// This file is part of go-blockstore.
+//
+// go-blockstore is dual-licensed:
+//
+// 1. GNU Affero General Public License v3.0 (AGPL-3.0)
+//    See LICENSE file or visit https://www.gnu.org/licenses/agpl-3.0.html
+//
+// 2. Commercial License
+//    Contact licensing@automatethethings.com for commercial licensing options.
+
+package guards
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// These tests ask which jobs .github/workflows/ci.yml runs for an event, and
+// what CI Gate answers (#107). They read the real workflow, run the shell of
+// its classify and gate steps against small git repositories, and carry the
+// answer from one to the other through the workflow's own names: step id,
+// output, `needs`, `if:` and `env:`.
+//
+// The host treats a name it does not know as an empty string, silently. The
+// simulation below treats it as an error, so a misspelled name fails here.
+
+const ciWorkflow = ".github/workflows/ci.yml"
+
+// The jobs that run, in the order of the file.
+var (
+	ciJobsAll  = []string{"changes", "lint", "build", "security", "test", "ci-gate"}
+	ciJobsDocs = []string{"changes", "lint", "ci-gate"}
+)
+
+// ciScenario is one event, and what CI must do with it.
+type ciScenario struct {
+	name string
+
+	event      string
+	labels     []string
+	base, head string // the pull request's commits; empty for other events
+	repo       string // what the checkout step would provide
+
+	results map[string]string // a job's result, instead of the simulated one
+	outputs map[string]string // an output of `changes`, instead of the real one
+
+	wantDocsOnly string
+	wantCheckout bool
+	wantRan      []string
+	wantGate     string
+}
+
+func TestCIWorkflowJobs(t *testing.T) {
+	source := readCIWorkflow(t)
+	scenarios := ciScenarios(t)
+	t.Run("an event runs the jobs it needs", func(t *testing.T) {
+		for i := range scenarios {
+			t.Run(scenarios[i].name, func(t *testing.T) {
+				if err := checkCIScenario(source, &scenarios[i], t.TempDir()); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	})
+	t.Run("a mistake in the wiring fails", func(t *testing.T) {
+		testCIWiringMistakes(t, source, scenarios)
+	})
+}
+
+func TestCIWorkflowStructure(t *testing.T) {
+	source := readCIWorkflow(t)
+	err := catchWiring(func() {
+		workflow := parseCIMap("ci.yml", strings.Split(source, "\n"))
+		triggers := workflow.child("on")
+		for _, event := range []string{"push", "pull_request", "merge_group", "workflow_dispatch"} {
+			if !triggers.has(event) {
+				t.Errorf("CI does not run on %s", event)
+			}
+		}
+
+		jobs := workflow.child("jobs")
+		if !slices.Equal(jobs.keys, ciJobsAll) {
+			t.Errorf("jobs are %v, and this test knows %v", jobs.keys, ciJobsAll)
+		}
+
+		// Lint runs this package, also for a documentation-only pull request.
+		lint := jobs.child("lint")
+		for _, key := range []string{"if", "needs"} {
+			if lint.has(key) {
+				t.Errorf("lint has %q, and it must run every time", key)
+			}
+		}
+
+		gate := jobs.child("ci-gate")
+		if got := gate.scalar("if"); got != "always()" {
+			t.Errorf("ci-gate runs if %q, want always()", got)
+		}
+		needs := gate.list("needs")
+		for _, job := range jobs.keys {
+			if job != "ci-gate" && !slices.Contains(needs, job) {
+				t.Errorf("ci-gate does not need %s", job)
+			}
+		}
+
+		// Without `ref:` the checkout is the merge commit CI tests, and the
+		// classify step needs the history back to the merge base.
+		checkout := jobs.child("changes").items("steps")[0].child("with")
+		if checkout.has("ref") {
+			t.Error("the changes job checks out a ref of its own, not the merge commit")
+		}
+		if got := checkout.scalar("fetch-depth"); got != "0" {
+			t.Errorf("the changes job fetches depth %q, want 0", got)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// testCIWiringMistakes breaks the workflow one name at a time. A mistake that
+// every scenario accepts is one the scenarios cannot see.
+func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
+	t.Helper()
+	type mistake struct{ name, job, old, broken string }
+	mistakes := []mistake{
+		{"step id", "changes", "id: classify", "id: classifyX"},
+		{"output the step writes", "changes", `echo "docs_only=$docs_only" >> `, `echo "docs_onlyX=$docs_only" >> `},
+		{"output of the job", "changes", "docs_only: ${{", "docs_onlyX: ${{"},
+		{"step the job output reads", "changes", "steps.classify.", "steps.classifyX."},
+		{"output the job output reads", "changes", "outputs.docs_only }}", "outputs.docs_onlyX }}"},
+		{"event the step reads", "changes", "EVENT: ${{", "EVENTX: ${{"},
+		{"label the step reads", "changes", "CI_FULL_LABEL: ${{", "CI_FULL_LABELX: ${{"},
+		{"label the checkout reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'"},
+		{"event the checkout reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'"},
+		{"gate condition", "ci-gate", "if: always()", "if: success()"},
+		{"gate condition missing", "ci-gate", "    if: always()\n", ""},
+		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{"},
+		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}"},
+		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs"},
+	}
+	for _, job := range []string{"build", "security", "test"} {
+		mistakes = append(mistakes,
+			mistake{job + " needs", job, "needs: changes", "needs: changesX"},
+			mistake{job + " needs another job", job, "needs: changes", "needs: lint"},
+			mistake{job + " condition, job", job, "needs.changes.outputs", "needs.changesX.outputs"},
+			mistake{job + " condition, output", job, "outputs.docs_only !=", "outputs.docs_onlyX !="},
+			mistake{job + " condition, value", job, "!= 'true'", "!= 'trueX'"},
+			mistake{job + " condition missing", job, "    if: needs.changes.outputs.docs_only != 'true'\n", ""},
+		)
+	}
+	for _, job := range []string{"changes", "lint", "build", "security", "test"} {
+		variable := "RESULT_" + strings.ToUpper(job)
+		other := "lint"
+		if job == other {
+			other = "changes"
+		}
+		mistakes = append(mistakes,
+			mistake{"gate variable of " + job, "ci-gate", variable + ": ${{", variable + "X: ${{"},
+			mistake{"gate reads another job for " + job, "ci-gate", "needs." + job + ".result", "needs." + other + ".result"},
+			mistake{"gate reads no result of " + job, "ci-gate", "needs." + job + ".result", "needs." + job + ".resultX"},
+		)
+	}
+
+	for _, m := range mistakes {
+		t.Run(m.name, func(t *testing.T) {
+			broken := replaceInCIJob(t, source, m.job, m.old, m.broken)
+			for i := range scenarios {
+				if checkCIScenario(broken, &scenarios[i], t.TempDir()) != nil {
+					return
+				}
+			}
+			t.Errorf("no scenario fails with %q in place of %q in job %s", m.broken, m.old, m.job)
+		})
+	}
+}
+
+// ciScenarios builds the repositories and lists what CI must do with them.
+func ciScenarios(t *testing.T) []ciScenario {
+	t.Helper()
+
+	editDocs := func(r *ciRepo) { r.write("docs/x.md", ciPage("edited")) }
+	docs := newCIPull(t, nil, editDocs)
+
+	// pull is a pull request, without the label, that needs these jobs.
+	pull := func(name string, p ciPull, docsOnly bool) ciScenario {
+		sc := ciScenario{
+			name: name, event: "pull_request", base: p.base, head: p.head, repo: p.dir,
+			wantDocsOnly: "false", wantCheckout: true, wantRan: ciJobsAll, wantGate: "success",
+		}
+		if docsOnly {
+			sc.wantDocsOnly, sc.wantRan = "true", ciJobsDocs
+		}
+		return sc
+	}
+	changing := func(name string, docsOnly bool, files ...string) ciScenario {
+		return pull(name, newCIPull(t, nil, func(r *ciRepo) {
+			for _, file := range files {
+				r.write(file, "changed\n")
+			}
+		}), docsOnly)
+	}
+	// checkedOut is the documentation-only pull request with another commit
+	// checked out than its merge into main.
+	checkedOut := func(name string, commit func(r *ciRepo, p ciPull) string) ciScenario {
+		p := newCIPull(t, nil, editDocs)
+		r := &ciRepo{t: t, dir: p.dir}
+		// Not a checkout: the commit may name a parent that does not exist.
+		r.git("update-ref", "--no-deref", "HEAD", commit(r, p))
+		return pull(name, p, false)
+	}
+	tree := func(r *ciRepo) string { return r.git("rev-parse", "HEAD^{tree}") }
+
+	scenarios := []ciScenario{
+		pull("docs only", docs, true),
+		changing("docs only, a picture and a README", true, "docs/a.png", "README.md", "pkg/README.md"),
+		changing("Go file", false, "pkg/b.go"),
+		changing("Go file under docs", false, "docs/b.go"),
+		changing("documentation and a Go file", false, "docs/y.md", "pkg/b.go"),
+		changing("workflow", false, ".github/workflows/ci.yml"),
+		changing("testdata at the root", false, "testdata/y.md"),
+		changing("testdata in a package", false, "pkg/testdata/DEPLOY.md"),
+		changing("testdata under docs", false, "docs/testdata/y.md"),
+		changing("a path git quotes", false, "docs/\u00e9.md"),
+		pull("Go file renamed to Markdown", newCIPull(t, nil, func(r *ciRepo) {
+			r.git("mv", "pkg/a.go", "pkg/a.md")
+		}), false),
+		pull("Markdown moved out of testdata", newCIPull(t, nil, func(r *ciRepo) {
+			r.git("mv", "pkg/testdata/a.md", "docs/a.md")
+		}), false),
+
+		// The pull request edits docs/x.md; the merge changes testdata/x.md.
+		pull("page renamed to a fixture on the base", newCIPull(t, func(r *ciRepo) {
+			r.git("mv", "docs/x.md", "testdata/x.md")
+		}, editDocs), false),
+
+		// And the reverse: only the branch's own list holds a fixture.
+		pull("fixture renamed to a page on the base", newCIPull(t, func(r *ciRepo) {
+			r.git("mv", "pkg/testdata/a.md", "docs/a.md")
+		}, func(r *ciRepo) { r.write("pkg/testdata/a.md", ciPage("edited")) }), false),
+
+		pull("nothing changed", newCIPull(t, nil, nil), false),
+		pull("the base already holds the change", newCIPull(t, editDocs, editDocs), false),
+		func() ciScenario {
+			p := newCIPull(t, nil, nil)
+			r := &ciRepo{t: t, dir: p.dir}
+			r.write("docs/x.md", ciPage("edited"))
+			r.git("add", "--all")
+			r.git("update-ref", "--no-deref", "HEAD", r.commitTree(r.git("write-tree"), p.base, p.head))
+			return pull("only the merge changes a page", p, false)
+		}(),
+
+		checkedOut("the head is checked out", func(_ *ciRepo, p ciPull) string { return p.head }),
+		checkedOut("a commit on the head is checked out", func(r *ciRepo, p ciPull) string {
+			return r.commitTree(tree(r), p.head)
+		}),
+		checkedOut("a squash is checked out", func(r *ciRepo, p ciPull) string {
+			return r.commitTree(tree(r), p.base)
+		}),
+		checkedOut("a merge of another head is checked out", func(r *ciRepo, p ciPull) string {
+			return r.commitTree(tree(r), p.base, r.commitTree(tree(r), p.head))
+		}),
+		checkedOut("a merge with its parents swapped is checked out", func(r *ciRepo, p ciPull) string {
+			return r.commitTree(tree(r), p.head, p.base)
+		}),
+		checkedOut("a merge of three is checked out", func(r *ciRepo, p ciPull) string {
+			return r.commitTree(tree(r), p.base, p.head, r.commitTree(tree(r), p.head))
+		}),
+		checkedOut("the first parent of the merge is missing", func(r *ciRepo, p ciPull) string {
+			return r.hashCommit(tree(r), strings.Repeat("1", len(p.base)), p.head)
+		}),
+	}
+
+	missing := pull("the base commit is missing", docs, false)
+	missing.base = strings.Repeat("1", len(docs.base))
+	unnamed := pull("the event names no head", docs, false)
+	unnamed.head = ""
+	scenarios = append(scenarios, missing, unnamed)
+
+	labeled := pull("docs only with the label ci:full", docs, false)
+	labeled.labels, labeled.wantCheckout = []string{"docs", "ci:full"}, false
+	other := pull("docs only with another label", docs, true)
+	other.labels = []string{"docs", "ci:fullest"}
+	scenarios = append(scenarios, labeled, other)
+
+	on := func(event string) ciScenario {
+		return ciScenario{
+			name: event, event: event, repo: docs.dir,
+			wantDocsOnly: "false", wantRan: ciJobsAll, wantGate: "success",
+		}
+	}
+	scenarios = append(scenarios, on("merge_group"), on("push"), on("workflow_dispatch"))
+
+	// A skip the gate must not accept: `docs_only` is not `true`.
+	for _, job := range []string{"build", "security", "test"} {
+		sc := on("push")
+		sc.name = "gate: " + job + " skipped without docs_only"
+		sc.results, sc.wantGate = map[string]string{job: "skipped"}, "failure"
+		scenarios = append(scenarios, sc)
+	}
+	skipped := map[string]string{"build": "skipped", "security": "skipped", "test": "skipped"}
+	for _, value := range []string{"", "false", "1", "true "} {
+		sc := pull(fmt.Sprintf("gate: skips with docs_only %q", value), docs, false)
+		sc.outputs, sc.results = map[string]string{"docs_only": value}, skipped
+		sc.wantDocsOnly, sc.wantGate = value, "failure"
+		scenarios = append(scenarios, sc)
+	}
+
+	// No other result is accepted, whatever `docs_only` says.
+	for _, job := range []string{"changes", "lint", "build", "security", "test"} {
+		for _, result := range []string{"failure", "canceled", ""} {
+			for _, docsOnly := range []bool{false, true} {
+				sc := on("push")
+				if docsOnly {
+					sc = pull("", docs, true)
+				}
+				sc.name = fmt.Sprintf("gate: %s ends %q, docs_only=%t", job, result, docsOnly)
+				sc.results, sc.wantGate = map[string]string{job: result}, "failure"
+				if job == "changes" {
+					sc.wantRan = ciJobsDocs // the three need its success
+				}
+				scenarios = append(scenarios, sc)
+			}
+		}
+	}
+	for _, job := range []string{"changes", "lint"} {
+		sc := pull("gate: "+job+" skipped with docs_only", docs, true)
+		sc.results, sc.wantGate = map[string]string{job: "skipped"}, "failure"
+		scenarios = append(scenarios, sc)
+	}
+	return scenarios
+}
+
+// checkCIScenario runs one scenario and compares what CI did with what it must do.
+func checkCIScenario(source string, sc *ciScenario, work string) error {
+	var run ciRun
+	if err := catchWiring(func() { run = simulateCI(source, sc, work) }); err != nil {
+		return err
+	}
+	var wrong []error
+	if run.docsOnly != sc.wantDocsOnly {
+		wrong = append(wrong, fmt.Errorf("docs_only=%q, want %q", run.docsOnly, sc.wantDocsOnly))
+	}
+	if run.checkout != sc.wantCheckout {
+		wrong = append(wrong, fmt.Errorf("checkout ran: %t, want %t", run.checkout, sc.wantCheckout))
+	}
+	if !slices.Equal(run.ran, sc.wantRan) {
+		wrong = append(wrong, fmt.Errorf("jobs that ran: %v, want %v", run.ran, sc.wantRan))
+	}
+	if run.gate != sc.wantGate {
+		wrong = append(wrong, fmt.Errorf("CI Gate: %s, want %s", run.gate, sc.wantGate))
+	}
+	if len(wrong) > 0 {
+		wrong = append(wrong, fmt.Errorf("the steps printed:\n%s", run.log))
+	}
+	return errors.Join(wrong...)
+}
+
+// ---------------------------------------------------------------------------
+// The simulation
+// ---------------------------------------------------------------------------
+
+// wiringError is a place where the workflow does not hold together, or uses
+// something this small simulation does not know.
+type wiringError string
+
+func (e wiringError) Error() string { return string(e) }
+
+// breakf stops the simulation; catchWiring returns the reason.
+func breakf(format string, args ...any) {
+	panic(wiringError(fmt.Sprintf(format, args...)))
+}
+
+func catchWiring(f func()) (err error) {
+	defer func() {
+		switch r := recover().(type) {
+		case nil:
+		case wiringError:
+			err = r
+		default:
+			panic(r)
+		}
+	}()
+	f()
+	return nil
+}
+
+// ciRun is what CI did.
+type ciRun struct {
+	checkout bool     // the changes job checked out the repository
+	ran      []string // the jobs whose condition held
+	docsOnly string   // the output of the changes job
+	gate     string   // the result of CI Gate
+	log      string   // what the simulated steps printed
+}
+
+// simulateCI walks the jobs in file order. It runs the steps of `changes` and
+// `ci-gate`; any other job succeeds when its condition holds.
+func simulateCI(source string, sc *ciScenario, work string) ciRun {
+	var run ciRun
+	results := map[string]string{}
+	outputs := map[string]map[string]string{}
+
+	jobs := parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs")
+	for _, name := range jobs.keys {
+		job := jobs.child(name)
+		context := sc.context()
+		healthy := true
+		for _, need := range job.list("needs") {
+			result, known := results[need]
+			if !known {
+				breakf("%s needs %q, which is no job above it", job.path, need)
+			}
+			healthy = healthy && result == "success"
+			context["needs."+need+".result"] = result
+			for output, value := range outputs[need] {
+				context["needs."+need+".outputs."+output] = value
+			}
+		}
+
+		results[name] = "skipped"
+		if ciCondition(job, context, healthy) {
+			run.ran = append(run.ran, name)
+			results[name] = "success"
+			if name == "changes" || name == "ci-gate" {
+				job.allow("name", "runs-on", "permissions", "outputs", "steps", "needs", "if")
+				results[name] = runCISteps(job, context, sc, work, &run)
+			}
+		}
+		if name == "changes" {
+			outputs[name] = map[string]string{}
+			declared := job.child("outputs")
+			for _, output := range declared.keys {
+				outputs[name][output] = ciInterpolate(declared.scalar(output), context)
+			}
+			for output, value := range sc.outputs {
+				if !declared.has(output) {
+					breakf("%s has no output %q", job.path, output)
+				}
+				outputs[name][output] = value
+			}
+			run.docsOnly = outputs[name]["docs_only"]
+		}
+		if result, forced := sc.results[name]; forced {
+			results[name] = result
+		}
+	}
+	run.gate = results["ci-gate"]
+	return run
+}
+
+// context holds the event's values. The pull request's are empty, but known,
+// for another event.
+func (sc *ciScenario) context() map[string]any {
+	return map[string]any{
+		"github.event_name":                       sc.event,
+		"github.event.pull_request.base.sha":      sc.base,
+		"github.event.pull_request.head.sha":      sc.head,
+		"github.event.pull_request.labels.*.name": sc.labels,
+	}
+}
+
+// runCISteps runs the steps of one job and returns its result. Until the
+// checkout step runs, the working directory is empty, as on a real runner.
+func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string, run *ciRun) string {
+	dir := filepath.Join(work, job.name())
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		breakf("%v", err)
+	}
+	result := "success"
+	for i, step := range job.items("steps") {
+		if !ciCondition(step, context, result == "success") {
+			continue
+		}
+		if step.has("uses") {
+			step.allow("name", "uses", "with", "if")
+			if !strings.HasPrefix(step.scalar("uses"), "actions/checkout@") {
+				breakf("%s uses %s, which is not simulated", step.path, step.scalar("uses"))
+			}
+			run.checkout, dir = true, sc.repo
+			continue
+		}
+
+		step.allow("name", "id", "if", "env", "run")
+		body := step.literal("run")
+		if strings.Contains(body, "${{") {
+			breakf("%s puts an expression into its shell; pass it through env", step.path)
+		}
+		script := filepath.Join(work, fmt.Sprintf("%s-%d.sh", job.name(), i))
+		output := filepath.Join(work, fmt.Sprintf("%s-%d.out", job.name(), i))
+		for file, content := range map[string]string{script: body, output: ""} {
+			if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+				breakf("%v", err)
+			}
+		}
+
+		// The host's own default: bash -e, on a file.
+		cmd := exec.Command("bash", "-e", script)
+		cmd.Dir = dir
+		cmd.Env = append(ciCleanEnv(work), "GITHUB_OUTPUT="+output)
+		if step.has("env") {
+			env := step.child("env")
+			for _, key := range env.keys {
+				cmd.Env = append(cmd.Env, key+"="+ciInterpolate(env.scalar(key), context))
+			}
+		}
+		printed, err := cmd.CombinedOutput()
+		run.log += string(printed)
+		if err != nil {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				breakf("%s: %v", step.path, err)
+			}
+			result = "failure"
+		}
+
+		if step.has("id") {
+			for name, value := range readCIOutput(output) {
+				context["steps."+step.scalar("id")+".outputs."+name] = value
+			}
+		}
+	}
+	return result
+}
+
+// readCIOutput reads the name=value lines a step wrote to GITHUB_OUTPUT.
+func readCIOutput(file string) map[string]string {
+	content, err := os.ReadFile(file)
+	if err != nil {
+		breakf("%v", err)
+	}
+	values := map[string]string{}
+	for line := range strings.Lines(string(content)) {
+		name, value, found := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		if _, twice := values[name]; !found || twice {
+			breakf("GITHUB_OUTPUT: unexpected line %q", line)
+		}
+		values[name] = value
+	}
+	return values
+}
+
+// ciCleanEnv is an environment that no git configuration of the machine, and no
+// repository a hook is running in, reaches.
+func ciCleanEnv(home string) []string {
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"LC_ALL=C",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CEILING_DIRECTORIES=" + home,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+var (
+	ciPlaceholder = regexp.MustCompile(`\$\{\{(.*?)\}\}`)
+	ciToken       = regexp.MustCompile(`^\s*('(?:[^']|'')*'|==|!=|&&|\|\||[!(),]|[A-Za-z_][A-Za-z0-9_.*-]*)`)
+)
+
+// ciCondition answers the `if:` of a job or a step. Without a status function
+// the condition also needs everything before it to have succeeded.
+func ciCondition(m *ciMap, context map[string]any, healthy bool) bool {
+	if !m.has("if") {
+		return healthy
+	}
+	expression := m.scalar("if")
+	if inner, wrapped := strings.CutPrefix(expression, "${{"); wrapped {
+		expression = strings.TrimSuffix(inner, "}}")
+	}
+	holds := ciTruthy(ciEvaluate(expression, context))
+	return holds && (healthy || strings.Contains(expression, "always()"))
+}
+
+// ciInterpolate replaces every ${{ }} in a value.
+func ciInterpolate(value string, context map[string]any) string {
+	return ciPlaceholder.ReplaceAllStringFunc(value, func(placeholder string) string {
+		expression := ciPlaceholder.FindStringSubmatch(placeholder)[1]
+		switch v := ciEvaluate(expression, context).(type) {
+		case string:
+			return v
+		case bool:
+			return fmt.Sprint(v)
+		default:
+			breakf("%s is not a string", placeholder)
+			return ""
+		}
+	})
+}
+
+// ciExpression evaluates the part of the expression language ci.yml uses here.
+type ciExpression struct {
+	text    string
+	tokens  []string
+	context map[string]any
+}
+
+func ciEvaluate(text string, context map[string]any) any {
+	e := &ciExpression{text: strings.TrimSpace(text), context: context}
+	for rest := e.text; rest != ""; {
+		m := ciToken.FindStringSubmatch(rest)
+		if m == nil {
+			breakf("expression %q: cannot read %q", e.text, rest)
+		}
+		e.tokens = append(e.tokens, m[1])
+		rest = strings.TrimSpace(rest[len(m[0]):])
+	}
+	value := e.or()
+	if len(e.tokens) > 0 {
+		breakf("expression %q: unexpected %q", e.text, e.tokens[0])
+	}
+	return value
+}
+
+// accept takes the next token if it is this one.
+func (e *ciExpression) accept(token string) bool {
+	if len(e.tokens) == 0 || e.tokens[0] != token {
+		return false
+	}
+	e.tokens = e.tokens[1:]
+	return true
+}
+
+func (e *ciExpression) expect(token string) {
+	if !e.accept(token) {
+		breakf("expression %q: expected %q before %v", e.text, token, e.tokens)
+	}
+}
+
+func (e *ciExpression) or() any {
+	value := e.and()
+	for e.accept("||") {
+		if right := e.and(); !ciTruthy(value) {
+			value = right
+		}
+	}
+	return value
+}
+
+func (e *ciExpression) and() any {
+	value := e.comparison()
+	for e.accept("&&") {
+		if right := e.comparison(); ciTruthy(value) {
+			value = right
+		}
+	}
+	return value
+}
+
+func (e *ciExpression) comparison() any {
+	left := e.unary()
+	switch {
+	case e.accept("=="):
+		return e.equal(left, e.unary())
+	case e.accept("!="):
+		return !e.equal(left, e.unary())
+	}
+	return left
+}
+
+func (e *ciExpression) unary() any {
+	if e.accept("!") {
+		return !ciTruthy(e.unary())
+	}
+	if e.accept("(") {
+		value := e.or()
+		e.expect(")")
+		return value
+	}
+	if len(e.tokens) == 0 {
+		breakf("expression %q ends too early", e.text)
+	}
+	token := e.tokens[0]
+	e.tokens = e.tokens[1:]
+	switch {
+	case strings.HasPrefix(token, "'"):
+		return strings.ReplaceAll(token[1:len(token)-1], "''", "'")
+	case token == "true" || token == "false":
+		return token == "true"
+	case e.accept("("):
+		return e.call(token)
+	}
+	value, known := e.context[token]
+	if !known {
+		breakf("expression %q: nothing is named %q", e.text, token)
+	}
+	return value
+}
+
+func (e *ciExpression) call(function string) any {
+	switch function {
+	case "always", "success": // ciCondition adds what they say about the jobs before
+		e.expect(")")
+		return true
+	case "contains":
+		list := e.or()
+		e.expect(",")
+		item := e.or()
+		e.expect(")")
+		values, ok := list.([]string)
+		if !ok {
+			breakf("expression %q: contains() of something that is not a list", e.text)
+		}
+		return slices.ContainsFunc(values, func(v string) bool { return e.equal(v, item) })
+	}
+	breakf("expression %q: %s() is not simulated", e.text, function)
+	return nil
+}
+
+// equal compares as the host does: strings without regard to case.
+func (e *ciExpression) equal(left, right any) bool {
+	l, leftString := left.(string)
+	r, rightString := right.(string)
+	if !leftString || !rightString {
+		breakf("expression %q compares something that is not a string", e.text)
+	}
+	return strings.EqualFold(l, r)
+}
+
+func ciTruthy(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		return v != ""
+	}
+	breakf("%v is neither true nor false", value)
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// The YAML that ci.yml uses
+// ---------------------------------------------------------------------------
+
+var ciKey = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$`)
+
+// ciMap is one block mapping. A key that is asked for and missing, a key that
+// is there twice and a line that is no key are all errors.
+type ciMap struct {
+	path   string
+	keys   []string
+	values map[string]ciValue
+}
+
+// ciValue is what follows a key: the rest of its line, and the lines below it.
+type ciValue struct {
+	inline string
+	lines  []string
+}
+
+func ciIndent(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
+
+// ciIgnored says that a line is blank or a comment, outside a literal block.
+func ciIgnored(line string) bool {
+	text := strings.TrimSpace(line)
+	return text == "" || strings.HasPrefix(text, "#")
+}
+
+func parseCIMap(path string, lines []string) *ciMap {
+	m := &ciMap{path: path, values: map[string]ciValue{}}
+	indent, key := -1, ""
+	for _, line := range lines {
+		if indent < 0 && !ciIgnored(line) {
+			indent = ciIndent(line)
+		}
+		if ciIgnored(line) || ciIndent(line) > indent {
+			if key != "" {
+				value := m.values[key]
+				value.lines = append(value.lines, line)
+				m.values[key] = value
+			}
+			continue
+		}
+		found := ciKey.FindStringSubmatch(line[ciIndent(line):])
+		if ciIndent(line) < indent || found == nil {
+			breakf("%s: cannot read line %q", path, line)
+		}
+		key = found[1]
+		if m.has(key) {
+			breakf("%s: %q is there twice", path, key)
+		}
+		inline, _, _ := strings.Cut(" "+found[2], " #")
+		m.keys = append(m.keys, key)
+		m.values[key] = ciValue{inline: strings.TrimSpace(inline)}
+	}
+	return m
+}
+
+func (m *ciMap) has(key string) bool {
+	_, ok := m.values[key]
+	return ok
+}
+
+func (m *ciMap) name() string { return m.path[strings.LastIndex(m.path, " ")+1:] }
+
+// allow refuses a key the simulation would otherwise ignore.
+func (m *ciMap) allow(keys ...string) {
+	for _, key := range m.keys {
+		if !slices.Contains(keys, key) {
+			breakf("%s: %q is not simulated", m.path, key)
+		}
+	}
+}
+
+func (m *ciMap) value(key string) ciValue {
+	value, ok := m.values[key]
+	if !ok {
+		breakf("%s has no %q", m.path, key)
+	}
+	return value
+}
+
+// child is the mapping below a key.
+func (m *ciMap) child(key string) *ciMap {
+	value := m.value(key)
+	child := parseCIMap(m.path+" "+key, value.lines)
+	if value.inline != "" || len(child.keys) == 0 {
+		breakf("%s: %q is not a mapping", m.path, key)
+	}
+	return child
+}
+
+// scalar is the value on the key's own line.
+func (m *ciMap) scalar(key string) string {
+	value := m.value(key)
+	text := value.inline
+	if slices.ContainsFunc(value.lines, func(line string) bool { return !ciIgnored(line) }) ||
+		text == "" || strings.ContainsAny(text[:1], "|>[{&*") {
+		breakf("%s: %q is not a value on one line", m.path, key)
+	}
+	for _, quote := range []string{`"`, "'"} {
+		if len(text) > 1 && strings.HasPrefix(text, quote) && strings.HasSuffix(text, quote) {
+			return text[1 : len(text)-1]
+		}
+	}
+	return text
+}
+
+// list is a value, or a [flow, list] of them; none when the key is absent.
+func (m *ciMap) list(key string) []string {
+	if !m.has(key) {
+		return nil
+	}
+	inner, isList := strings.CutPrefix(m.value(key).inline, "[")
+	if !isList {
+		return []string{m.scalar(key)}
+	}
+	inner, closed := strings.CutSuffix(inner, "]")
+	if !closed {
+		breakf("%s: %q is not a list on one line", m.path, key)
+	}
+	items := strings.Split(inner, ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+	}
+	return items
+}
+
+// items is a block list of mappings.
+func (m *ciMap) items(key string) []*ciMap {
+	var blocks [][]string
+	indent := -1
+	for _, line := range m.value(key).lines {
+		if indent < 0 && !ciIgnored(line) {
+			indent = ciIndent(line)
+		}
+		if !ciIgnored(line) && ciIndent(line) == indent {
+			if !strings.HasPrefix(line[indent:], "- ") {
+				breakf("%s: cannot read line %q of %q", m.path, line, key)
+			}
+			blocks = append(blocks, nil)
+			line = line[:indent] + "  " + line[indent+2:]
+		}
+		if len(blocks) > 0 {
+			blocks[len(blocks)-1] = append(blocks[len(blocks)-1], line)
+		}
+	}
+	if len(blocks) == 0 {
+		breakf("%s: %q is empty", m.path, key)
+	}
+	items := make([]*ciMap, len(blocks))
+	for i, block := range blocks {
+		items[i] = parseCIMap(fmt.Sprintf("%s %s[%d]", m.path, key, i), block)
+	}
+	return items
+}
+
+// literal is the text of a `|` block.
+func (m *ciMap) literal(key string) string {
+	value := m.value(key)
+	if value.inline != "|" {
+		breakf("%s: %q is not a literal block", m.path, key)
+	}
+	var text strings.Builder
+	indent := -1
+	for _, line := range value.lines {
+		if strings.TrimSpace(line) == "" {
+			text.WriteString("\n")
+			continue
+		}
+		if indent < 0 {
+			indent = ciIndent(line)
+		}
+		if ciIndent(line) < indent {
+			break // a comment that belongs to what follows the block
+		}
+		text.WriteString(line[indent:] + "\n")
+	}
+	if indent < 0 {
+		breakf("%s: %q is empty", m.path, key)
+	}
+	return text.String()
+}
+
+func readCIWorkflow(t *testing.T) string {
+	t.Helper()
+	source, err := os.ReadFile(filepath.Join(repoRoot(t), filepath.FromSlash(ciWorkflow)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(source)
+}
+
+// replaceInCIJob changes the first occurrence of a text in one job.
+func replaceInCIJob(t *testing.T, source, job, old, replacement string) string {
+	t.Helper()
+	before, after, found := strings.Cut(source, "\n  "+job+":\n")
+	if !found {
+		t.Fatalf("%s has no job %s", ciWorkflow, job)
+	}
+	end := len(after)
+	if next := regexp.MustCompile(`(?m)^  [a-z]`).FindStringIndex(after); next != nil {
+		end = next[0]
+	}
+	body := strings.Replace(after[:end], old, replacement, 1)
+	if body == after[:end] {
+		t.Fatalf("job %s of %s does not hold %q", job, ciWorkflow, old)
+	}
+	return before + "\n  " + job + ":\n" + body + after[end:]
+}
+
+// ---------------------------------------------------------------------------
+// The repositories
+// ---------------------------------------------------------------------------
+
+// ciRepo is a git repository in a temporary directory.
+type ciRepo struct {
+	t   *testing.T
+	dir string
+}
+
+// ciPull is a pull request whose merge into main is checked out in dir, as
+// actions/checkout leaves it.
+type ciPull struct{ dir, base, head string }
+
+// newCIPull makes a repository in which main and the pull request's branch each
+// add one commit to a common start, and checks out the merge of the two. Main
+// always changes a page of its own, so a diff that includes main's side shows.
+func newCIPull(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
+	t.Helper()
+	r := &ciRepo{t: t, dir: t.TempDir()}
+	r.git("init", "--quiet", "--initial-branch=main")
+	r.write("docs/x.md", ciPage("first"))
+	r.write("testdata/keep.txt", "keep\n")
+	r.write("pkg/a.go", "package pkg\n\n// A is long enough for git to see a rename.\nconst A = 1\n")
+	r.write("pkg/testdata/a.md", ciPage("fixture"))
+	r.commit("start")
+
+	r.git("checkout", "--quiet", "-b", "topic")
+	if onHead != nil {
+		onHead(r)
+	}
+	r.commit("the pull request")
+	head := r.git("rev-parse", "HEAD")
+
+	r.git("checkout", "--quiet", "main")
+	r.write("docs/main.md", "main moved on\n")
+	if onMain != nil {
+		onMain(r)
+	}
+	r.commit("main")
+	base := r.git("rev-parse", "HEAD")
+
+	r.git("checkout", "--quiet", "--detach", "main")
+	r.git("merge", "--quiet", "--no-ff", "-m", "merge", "topic")
+	return ciPull{dir: r.dir, base: base, head: head}
+}
+
+// ciPage is a page long enough that git follows it through a rename.
+func ciPage(last string) string {
+	return "# Page\n\n" + strings.Repeat("A line that stays the same.\n", 20) + last + "\n"
+}
+
+func (r *ciRepo) write(name, content string) {
+	r.t.Helper()
+	path := filepath.Join(r.dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *ciRepo) commit(message string) {
+	r.t.Helper()
+	r.git("add", "--all")
+	r.git("commit", "--quiet", "--allow-empty", "-m", message)
+}
+
+// commitTree makes a commit with exactly these parents.
+func (r *ciRepo) commitTree(tree string, parents ...string) string {
+	r.t.Helper()
+	args := []string{"commit-tree", tree, "-m", "made by hand"}
+	for _, parent := range parents {
+		args = append(args, "-p", parent)
+	}
+	return r.git(args...)
+}
+
+// hashCommit is commitTree for parents that need not exist.
+func (r *ciRepo) hashCommit(tree string, parents ...string) string {
+	r.t.Helper()
+	text := "tree " + tree + "\n"
+	for _, parent := range parents {
+		text += "parent " + parent + "\n"
+	}
+	who := "Test <test@example.invalid> 1700000000 +0000\n"
+	text += "author " + who + "committer " + who + "\nmade by hand\n"
+	file := filepath.Join(r.t.TempDir(), "commit")
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+	return r.git("hash-object", "-t", "commit", "-w", file)
+}
+
+func (r *ciRepo) git(args ...string) string {
+	r.t.Helper()
+	cmd := exec.Command("git", append([]string{
+		"-c", "user.name=Test",
+		"-c", "user.email=test@example.invalid",
+		"-c", "commit.gpgSign=false",
+		"-c", "core.fsync=none",
+	}, args...)...)
+	cmd.Dir = r.dir
+	cmd.Env = ciCleanEnv(filepath.Dir(r.dir))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		r.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
