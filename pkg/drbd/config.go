@@ -503,7 +503,10 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 // validateCleanAbsPath refuses a path setting that is relative or not in cleaned form.
 func validateCleanAbsPath(key, path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, key, path)
+		return &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("%s %q must be an absolute path in cleaned form", key, path),
+		}
 	}
 	return nil
 }
