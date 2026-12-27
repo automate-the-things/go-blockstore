@@ -344,13 +344,14 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 
 // voidPromotion drops the primary claim and records whether the lease ended or the manager stopped; the caller's exit path demotes.
 func (c *Controller) voidPromotion(v *volume, lease common.Lease, promoteErr error) {
-	reason := fmt.Errorf("the promotion of %q is void, the manager was stopped while it was in flight", v.volID)
-	if leaseEnded(lease) {
-		reason = fmt.Errorf("%w: the promotion of %q is void, the lease ended while it was in flight",
-			ErrFenced, v.volID)
+	reason := &VolumeError{
+		Op: opVoidPromotion, VolumeID: v.volID,
+		Detail: " is void, the manager was stopped while it was in flight",
+		Err:    promoteErr,
 	}
-	if promoteErr != nil {
-		reason = fmt.Errorf("%w (the promotion itself reported: %w)", reason, promoteErr)
+	if leaseEnded(lease) {
+		reason.Sentinel = ErrFenced
+		reason.Detail = " is void, the lease ended while it was in flight"
 	}
 	c.cfg.Logger.Error("promotion voided",
 		"node", c.cfg.NodeID, "volume", v.volID, "err", reason)
