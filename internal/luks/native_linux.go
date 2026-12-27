@@ -551,34 +551,33 @@ func onlyLayerUnknown(err error) bool {
 // plainTarget returns the UUID of the LUKS2 mapping called name, and whether sysfs
 // proves that it is stacked on one device which is no integrity layer. Any other target
 // of cryptsetup's beneath it counts as one: an integrity layer is told by its UUID, as
-// its name can have been changed.
+// its name can have been changed. It reads the target and what is beneath it, and no
+// other device: a host can have many.
 func plainTarget(ctx context.Context, name string, steps closeSteps) (uuid string, plain bool) {
 	target, err := steps.lookup(ctx, name)
 	if err != nil || !strings.HasPrefix(target.UUID, luks2UUIDPrefix) {
 		return "", false
 	}
-	devices, err := dmDevices(steps.sysfs)
-	if err != nil {
-		return "", false
-	}
 	number := fmt.Sprintf("%d:%d", target.Major, target.Minor)
-	at := slices.IndexFunc(devices, func(d dmDevice) bool { return d.number == number && d.uuid == target.UUID })
-	if at < 0 {
+	dir := filepath.Join(steps.sysfs, "dev", "block", number)
+	device, err := readDMDevice(dir)
+	if err != nil || device.number != number || device.uuid != target.UUID {
 		return "", false // this sysfs does not describe the mapping, so its silence afterwards proves nothing
 	}
 
-	class := filepath.Join(steps.sysfs, "class", "block")
-	beneath, err := os.ReadDir(filepath.Join(class, devices[at].kname, "slaves"))
+	slaves := filepath.Join(dir, "slaves")
+	beneath, err := os.ReadDir(slaves)
 	if err != nil || len(beneath) != 1 {
 		return "", false
 	}
 	kname := beneath[0].Name()
-	if at := slices.IndexFunc(devices, func(d dmDevice) bool { return d.kname == kname }); at >= 0 {
-		below := devices[at].uuid
-		return target.UUID, below != "" && !strings.HasPrefix(below, cryptUUIDPrefix)
+	slave := filepath.Join(slaves, kname) // a link to the device's directory
+	if !strings.HasPrefix(kname, dmKernelNameHead) {
+		_, err = os.Stat(slave)
+		return target.UUID, err == nil
 	}
-	_, err = os.Stat(filepath.Join(class, kname))
-	return target.UUID, err == nil && !strings.HasPrefix(kname, dmKernelNameHead)
+	below, err := readDMDevice(slave)
+	return target.UUID, err == nil && below.uuid != "" && !strings.HasPrefix(below.uuid, cryptUUIDPrefix)
 }
 
 // nothingLeft reports whether sysfs proves that no device has the UUID of the mapping
