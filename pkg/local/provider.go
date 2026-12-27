@@ -336,7 +336,10 @@ func New(opts Options) (*Provider, error) {
 		return nil, err
 	}
 	if opts.Encrypted && opts.KeyProvider == nil {
-		return nil, fmt.Errorf("%w: Encrypted requires a KeyProvider", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{
+			Name:   "Encrypted",
+			Reason: "Encrypted requires a KeyProvider",
+		}
 	}
 
 	pct := opts.SnapshotCoWPercent
@@ -344,7 +347,10 @@ func New(opts Options) (*Provider, error) {
 		pct = defaultSnapshotCoWPercent
 	}
 	if pct < 1 || pct > 100 {
-		return nil, fmt.Errorf("%w: SnapshotCoWPercent %d is outside 1-100", common.ErrInvalidArgument, pct)
+		return nil, &common.ArgumentError{
+			Name:   "SnapshotCoWPercent",
+			Reason: "SnapshotCoWPercent " + strconv.Itoa(pct) + " is outside 1-100",
+		}
 	}
 
 	lockDir := opts.LockDir
@@ -395,15 +401,21 @@ func New(opts Options) (*Provider, error) {
 	}
 
 	if !opts.MountPropagation.Valid() {
-		return nil, fmt.Errorf("%w: MountPropagation is %s, not one of %s",
-			common.ErrInvalidArgument, opts.MountPropagation, strings.Join(mountPropagationSpellings(), ", "))
+		return nil, &common.ArgumentError{
+			Name: "MountPropagation",
+			Reason: "MountPropagation is " + opts.MountPropagation.String() +
+				", not one of " + strings.Join(mountPropagationSpellings(), ", "),
+		}
 	}
 
 	// Requiring propagation over a table that cannot report it is refused at startup.
 	if opts.MountPropagation == MountPropagationShared {
 		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
-			return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
-				common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
+			return nil, &common.ArgumentError{
+				Name: SettingMountPropagation,
+				Reason: SettingMountPropagation + " is " + MountPropagationShared.String() +
+					", and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
+			}
 		}
 	}
 
@@ -488,12 +500,18 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		return common.Volume{}, err
 	}
 	if spec.SizeBytes <= 0 {
-		return common.Volume{}, fmt.Errorf("%w: SizeBytes must be positive, got %d", common.ErrInvalidArgument, spec.SizeBytes)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "SizeBytes",
+			Reason: "SizeBytes must be positive, got " + strconv.FormatInt(spec.SizeBytes, 10),
+		}
 	}
 	// The backing size must not overflow int64.
 	if limit := math.MaxInt64 - p.newVolumeOverhead(); spec.SizeBytes > limit {
-		return common.Volume{}, fmt.Errorf("%w: SizeBytes %d exceeds the largest usable capacity this provider can back, %d",
-			common.ErrInvalidArgument, spec.SizeBytes, limit)
+		return common.Volume{}, &common.ArgumentError{
+			Name: "SizeBytes",
+			Reason: "SizeBytes " + strconv.FormatInt(spec.SizeBytes, 10) +
+				" exceeds the largest usable capacity this provider can back, " + strconv.FormatInt(limit, 10),
+		}
 	}
 	// No storage classes or replicas here (ErrUnsupported); a negative replica count is ErrInvalidArgument.
 	if spec.StorageClass != "" {
@@ -501,7 +519,10 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 			common.ErrUnsupported, p.volumeGroup, spec.StorageClass)
 	}
 	if spec.Replicas < 0 {
-		return common.Volume{}, fmt.Errorf("%w: Replicas must not be negative, got %d", common.ErrInvalidArgument, spec.Replicas)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "Replicas",
+			Reason: "Replicas must not be negative, got " + strconv.Itoa(spec.Replicas),
+		}
 	}
 	if spec.Replicas > 1 {
 		return common.Volume{}, fmt.Errorf("%w: the local provider does not replicate; Replicas=%d", common.ErrUnsupported, spec.Replicas)
@@ -512,9 +533,11 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		}
 		// A restore copies the image, so FSType is refused.
 		if spec.FSType != "" {
-			return common.Volume{}, fmt.Errorf("%w: FSType %q cannot be applied to a restore from %q; "+
-				"the restored volume carries the snapshot's filesystem",
-				common.ErrInvalidArgument, spec.FSType, spec.SourceSnapshotID)
+			return common.Volume{}, &common.ArgumentError{
+				Name: "FSType",
+				Reason: "FSType " + strconv.Quote(spec.FSType) + " cannot be applied to a restore from " +
+					strconv.Quote(string(spec.SourceSnapshotID)) + "; the restored volume carries the snapshot's filesystem",
+			}
 		}
 	}
 
@@ -709,9 +732,13 @@ func (p *Provider) planRestore(ctx context.Context, spec common.VolumeSpec, snap
 
 	// Guarded again against the restore's own overhead and the extent rounding.
 	if limit := maxUsableBytes(extent, overhead); spec.SizeBytes > limit {
-		return restorePlan{}, fmt.Errorf("%w: SizeBytes %d exceeds the largest usable capacity a restore of %q can hold, %d "+
-			"(this volume group's extents are %d bytes and the restored volume carries %d bytes of header)",
-			common.ErrInvalidArgument, spec.SizeBytes, snapID, limit, extent, overhead)
+		return restorePlan{}, &common.ArgumentError{
+			Name: "SizeBytes",
+			Reason: "SizeBytes " + strconv.FormatInt(spec.SizeBytes, 10) +
+				" exceeds the largest usable capacity a restore of " + strconv.Quote(snapID) + " can hold, " +
+				strconv.FormatInt(limit, 10) + " (this volume group's extents are " + strconv.FormatInt(extent, 10) +
+				" bytes and the restored volume carries " + strconv.FormatInt(overhead, 10) + " bytes of header)",
+		}
 	}
 
 	backing := spec.SizeBytes + overhead
@@ -756,15 +783,20 @@ func (p *Provider) inspectSource(ctx context.Context, destVolID, snapID string, 
 // requireRestoredVolumeOpens refuses a verbatim encrypted restore unless KeyProvider's key for the new ID opens the snapshot's header.
 func (p *Provider) requireRestoredVolumeOpens(ctx context.Context, destVolID, snapID string) error {
 	if p.keyProvider == nil {
-		return fmt.Errorf("%w: snapshot %q holds an encrypted volume, and restoring it with no KeyProvider configured "+
-			"would produce a container this provider has no key for; set Options.KeyProvider",
-			common.ErrInvalidArgument, snapID)
+		return &common.ArgumentError{
+			Name: "KeyProvider",
+			Reason: "snapshot " + strconv.Quote(snapID) + " holds an encrypted volume, and restoring it with no KeyProvider " +
+				"configured would produce a container this provider has no key for; set Options.KeyProvider",
+		}
 	}
 	if err := p.luksTestPassphrase(ctx, destVolID, p.lvPath(snapID)); err != nil {
-		return fmt.Errorf("%w: restoring %q would give volume %q that snapshot's LUKS header, and the key KeyProvider "+
-			"returns for %q does not open it; a restore preserves the source's master key, so the restored volume "+
-			"needs the SOURCE's passphrase: %w",
-			common.ErrInvalidArgument, snapID, destVolID, destVolID, err)
+		return &common.ArgumentError{
+			Name: "KeyProvider",
+			Reason: "restoring " + strconv.Quote(snapID) + " would give volume " + strconv.Quote(destVolID) +
+				" that snapshot's LUKS header, and the key KeyProvider returns for " + strconv.Quote(destVolID) +
+				" does not open it; a restore preserves the source's master key, so the restored volume needs the SOURCE's passphrase",
+			Err: err,
+		}
 	}
 	return nil
 }
@@ -862,7 +894,10 @@ func (p *Provider) restoreOriginActivation(ctx context.Context, origin string, w
 func (p *Provider) mkfs(ctx context.Context, fsType, device string) error {
 	binary, ok := mkfsBinaries[fsType]
 	if !ok {
-		return fmt.Errorf("%w: filesystem type %q is not supported", common.ErrInvalidArgument, fsType)
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: "filesystem type " + strconv.Quote(fsType) + " is not supported",
+		}
 	}
 	force := "-F"
 	if fsType == "xfs" {
@@ -1099,7 +1134,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	// way mount(8) has one. The probe above supplies it for a formatted volume,
 	// and a volume with nothing on it has nothing to mount.
 	if fsType == "" {
-		return fmt.Errorf("%w: volume %q carries no filesystem to mount", common.ErrInvalidArgument, volID)
+		return &common.ArgumentError{
+			Name:   "volume",
+			Reason: "volume " + strconv.Quote(volID) + " carries no filesystem to mount",
+		}
 	}
 
 	// The key-path guard before mount(2) may only refuse; the check after the mount decides.
@@ -1208,7 +1246,10 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 		return err
 	}
 	if newSize <= 0 {
-		return fmt.Errorf("%w: newSize must be positive, got %d", common.ErrInvalidArgument, newSize)
+		return &common.ArgumentError{
+			Name:   "newSize",
+			Reason: "newSize must be positive, got " + strconv.FormatInt(newSize, 10),
+		}
 	}
 
 	release, _, lv, err := p.lockAndFind(ctx, volID)
@@ -1228,9 +1269,13 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 	}
 	// A size that overflows after overhead and rounding is ErrInvalidArgument.
 	if limit := maxUsableBytes(extent, overhead); newSize > limit {
-		return fmt.Errorf("%w: newSize %d exceeds the largest usable capacity representable on this volume, %d "+
-			"(this volume group's extents are %d bytes and the volume carries %d bytes of header)",
-			common.ErrInvalidArgument, newSize, limit, extent, overhead)
+		return &common.ArgumentError{
+			Name: "newSize",
+			Reason: "newSize " + strconv.FormatInt(newSize, 10) +
+				" exceeds the largest usable capacity representable on this volume, " + strconv.FormatInt(limit, 10) +
+				" (this volume group's extents are " + strconv.FormatInt(extent, 10) +
+				" bytes and the volume carries " + strconv.FormatInt(overhead, 10) + " bytes of header)",
+		}
 	}
 	backing := newSize + overhead
 	target := roundUpToExtent(backing, extent)
@@ -1828,7 +1873,10 @@ func (p *Provider) checkNode(node common.NodeID) error {
 func validateSnapshotID(snapID common.SnapshotID) error {
 	volID, name, ok := splitSnapshotID(string(snapID))
 	if !ok {
-		return fmt.Errorf("%w: snapshot id %q is not of the form <volume>%s<snapshot>", common.ErrInvalidArgument, snapID, snapSeparator)
+		return &common.ArgumentError{
+			Name:   "snapshot id",
+			Reason: "snapshot id " + strconv.Quote(string(snapID)) + " is not of the form <volume>" + snapSeparator + "<snapshot>",
+		}
 	}
 	if err := validateName("volume", volID); err != nil {
 		return err
