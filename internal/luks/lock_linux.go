@@ -83,8 +83,9 @@ func (a access) options() []luks2.Option {
 }
 
 // lockContainer opens device for mode and takes both locks on what it opened.
-// lockDir is a parameter so tests can supply their own.
-func lockContainer(ctx context.Context, device string, mode access, lockDir string, wait time.Duration) (*containerLock, error) {
+// A lock that is not taken in full is given up by release. lockDir and release are
+// parameters so tests can supply their own.
+func lockContainer(ctx context.Context, device string, mode access, lockDir string, wait time.Duration, release func(*containerLock) error) (*containerLock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &luks2.Error{Op: "Open", Path: device, Kind: err}
 	}
@@ -95,7 +96,7 @@ func lockContainer(ctx context.Context, device string, mode access, lockDir stri
 
 	l := &containerLock{node: node}
 	if err := l.acquire(ctx, lockDir, rdev, time.Now().Add(wait)); err != nil {
-		return nil, errors.Join(err, l.release())
+		return nil, errors.Join(err, release(l))
 	}
 	return l, nil
 }

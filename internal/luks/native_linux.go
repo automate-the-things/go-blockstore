@@ -144,13 +144,18 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 // withVolume pins the device, opened for mode, for one operation and releases the pin when it
 // returns or panics. A failure to release is reported alongside the operation's
 // own error rather than instead of it.
-func withVolume(ctx context.Context, device string, mode access, op func(v *luks2.Volume) error) (err error) {
+func withVolume(ctx context.Context, device string, mode access, op func(v *luks2.Volume) error) error {
+	return withVolumeClosedBy(ctx, device, mode, (*luks2.Volume).Close, op)
+}
+
+// withVolumeClosedBy is withVolume with the volume's close given.
+func withVolumeClosedBy(ctx context.Context, device string, mode access, closeVolume func(*luks2.Volume) error, op func(v *luks2.Volume) error) (err error) {
 	v, err := luks2.Open(ctx, device, mode.options()...)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if closeErr := v.Close(); closeErr != nil {
+		if closeErr := closeVolume(v); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}()
@@ -190,9 +195,10 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // whether it had made its target.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
-		activate: dmcrypt.Activate,
-		release:  (*containerLock).release,
-		status:   liveStatus,
+		activate:    dmcrypt.Activate,
+		closeVolume: (*luks2.Volume).Close,
+		release:     (*containerLock).release,
+		status:      liveStatus,
 	})
 }
 
@@ -200,9 +206,10 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 // made to fail from outside. They are a parameter so tests can supply their own. status is nil, without an error,
 // when device-mapper has no target with the UUID.
 type openSteps struct {
-	activate func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
-	release  func(l *containerLock) error
-	status   func(uuid string) (*unix.DmIoctl, error)
+	activate    func(ctx context.Context, v *luks2.Volume, volumeKey *luks2.Key, name string) (*dmcrypt.Mapping, error)
+	closeVolume func(v *luks2.Volume) error
+	release     func(l *containerLock) error
+	status      func(uuid string) (*unix.DmIoctl, error)
 }
 
 // openMapping is Open with its steps given.
@@ -211,7 +218,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		return errNilKey
 	}
 	mapped := false
-	err := withLockedVolume(ctx, device, readWrite, steps.release, func(v *luks2.Volume) error {
+	err := withLockedVolume(ctx, device, readWrite, steps.closeVolume, steps.release, func(v *luks2.Volume) error {
 		volumeKey, err := v.Unlock(ctx, lentKey{key})
 		if err != nil {
 			return err
@@ -379,14 +386,14 @@ func targetIoctl(control *os.File, request uintptr, uuid string) (unix.DmIoctl, 
 // refuseIntegrity, and keeps that header from being rewritten until op has
 // returned: go-luks2 reads it again for every call op makes.
 func withCheckedVolume(ctx context.Context, device string, mode access, op func(v *luks2.Volume) error) error {
-	return withLockedVolume(ctx, device, mode, (*containerLock).release, op)
+	return withLockedVolume(ctx, device, mode, (*luks2.Volume).Close, (*containerLock).release, op)
 }
 
-// withLockedVolume is withCheckedVolume with the lock's release given. The lock
+// withLockedVolume is withCheckedVolume with the volume's close and the lock's release given. The lock
 // is released and the volume closed even when op panics, as it does when the
 // caller's key does; the panic goes on to the caller.
-func withLockedVolume(ctx context.Context, device string, mode access, release func(*containerLock) error, op func(v *luks2.Volume) error) (err error) {
-	lock, err := lockContainer(ctx, device, mode, cryptsetupLockDir, lockWait)
+func withLockedVolume(ctx context.Context, device string, mode access, closeVolume func(*luks2.Volume) error, release func(*containerLock) error, op func(v *luks2.Volume) error) (err error) {
+	lock, err := lockContainer(ctx, device, mode, cryptsetupLockDir, lockWait, release)
 	if err != nil {
 		return err
 	}
@@ -396,7 +403,7 @@ func withLockedVolume(ctx context.Context, device string, mode access, release f
 		}
 	}()
 
-	err = withVolume(ctx, lock.path(), mode, func(v *luks2.Volume) error {
+	err = withVolumeClosedBy(ctx, lock.path(), mode, closeVolume, func(v *luks2.Volume) error {
 		if refusal := refuseIntegrity(ctx, v); refusal != nil {
 			return refusal
 		}

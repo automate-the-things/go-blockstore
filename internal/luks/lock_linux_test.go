@@ -18,7 +18,6 @@ package luks
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -232,7 +231,7 @@ func TestLockContainerWaitsForAWriter(t *testing.T) {
 	if held, lockErr := tryFlock(writer, unix.LOCK_EX); lockErr != nil || !held {
 		t.Fatalf("taking the writer's lock = %v, %v", held, lockErr)
 	}
-	if _, err := lockContainer(context.Background(), image, readOnly, dir, 20*time.Millisecond); !errors.Is(err, luks2.ErrLockContended) {
+	if _, err := lockContainer(context.Background(), image, readOnly, dir, 20*time.Millisecond, (*containerLock).release); !errors.Is(err, luks2.ErrLockContended) {
 		t.Errorf("lockContainer = %v, want ErrLockContended", err)
 	}
 	if err := writer.Close(); err != nil {
@@ -249,7 +248,7 @@ func TestLockContainerPinsWhatItLocked(t *testing.T) {
 	if err := os.WriteFile(image, []byte("locked"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	l, err := lockContainer(context.Background(), image, readOnly, dir, lockWait)
+	l, err := lockContainer(context.Background(), image, readOnly, dir, lockWait, (*containerLock).release)
 	if err != nil {
 		t.Fatalf("lockContainer: %v", err)
 	}
@@ -279,7 +278,7 @@ func TestLockContainerRefusesOtherKindsOfFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			refused := make(chan error, 1)
 			go func() {
-				l, err := lockContainer(context.Background(), path, readOnly, dir, lockWait)
+				l, err := lockContainer(context.Background(), path, readOnly, dir, lockWait, (*containerLock).release)
 				if err == nil {
 					err = l.release()
 					t.Errorf("lockContainer accepted %s (release: %v)", path, err)
@@ -435,7 +434,7 @@ func TestLockFailuresAreGoLUKS2s(t *testing.T) {
 
 			ctx, cancel = tc.context()
 			defer cancel()
-			_, err := lockContainer(ctx, image, readOnly, dir, tc.wait)
+			_, err := lockContainer(ctx, image, readOnly, dir, tc.wait, (*containerLock).release)
 			requireRefusal(t, "lockContainer", err, want)
 			var timeout *luks2.LockTimeoutError
 			if errors.As(err, &timeout) != tc.timeout || tc.timeout && timeout.Path != image {
@@ -456,15 +455,18 @@ func TestLockFailuresAreGoLUKS2s(t *testing.T) {
 	t.Run("and the release fails", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		_, err := lockContainer(waitingContext{ctx, func() {
-			closeBehindItsOwner(t, image, fmt.Sprintf("/proc/self/fd/%d", writer.Fd()))
-			cancel()
-		}}, image, readOnly, dir, lockWait)
+		errRelease := errors.New("the release failed")
+		_, err := lockContainer(waitingContext{ctx, cancel}, image, readOnly, dir, lockWait, func(l *containerLock) error {
+			if err := l.release(); err != nil {
+				t.Errorf("the real release = %v", err)
+			}
+			return errRelease
+		})
 		requireRefusal(t, "lockContainer", err, &luks2.Error{
 			Op: "Volume.Header", Path: image, Kind: context.Canceled, Detail: "waiting to lock " + image,
 		})
-		if !errors.Is(err, unix.EBADF) {
-			t.Errorf("lockContainer = %v, want the release's EBADF in it", err)
+		if !errors.Is(err, errRelease) {
+			t.Errorf("lockContainer = %v, want it to match %v", err, errRelease)
 		}
 	})
 
@@ -660,7 +662,7 @@ func TestContainerLockReleaseClosesEverything(t *testing.T) {
 			if err := os.WriteFile(image, nil, 0o600); err != nil {
 				t.Fatalf("WriteFile: %v", err)
 			}
-			l, err := lockContainer(context.Background(), image, readOnly, dir, lockWait)
+			l, err := lockContainer(context.Background(), image, readOnly, dir, lockWait, (*containerLock).release)
 			if err != nil {
 				t.Fatalf("lockContainer: %v", err)
 			}

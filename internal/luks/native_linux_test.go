@@ -454,32 +454,13 @@ func TestNativeRefusesAHeaderRewrittenDuringTheOperation(t *testing.T) {
 	}
 }
 
-// closeBehindItsOwner closes the one descriptor open on device besides kept, a
-// path in /proc/self/fd, so that its owner's own close fails.
-func closeBehindItsOwner(t *testing.T, device, kept string) {
-	t.Helper()
-	const fds = "/proc/self/fd"
-	entries, err := os.ReadDir(fds)
-	if err != nil {
-		t.Fatalf("listing the open descriptors: %v", err)
-	}
-	closed := 0
-	for _, entry := range entries {
-		path := filepath.Join(fds, entry.Name())
-		if target, err := os.Readlink(path); err != nil || target != device || path == kept {
-			continue
+// failingClose closes a volume for real, and fails with err all the same.
+func failingClose(t *testing.T, err error) func(*luks2.Volume) error {
+	return func(v *luks2.Volume) error {
+		if closeErr := v.Close(); closeErr != nil {
+			t.Errorf("closing the volume: %v", closeErr)
 		}
-		fd, err := strconv.Atoi(entry.Name())
-		if err != nil {
-			t.Fatalf("descriptor %s: %v", entry.Name(), err)
-		}
-		if err := unix.Close(fd); err != nil {
-			t.Fatalf("closing descriptor %d: %v", fd, err)
-		}
-		closed++
-	}
-	if closed != 1 {
-		t.Fatalf("closed %d descriptors of %s, want 1", closed, device)
+		return err
 	}
 }
 
@@ -490,6 +471,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 	const mapping = "bs-vg0_mapped"
 	errActivate := errors.New("the activation failed")
 	errRelease := errors.New("the release failed")
+	errClose := errors.New("the close failed")
 	device := newFastContainerFile(t)
 
 	for name, tc := range map[string]struct {
@@ -506,7 +488,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 		"release and close fail":        {release: errRelease, closeFails: true, wantMapped: true},
 		"activation fails":              {activate: errActivate, want: []error{errActivate}},
 		"activation and release fail":   {activate: errActivate, release: errRelease, want: []error{errActivate, errRelease}},
-		"activation and close fail":     {activate: errActivate, closeFails: true, want: []error{errActivate, unix.EBADF}},
+		"activation and close fail":     {activate: errActivate, closeFails: true, want: []error{errActivate, errClose}},
 		"activation left it still live": {activate: dmcrypt.ErrStillLive, release: errRelease, want: []error{dmcrypt.ErrStillLive, errRelease}},
 		"wrong key, and release fails":  {passphrase: "not-the-passphrase", release: errRelease, want: []error{luks2.ErrWrongKey, errRelease}},
 	} {
@@ -515,14 +497,15 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 			if tc.passphrase != "" {
 				key = sealTestPassphrase(t, tc.passphrase)
 			}
+			closeVolume := (*luks2.Volume).Close
+			if tc.closeFails {
+				closeVolume = failingClose(t, errClose)
+			}
 			mapped := false
 			err := openMapping(context.Background(), device, mapping, key, openSteps{
-				activate: func(_ context.Context, v *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
+				activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
 					if name != mapping {
 						t.Errorf("activated %q, want %q", name, mapping)
-					}
-					if tc.closeFails {
-						closeBehindItsOwner(t, device, v.Path())
 					}
 					if tc.activate != nil {
 						return nil, tc.activate
@@ -530,6 +513,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 					mapped = true
 					return &dmcrypt.Mapping{Name: name}, nil
 				},
+				closeVolume: closeVolume,
 				release: func(l *containerLock) error {
 					if tc.release == nil {
 						return l.release()
@@ -570,13 +554,11 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 func TestOtherOperationsReportAFailedCleanup(t *testing.T) {
 	device := newFastContainerFile(t)
 	errRelease := errors.New("the release failed")
-	err := withLockedVolume(context.Background(), device, readOnly, func(l *containerLock) error {
+	errClose := errors.New("the close failed")
+	err := withLockedVolume(context.Background(), device, readOnly, failingClose(t, errClose), func(l *containerLock) error {
 		return errors.Join(errRelease, l.release())
-	}, func(v *luks2.Volume) error {
-		closeBehindItsOwner(t, device, v.Path())
-		return nil
-	})
-	for _, want := range []error{errRelease, unix.EBADF} {
+	}, func(*luks2.Volume) error { return nil })
+	for _, want := range []error{errRelease, errClose} {
 		if !errors.Is(err, want) {
 			t.Errorf("withLockedVolume = %v, want it to match %v", err, want)
 		}
@@ -904,8 +886,9 @@ func TestNativeLeavesTheKeysErrorAlone(t *testing.T) {
 				_, err := v.Unlock(ctx, failingKey{luksTestPassphrase(t), cached})
 				return nil, err
 			},
-			release: (*containerLock).release,
-			status:  (&fakeMapper{}).status,
+			closeVolume: (*luks2.Volume).Close,
+			release:     (*containerLock).release,
+			status:      (&fakeMapper{}).status,
 		})
 	}
 	requireDevice := func(t *testing.T, err error, cached *os.PathError, device string) {
@@ -1683,8 +1666,9 @@ func TestOpenActivatesNothingWhenDeviceMapperDoesNotAnswer(t *testing.T) {
 					t.Error("the container was activated")
 					return nil, errors.New("the activation failed")
 				},
-				release: (*containerLock).release,
-				status:  mapper.status,
+				closeVolume: (*luks2.Volume).Close,
+				release:     (*containerLock).release,
+				status:      mapper.status,
 			})
 			var failure *dmcrypt.Error
 			if !errors.As(err, &failure) || failure.Kind != tc.kind { //nolint:errorlint // the kind itself
@@ -1705,7 +1689,8 @@ func TestOpenRefusesAnInvalidNameBeforeItLooks(t *testing.T) {
 			t.Error("the container was activated")
 			return nil, errors.New("the activation failed")
 		},
-		release: (*containerLock).release,
+		closeVolume: (*luks2.Volume).Close,
+		release:     (*containerLock).release,
 		status: func(string) (*unix.DmIoctl, error) {
 			t.Error("device-mapper was asked")
 			return nil, unix.EACCES
@@ -1787,8 +1772,9 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 					}
 					return nil, failure
 				},
-				release: (*containerLock).release,
-				status:  mapper.status,
+				closeVolume: (*luks2.Volume).Close,
+				release:     (*containerLock).release,
+				status:      mapper.status,
 			})
 			if tc.succeeds {
 				if err != nil {
@@ -1875,8 +1861,9 @@ func TestFailedOpenRacesOneThatSucceeds(t *testing.T) {
 						mapper.has(t, own)
 						return &dmcrypt.Mapping{Name: name}, nil
 					},
-					release: (*containerLock).release,
-					status:  mapper.status,
+					closeVolume: (*luks2.Volume).Close,
+					release:     (*containerLock).release,
+					status:      mapper.status,
 				})
 				if err != nil {
 					t.Errorf("the other open = %v, want nil", err)
@@ -1893,7 +1880,8 @@ func TestFailedOpenRacesOneThatSucceeds(t *testing.T) {
 					r.volume, r.key = v, key
 					return nil, tc.activate(r)
 				},
-				release: (*containerLock).release,
+				closeVolume: (*luks2.Volume).Close,
+				release:     (*containerLock).release,
 				status: func(uuid string) (*unix.DmIoctl, error) {
 					status, err := mapper.status(uuid)
 					if looks++; looks == 1 && tc.looked != nil {
@@ -1938,8 +1926,9 @@ func TestOpenRefusesATargetThatHasItsUUIDAlready(t *testing.T) {
 					t.Error("the container was activated")
 					return nil, context.Canceled
 				},
-				release: (*containerLock).release,
-				status:  mapper.status,
+				closeVolume: (*luks2.Volume).Close,
+				release:     (*containerLock).release,
+				status:      mapper.status,
 			})
 			var refusal *dmcrypt.Error
 			if !errors.As(err, &refusal) || refusal.Op != "Activate" || refusal.Kind != dmcrypt.ErrActive { //nolint:errorlint // the kind itself
