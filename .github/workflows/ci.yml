@@ -123,7 +123,7 @@ jobs:
       #
       # guard:fail-open a checkout that fails leads to more CI, not less: the
       # step below reads its outcome and answers `false`. A job that failed here
-      # would keep build, security and test from starting.
+      # would run build, security and test too, but turn CI Gate red.
       - uses: actions/checkout@v6
         id: checkout
         continue-on-error: true
@@ -135,6 +135,9 @@ jobs:
       - name: Is every changed file documentation?
         id: classify
         env:
+          # File names are bytes. In UTF-8, bash takes the NUL after a broken
+          # character for a part of it, and loses the next name.
+          LC_ALL: C
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -170,10 +173,11 @@ jobs:
           elif [ "$merge" = "$HEAD" ] && ! merge=$(git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"); then
             echo "::warning::could not merge $HEAD into $BASE: full CI"
           # --no-renames: a Go file renamed to .md also lists the Go file.
+          # --ignore-submodules=none: .gitmodules can hide a submodule that moved.
           # -z: the real names, each ended by a NUL. No variable can hold that.
-          elif ! git diff --name-only -z --no-renames "$BASE...$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
+          elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$BASE...$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $BASE...$HEAD: full CI"
-          elif ! git diff --name-only -z --no-renames "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
+          elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $BASE with the merge: full CI"
           elif [ ! -s "$dir/branch" ] || [ ! -s "$dir/merge" ]; then
             echo "empty diff: full CI"
@@ -407,7 +411,11 @@ jobs:
   build:
     name: Build
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    # Skipped when the run is canceled, or when `changes` succeeded and said
+    # `true`. One that failed has decided nothing, whatever it said before, and
+    # without a status function here its failure would skip this job. Security
+    # and Test have the same condition.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -437,7 +445,7 @@ jobs:
   security:
     name: Security
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     permissions:                # replaces the workflow's, so it names both
       contents: read
@@ -623,7 +631,7 @@ jobs:
   test:
     name: Test
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     # Needs only `changes`: it does not wait for lint, build or security, and
     # CI Gate fails closed on any of them.
@@ -681,8 +689,8 @@ jobs:
           #
           # The one exception (#107): build, security and test may be skipped
           # when `changes` said docs_only, exactly `true`. `changes` and lint
-          # must succeed always, so a `changes` that failed, and skipped the
-          # three by failing, is red.
+          # must succeed always: after a `changes` that failed the three run,
+          # and the gate is red whatever they say.
           BAD=0
           check() {
             case "$2" in
