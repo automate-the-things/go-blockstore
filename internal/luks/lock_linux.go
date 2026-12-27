@@ -63,45 +63,55 @@ func lockContainer(ctx context.Context, device, lockDir string, wait time.Durati
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Looked at before it is opened: opening a FIFO would block.
-	info, err := os.Stat(device)
+	node, rdev, err := openNode(device)
 	if err != nil {
-		return nil, fmt.Errorf("opening the LUKS container: %w", err)
-	}
-	if !info.Mode().IsRegular() && info.Mode()&os.ModeDevice == 0 {
-		return nil, fmt.Errorf("%s is neither a block device nor an image file", device)
-	}
-	// #nosec G304 -- the device path is the caller's subject.
-	node, err := os.Open(device)
-	if err != nil {
-		return nil, fmt.Errorf("opening the LUKS container: %w", err)
+		return nil, err
 	}
 
 	l := &containerLock{node: node}
-	if err := l.acquire(ctx, lockDir, time.Now().Add(wait)); err != nil {
+	if err := l.acquire(ctx, lockDir, rdev, time.Now().Add(wait)); err != nil {
 		return nil, errors.Join(err, l.release())
 	}
 	return l, nil
 }
 
-// acquire takes the locks in go-luks2's order, the node's first.
-func (l *containerLock) acquire(ctx context.Context, lockDir string, deadline time.Time) error {
+// noDevice is the device number openNode reports for an image file.
+const noDevice = 0
+
+// openNode opens device and returns its device number, or noDevice for an image
+// file. Anything else is refused. The descriptor decides what it is, not the
+// path, which could name something else by the time it is opened; so the open
+// itself must neither block, as a FIFO's would, nor adopt a terminal.
+func openNode(device string) (*os.File, uint64, error) {
+	// #nosec G304 -- the device path is the caller's subject.
+	node, err := os.OpenFile(device, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("opening the LUKS container: %w", err)
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(node.Fd()), &stat); err != nil {
+		return nil, 0, errors.Join(fmt.Errorf("identifying %s: %w", device, err), node.Close())
+	}
+	switch stat.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		return node, noDevice, nil
+	case unix.S_IFBLK:
+		return node, uint64(stat.Rdev), nil //nolint:unconvert // Rdev is not uint64 on every GOARCH
+	default:
+		return nil, 0, errors.Join(fmt.Errorf("%s is neither a block device nor an image file", device), node.Close())
+	}
+}
+
+// acquire takes the locks in go-luks2's order, the node's first. rdev is what
+// openNode reported for the node.
+func (l *containerLock) acquire(ctx context.Context, lockDir string, rdev uint64, deadline time.Time) error {
 	err := pollLock(ctx, l.node.Name(), deadline, func() (bool, error) {
 		return tryFlock(l.node, unix.LOCK_SH)
 	})
-	if err != nil {
+	if err != nil || rdev == noDevice {
 		return err
 	}
-
-	// The descriptor decides which device this is, not the path.
-	var stat unix.Stat_t
-	if err = unix.Fstat(int(l.node.Fd()), &stat); err != nil {
-		return fmt.Errorf("identifying %s: %w", l.node.Name(), err)
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFBLK {
-		return nil
-	}
-	l.file, err = acquireLockFile(ctx, lockDir, uint64(stat.Rdev), deadline, openLockFile) //nolint:unconvert // Rdev is not uint64 on every GOARCH
+	l.file, err = acquireLockFile(ctx, lockDir, rdev, deadline, openLockFile)
 	return err
 }
 

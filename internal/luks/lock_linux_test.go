@@ -263,3 +263,42 @@ func TestLockContainerPinsWhatItLocked(t *testing.T) {
 	}
 	requireNoDescriptors(t, dir)
 }
+
+// TestLockContainerRefusesOtherKindsOfFile: a FIFO and a character device are
+// refused without waiting on them, and are not left open.
+func TestLockContainerRefusesOtherKindsOfFile(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	// /dev/full, because a test's standard input may be /dev/null.
+	for name, path := range map[string]string{"FIFO": fifo, "character device": "/dev/full"} {
+		t.Run(name, func(t *testing.T) {
+			refused := make(chan error, 1)
+			go func() {
+				l, err := lockContainer(context.Background(), path, dir, lockWait)
+				if err == nil {
+					err = l.release()
+					t.Errorf("lockContainer accepted %s (release: %v)", path, err)
+				}
+				refused <- err
+			}()
+			select {
+			case err := <-refused:
+				if err != nil && !strings.Contains(err.Error(), "neither a block device nor an image file") {
+					t.Errorf("lockContainer = %v, want a refusal of the kind of file", err)
+				}
+			case <-time.After(10 * time.Second):
+				// A blocked open of the FIFO ends when a writer arrives.
+				writer, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
+				if err == nil {
+					err = writer.Close()
+				}
+				t.Fatalf("lockContainer is still waiting on %s (waking it: %v)", path, err)
+			}
+			requireNoDescriptors(t, path)
+		})
+	}
+}
