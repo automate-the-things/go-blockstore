@@ -103,16 +103,16 @@
 // state directory, which is correct for a pair kept in step by hand and wrong
 // the moment those directories drift, so a caller that coordinates the pair
 // pins both through the LabelMinor and LabelPort labels on the VolumeSpec. The
-// HA controller, which holds the Coordinator and can allocate cluster-wide, is
-// that caller.
+// controller in pkg/ha does not provision volumes, so it does not do this: the
+// caller of Provision does.
 //
 // # Snapshots are LVM snapshots of the backing device
 //
 // DRBD has no snapshot facility of its own, so Snapshot takes an LVM snapshot
 // of the backing logical volume underneath the replicated device.
 //
-// Two consequences follow, both enforced rather than documented away. A
-// snapshot is only meaningful on the node holding Primary, because the
+// Two consequences follow; the first is enforced, the second is left to the
+// caller. A snapshot is only meaningful on the node holding Primary, because the
 // Secondary's backing device receives replicated writes with no filesystem
 // consistency point above it; Snapshot returns common.ErrNotPrimary on a
 // Secondary. And a snapshot taken while the volume is Primary and in use is
@@ -168,8 +168,9 @@
 // integrity against corruption and not against anybody.
 //
 // The secret reaches this package as a locked enclave through a SecretProvider,
-// and is borrowed for exactly one thing: rendering the resource file. It exists
-// as a Go string only inside that callback.
+// and is borrowed for exactly one thing: writing the resource file. Its bytes go
+// from the enclave to the file inside that callback, and are never made into a
+// Go string.
 //
 // And then it is on disk, because DRBD reads it from the configuration drbdadm
 // parses. There is no key file, no agent, no indirection DRBD offers. That
@@ -197,7 +198,8 @@
 //
 // A resource can be provisioned with no authentication at all, and only
 // deliberately: allow_unauthenticated_peers=true, absent by default, refused
-// alongside a secret, and named so nobody sets it mistaking it for a tuning
+// alongside replication_secret_file, without effect when a SecretProvider is
+// injected, and named so nobody sets it mistaking it for a tuning
 // knob. The resource file it produces says in a comment that nothing is
 // authenticating the peer, so the state is visible on the node and not only in
 // whatever provisioned it.
@@ -233,7 +235,7 @@
 // header on. Resizing one is size-at-open: the mapping takes the device's size
 // when Promote opens it and nothing reloads it, so Resize grows the device,
 // grows the filesystem through a mapping that still covers it, defers the
-// filesystem to the next Mount when the container is closed, and refuses with
+// filesystem to the next writable Mount when the container is closed, and refuses with
 // ErrMappingStale — naming the demote/promote cycle that reopens the mapping —
 // rather than grow a filesystem into a mapping the device has outgrown. See
 // Config.Encrypted and Provider.Resize.

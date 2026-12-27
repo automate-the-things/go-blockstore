@@ -27,7 +27,7 @@ import (
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
-// Setting keys accepted by New, snake_case and shared with pkg/local; any other key is rejected.
+// Setting keys accepted by New, in snake_case; any other key is rejected. Some are spelled as in pkg/local, but node_id is not the same setting: there it names the host, here it is DRBD's numeric node id.
 const (
 	SettingVolumeGroup         = "volume_group"
 	SettingConfigDir           = "config_dir"
@@ -49,8 +49,10 @@ const (
 	// value it names is a path, and the secret itself never appears in source.
 	SettingReplicationSecretFile = "replication_secret_file"
 
-	// SettingAllowUnauthenticatedPeers ("true") provisions resources with no
-	// peer authentication at all.
+	// SettingAllowUnauthenticatedPeers ("true") lets resources be provisioned
+	// with no peer authentication at all. It is refused alongside
+	// SettingReplicationSecretFile, and has no effect when a SecretProvider is
+	// injected: the injected secret is used.
 	//
 	// It exists for lab bring-up and is named so that nobody sets it by
 	// accident or mistakes it for a tuning knob. Absent — the default — a
@@ -182,8 +184,9 @@ type Config struct {
 	// WithSecretProvider instead.
 	ReplicationSecretFile string
 
-	// AllowUnauthenticatedPeers provisions resources with no peer
-	// authentication. It is off unless explicitly set.
+	// AllowUnauthenticatedPeers lets resources be provisioned with no peer
+	// authentication when no secret is configured or injected. It is off unless
+	// explicitly set.
 	AllowUnauthenticatedPeers bool
 
 	// WipeOnDelete zero-fills a volume's backing logical volume before removing
@@ -253,7 +256,7 @@ type Config struct {
 	// exposes no table reload, so a resize grows the device and the mapping
 	// follows only when it is next opened. Resize therefore completes while
 	// the container is closed (a Secondary), recording the grow the
-	// filesystem is owed for the next Mount to perform online; grows the
+	// filesystem is owed for the next writable Mount to perform online; grows the
 	// filesystem through an open mapping that still covers the device; and
 	// REFUSES, with ErrMappingStale, to grow one into a mapping the device
 	// has outgrown — naming the demote/promote cycle that reopens it — rather
@@ -284,9 +287,10 @@ type Config struct {
 
 // ParseConfig validates a settings map and fills in defaults.
 //
-// Required: vg, node-address, peer-node, peer-address. node-name defaults to
-// the host's name, which is what DRBD will match anyway; every other setting
-// has a default above.
+// Required: volume_group, node_address, peer_node, peer_address. node_name
+// defaults to the host's name, which is what DRBD will match anyway, and the
+// two node ids are derived from the node names; every other setting is
+// optional, with a default above or its zero value.
 func ParseConfig(settings map[string]string) (Config, error) {
 	known := map[string]struct{}{
 		SettingVolumeGroup: {}, SettingConfigDir: {}, SettingStateDir: {},
