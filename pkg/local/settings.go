@@ -128,7 +128,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		return nil, fmt.Errorf("%w: unrecognized setting(s) %s", common.ErrInvalidArgument, strings.Join(unknown, ", "))
+		return nil, &common.ArgumentError{
+			Name:   unknown[0],
+			Reason: "unrecognized setting(s) " + strings.Join(unknown, ", "),
+		}
 	}
 
 	opts := Options{
@@ -140,7 +143,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingEncrypted]; ok && raw != "" {
 		encrypted, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s=%q is not a boolean", common.ErrInvalidArgument, SettingEncrypted, raw)
+			return nil, &common.ArgumentError{
+				Name:   SettingEncrypted,
+				Reason: fmt.Sprintf("%s=%q is not a boolean", SettingEncrypted, raw),
+			}
 		}
 		opts.Encrypted = encrypted
 	}
@@ -148,7 +154,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingWipeOnDelete]; ok && raw != "" {
 		wipe, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s=%q is not a boolean", common.ErrInvalidArgument, SettingWipeOnDelete, raw)
+			return nil, &common.ArgumentError{
+				Name:   SettingWipeOnDelete,
+				Reason: fmt.Sprintf("%s=%q is not a boolean", SettingWipeOnDelete, raw),
+			}
 		}
 		opts.WipeOnDelete = wipe
 	}
@@ -156,8 +165,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingPreflight]; ok && raw != "" {
 		mode, known := preflight.ParseMode(raw)
 		if !known {
-			return nil, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", "))
+			return nil, &common.ArgumentError{
+				Name:   SettingPreflight,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", ")),
+			}
 		}
 		opts.Preflight = mode
 	}
@@ -165,8 +176,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingMountPropagation]; ok && raw != "" {
 		policy, known := mountguard.Parse(raw)
 		if !known {
-			return nil, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingMountPropagation, raw, strings.Join(mountPropagationSpellings(), ", "))
+			return nil, &common.ArgumentError{
+				Name:   SettingMountPropagation,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingMountPropagation, raw, strings.Join(mountPropagationSpellings(), ", ")),
+			}
 		}
 		opts.MountPropagation = policy
 	}
@@ -182,11 +195,17 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingSnapshotCoWPercent]; ok && raw != "" {
 		pct, err := strconv.Atoi(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s=%q is not an integer", common.ErrInvalidArgument, SettingSnapshotCoWPercent, raw)
+			return nil, &common.ArgumentError{
+				Name:   SettingSnapshotCoWPercent,
+				Reason: fmt.Sprintf("%s=%q is not an integer", SettingSnapshotCoWPercent, raw),
+			}
 		}
 		// An explicit 0 is out of range here; in Options zero means the default.
 		if pct < 1 || pct > 100 {
-			return nil, fmt.Errorf("%w: %s=%d is outside 1-100", common.ErrInvalidArgument, SettingSnapshotCoWPercent, pct)
+			return nil, &common.ArgumentError{
+				Name:   SettingSnapshotCoWPercent,
+				Reason: fmt.Sprintf("%s=%d is outside 1-100", SettingSnapshotCoWPercent, pct),
+			}
 		}
 		opts.SnapshotCoWPercent = pct
 	}
