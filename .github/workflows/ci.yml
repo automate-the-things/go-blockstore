@@ -328,13 +328,22 @@ jobs:
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
           # version. Both trust this one path, by the environment, which writes nothing
-          # to the host. Without symbolic links, as git sees it.
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
-          GIT_CONFIG_VALUE_0=$(pwd -P)
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          workspace=$(pwd -P)
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
           {
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
-            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
-            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot=$workspace"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
           git remote add origin "${SERVER%/}/$REPOSITORY"
@@ -627,13 +636,22 @@ jobs:
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
           # version. Both trust this one path, by the environment, which writes nothing
-          # to the host. Without symbolic links, as git sees it.
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
-          GIT_CONFIG_VALUE_0=$(pwd -P)
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          workspace=$(pwd -P)
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
           {
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
-            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
-            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot=$workspace"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
           git remote add origin "${SERVER%/}/$REPOSITORY"
@@ -753,13 +771,22 @@ jobs:
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
           # version. Both trust this one path, by the environment, which writes nothing
-          # to the host. Without symbolic links, as git sees it.
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
-          GIT_CONFIG_VALUE_0=$(pwd -P)
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          workspace=$(pwd -P)
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
           {
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
-            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
-            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot=$workspace"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
           git remote add origin "${SERVER%/}/$REPOSITORY"
@@ -1017,13 +1044,22 @@ jobs:
           # In a container the workspace can belong to another user, and git would refuse
           # to work in it: here, and in a later step where `go build` asks for the
           # version. Both trust this one path, by the environment, which writes nothing
-          # to the host. Without symbolic links, as git sees it.
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0
-          GIT_CONFIG_VALUE_0=$(pwd -P)
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          workspace=$(pwd -P)
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
           {
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
-            echo "GIT_CONFIG_KEY_0=$GIT_CONFIG_KEY_0"
-            echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot=$workspace"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
           git remote add origin "${SERVER%/}/$REPOSITORY"
