@@ -36,10 +36,10 @@ import (
 
 const ciWorkflow = ".github/workflows/ci.yml"
 
-// The jobs that run, in the order of the file.
+// The jobs that run, sorted: their order in the file means nothing.
 var (
-	ciJobsAll  = []string{"changes", "lint", "build", "security", "test", "ci-gate"}
-	ciJobsDocs = []string{"changes", "lint", "ci-gate"}
+	ciJobsAll  = []string{"build", "changes", "ci-gate", "lint", "security", "test"}
+	ciJobsDocs = []string{"changes", "ci-gate", "lint"}
 )
 
 // ciScenario is one event, and what CI must do with it.
@@ -67,19 +67,29 @@ func TestCIWorkflowJobs(t *testing.T) {
 	t.Parallel()
 	source := readCIWorkflow(t)
 	scenarios := ciScenarios(t)
+	before, lint, after := cutCIJob(t, source, "lint")
+	moved := strings.Replace(before+after, "\njobs:\n", "\njobs:\n"+lint, 1)
+	if err := checkCIStructure(moved); err != nil {
+		t.Errorf("lint above changes: %v", err)
+	}
 	// In parallel: a run writes to its own directory, and to its repository at
 	// most the objects of a merge, which git adds atomically.
-	t.Run("an event runs the jobs it needs", func(t *testing.T) {
-		t.Parallel()
-		for i := range scenarios {
-			t.Run(scenarios[i].name, func(t *testing.T) {
-				t.Parallel()
-				if err := checkCIScenario(source, &scenarios[i], t.TempDir()); err != nil {
-					t.Error(err)
-				}
-			})
-		}
-	})
+	for name, source := range map[string]string{
+		"an event runs the jobs it needs": source,
+		"lint above changes":              moved,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for i := range scenarios {
+				t.Run(scenarios[i].name, func(t *testing.T) {
+					t.Parallel()
+					if err := checkCIScenario(source, &scenarios[i], t.TempDir()); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		})
+	}
 	t.Run("a mistake in the wiring fails", func(t *testing.T) {
 		t.Parallel()
 		testCIWiringMistakes(t, source, scenarios)
@@ -151,7 +161,7 @@ func checkCIStructure(source string) error {
 		}
 
 		jobs := workflow.child("jobs")
-		if !slices.Equal(jobs.keys, ciJobsAll) {
+		if !slices.Equal(slices.Sorted(slices.Values(jobs.keys)), ciJobsAll) {
 			wrongf("jobs are %v, and this test knows %v", jobs.keys, ciJobsAll)
 		}
 
@@ -211,6 +221,10 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"checkout the step reads", "changes", "CHECKOUT: ${{", "CHECKOUTX: ${{"},
 		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX."},
 		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion"},
+		{"status of the merge", "changes", `--write-tree "$BASE" "$HEAD")`, `--write-tree "$BASE" "$HEAD" || :)`},
+		{"status of the branch's diff", "changes", `"$BASE...$HEAD")`, `"$BASE...$HEAD" || :)`},
+		{"status of the merge's diff", "changes", `"$BASE" "$merge")`, `"$BASE" "$merge" || :)`},
+		{"a job that needs the gate", "changes", "    name: Changes\n", "    name: Changes\n    needs: ci-gate\n"},
 		{"gate condition", "ci-gate", "if: always()", "if: success()"},
 		{"gate condition missing", "ci-gate", "    if: always()\n", ""},
 		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{"},
@@ -302,6 +316,14 @@ func ciScenarios(t *testing.T) []ciScenario {
 		r.git("checkout", "--quiet", "--detach", merge)
 		return pull(name, p, false)
 	}
+	// gitFails is a documentation-only pull request for which one git command,
+	// matched by a bash pattern, prints this and then fails.
+	gitFails := func(name string, p ciPull, command, prints string) ciScenario {
+		sc := pull(name, p, false)
+		sc.env = []string{`BASH_FUNC_git%%=() { [[ "$*" != ` + command + ` ]] || { echo "` + prints + `"; return 1; }; command git "$@"; }`}
+		return sc
+	}
+	onHead := newCIHead(t, nil, editDocs)
 	tree := func(r *ciRepo) string { return r.git("rev-parse", "HEAD^{tree}") }
 
 	scenarios := []ciScenario{
@@ -347,7 +369,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 		}),
 
 		// A host that checks out the head: the step computes the merge.
-		pull("the head is checked out", newCIHead(t, nil, editDocs), true),
+		pull("the head is checked out", onHead, computesMerges(t, onHead)),
 		pull("the head is checked out, a Go file", newCIHead(t, nil, func(r *ciRepo) {
 			r.write("pkg/b.go", "changed\n")
 		}), false),
@@ -356,12 +378,9 @@ func ciScenarios(t *testing.T) []ciScenario {
 		pull("the head is checked out, in conflict with the base", newCIHead(t, func(r *ciRepo) {
 			r.write("docs/x.md", ciPage("edited on main"))
 		}, editDocs), false),
-		func() ciScenario {
-			sc := pull("the head is checked out, git cannot compute a merge", newCIHead(t, nil, editDocs), false)
-			// What a git before 2.38 does with merge-tree --write-tree.
-			sc.env = []string{`BASH_FUNC_git%%=() { [ "$1" != merge-tree ] && command git "$@"; }`}
-			return sc
-		}(),
+		gitFails("the head is checked out, git cannot compute a merge", onHead, `"merge-tree "*`, "$HEAD"),
+		gitFails("the diff of the branch fails", docs, `"diff "*"..."*`, "docs/x.md"),
+		gitFails("the diff of the merge fails", docs, `"diff "*" $BASE "*`, "docs/x.md"),
 		checkedOut("a commit on the head is checked out", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.head)
 		}),
@@ -503,7 +522,7 @@ func catchWiring(f func()) (err error) {
 // ciRun is what CI did.
 type ciRun struct {
 	checkout bool     // the changes job checked out the repository
-	ran      []string // the jobs whose condition held
+	ran      []string // the jobs whose condition held, sorted
 	docsOnly string   // the output of the changes job
 	gate     string   // the result of CI Gate
 	log      string   // what the simulated steps printed
@@ -517,17 +536,13 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 	outputs := map[string]map[string]string{}
 
 	jobs := parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs")
-	for _, name := range jobs.keys {
+	for _, name := range ciOrder(jobs) {
 		job := jobs.child(name)
 		context := sc.context()
 		healthy := true
 		for _, need := range job.list("needs") {
-			result, known := results[need]
-			if !known {
-				breakf("%s needs %q, which is no job above it", job.path, need)
-			}
-			healthy = healthy && result == "success"
-			context["needs."+need+".result"] = result
+			healthy = healthy && results[need] == "success"
+			context["needs."+need+".result"] = results[need]
 			for output, value := range outputs[need] {
 				context["needs."+need+".outputs."+output] = value
 			}
@@ -563,8 +578,37 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 			results[name] = result
 		}
 	}
+	slices.Sort(run.ran)
 	run.gate = results["ci-gate"]
 	return run
+}
+
+// ciOrder lists the jobs so that each comes after the jobs it needs.
+func ciOrder(jobs *ciMap) []string {
+	var order, open []string
+	var visit func(name string)
+	visit = func(name string) {
+		if slices.Contains(order, name) {
+			return
+		}
+		if slices.Contains(open, name) {
+			breakf("jobs that need each other: %v", append(open, name))
+		}
+		open = append(open, name)
+		job := jobs.child(name)
+		for _, need := range job.list("needs") {
+			if !jobs.has(need) {
+				breakf("%s needs %q, which is no job", job.path, need)
+			}
+			visit(need)
+		}
+		open = open[:len(open)-1]
+		order = append(order, name)
+	}
+	for _, name := range jobs.keys {
+		visit(name)
+	}
+	return order
 }
 
 // context holds the event's values. The pull request's are empty, but known,
@@ -1065,19 +1109,27 @@ func readCIWorkflow(t *testing.T) string {
 // replaceInCIJob changes the first occurrence of a text in one job.
 func replaceInCIJob(t *testing.T, source, job, old, replacement string) string {
 	t.Helper()
-	before, after, found := strings.Cut(source, "\n  "+job+":\n")
-	if !found {
-		t.Fatalf("%s has no job %s", ciWorkflow, job)
-	}
-	end := len(after)
-	if next := regexp.MustCompile(`(?m)^  [a-z]`).FindStringIndex(after); next != nil {
-		end = next[0]
-	}
-	body := strings.Replace(after[:end], old, replacement, 1)
-	if body == after[:end] {
+	before, body, after := cutCIJob(t, source, job)
+	broken := strings.Replace(body, old, replacement, 1)
+	if broken == body {
 		t.Fatalf("job %s of %s does not hold %q", job, ciWorkflow, old)
 	}
-	return before + "\n  " + job + ":\n" + body + after[end:]
+	return before + broken + after
+}
+
+// cutCIJob splits the workflow around one job, from its key to the next one's.
+func cutCIJob(t *testing.T, source, job string) (before, body, after string) {
+	t.Helper()
+	start := strings.Index(source, "\n  "+job+":\n") + 1
+	if start == 0 {
+		t.Fatalf("%s has no job %s", ciWorkflow, job)
+	}
+	end := len(source)
+	first := start + len("  "+job+":\n")
+	if next := regexp.MustCompile(`(?m)^  [a-z]`).FindStringIndex(source[first:]); next != nil {
+		end = first + next[0]
+	}
+	return source[:start], source[start:end], source[end:]
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,6 +1188,25 @@ func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	return ciPull{dir: r.dir, base: base, head: head}
 }
 
+// computesMerges reports whether the installed git has merge-tree --write-tree,
+// which came with 2.38, by computing the merge of p. A git without it reads the
+// option as a revision, or refuses the usage. Any other failure is an error, so
+// that a git which has the option must take the short path.
+func computesMerges(t *testing.T, p ciPull) bool {
+	t.Helper()
+	out, err := (&ciRepo{t: t, dir: p.dir}).try("merge-tree", "--write-tree", p.base, p.head)
+	if err == nil {
+		return true
+	}
+	var exit *exec.ExitError
+	usage := errors.As(err, &exit) && exit.ExitCode() == 129
+	if !usage && !strings.Contains(out, "unknown rev --write-tree") {
+		t.Fatalf("git merge-tree --write-tree: %v\n%s", err, out)
+	}
+	t.Log("this git cannot compute a merge: a checkout of the head runs full CI")
+	return false
+}
+
 // ciPage is a page long enough that git follows it through a rename.
 func ciPage(last string) string {
 	return "# Page\n\n" + strings.Repeat("A line that stays the same.\n", 20) + last + "\n"
@@ -1186,6 +1257,15 @@ func (r *ciRepo) hashCommit(tree string, parents ...string) string {
 
 func (r *ciRepo) git(args ...string) string {
 	r.t.Helper()
+	out, err := r.try(args...)
+	if err != nil {
+		r.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+// try is git for a command that may fail.
+func (r *ciRepo) try(args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{
 		"-c", "user.name=Test",
 		"-c", "user.email=test@example.invalid",
@@ -1195,8 +1275,5 @@ func (r *ciRepo) git(args ...string) string {
 	cmd.Dir = r.dir
 	cmd.Env = ciCleanEnv(filepath.Dir(r.dir))
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		r.t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), err
 }
