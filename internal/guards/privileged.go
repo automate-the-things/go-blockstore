@@ -14,8 +14,6 @@
 package guards
 
 import (
-	"bufio"
-	"os"
 	"regexp"
 	"strings"
 )
@@ -95,23 +93,9 @@ func PrivilegedAsRemedy() Scanner {
 		Name: "privileged-is-never-a-remedy",
 		What: "--privileged grants everything and disables seccomp and the LSM; nothing may offer it as a fix",
 		Scan: func(root string) (Result, error) {
-			files, err := walk(root, func(rel string) bool {
-				return hasExt(rel, ".md", ".sh", ".yml", ".yaml") ||
-					rel == "Makefile" || strings.HasSuffix(rel, "/Makefile")
-			})
-			if err != nil {
-				return Result{}, err
-			}
-
-			result := Result{Examined: files}
-			for _, rel := range files {
-				findings, scanErr := scanTextForPrivileged(root, rel)
-				if scanErr != nil {
-					return Result{}, scanErr
-				}
-				result.Findings = append(result.Findings, findings...)
-			}
-			return result, nil
+			return scanFiles(root, func(rel string) bool {
+				return hasExt(rel, ".md") || isShellBearing(rel)
+			}, scanTextForPrivileged)
 		},
 	}
 }
@@ -182,29 +166,13 @@ func continuedText(rel, previous, line string) string {
 
 // scanTextForPrivileged reads a documentation, shell or YAML file line by line.
 func scanTextForPrivileged(root, rel string) ([]Finding, error) {
-	// #nosec G304 -- rel comes from walk over the repository tree.
-	handle, err := os.Open(filepathJoin(root, rel))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = handle.Close() }()
-
-	var (
-		findings []Finding
-		previous string
-		number   int
-	)
-	scanner := bufio.NewScanner(handle)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		number++
-		line := scanner.Text()
+	var findings []Finding
+	err := scanLines(root, rel, func(number int, previous, line string) {
 		if mentionsWithoutWarning(continuedText(rel, previous, line), line) {
 			findings = append(findings, privilegedFinding(rel, number))
 		}
-		previous = line
-	}
-	if err := scanner.Err(); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 	return findings, nil
