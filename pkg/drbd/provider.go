@@ -2019,7 +2019,7 @@ func (p *Provider) lookup(volID string) (resourceMeta, error) {
 		// An id that could never have been provisioned names no volume, which
 		// is what ErrNotFound says; the validation detail rides along for a
 		// caller that wants to know why.
-		return resourceMeta{}, fmt.Errorf("%w: %w", common.ErrNotFound, err)
+		return resourceMeta{}, &VolumeError{Op: opLookup, Volume: volID, Kind: common.ErrNotFound, Err: err}
 	}
 	return p.loadMeta(volID)
 }
@@ -2027,7 +2027,7 @@ func (p *Provider) lookup(volID string) (resourceMeta, error) {
 // lookupAny is lookup without the completeness filter, so Delete can clean up a half-provisioned volume.
 func (p *Provider) lookupAny(volID string) (resourceMeta, error) {
 	if err := validateName("volume id", volID); err != nil {
-		return resourceMeta{}, fmt.Errorf("%w: %w", common.ErrNotFound, err)
+		return resourceMeta{}, &VolumeError{Op: opLookup, Volume: volID, Kind: common.ErrNotFound, Err: err}
 	}
 	return p.readMeta(volID)
 }
