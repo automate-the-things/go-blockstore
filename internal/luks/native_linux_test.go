@@ -534,6 +534,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 					}
 					return errors.Join(tc.release, releaseErr)
 				},
+				sysfs: newSysfs(t),
 			})
 
 			if (err == nil) != (len(tc.want) == 0) {
@@ -834,6 +835,7 @@ func TestNativeLeavesTheKeysErrorAlone(t *testing.T) {
 				return nil, err
 			},
 			release: (*containerLock).release,
+			sysfs:   newSysfs(t),
 		})
 	}
 	requireDevice := func(t *testing.T, err error, cached *os.PathError, device string) {
@@ -1400,6 +1402,159 @@ func (b fakeBlock) remove(t *testing.T, root string) {
 	t.Helper()
 	if err := os.RemoveAll(b.path(root)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// newSysfs returns the root of a sysfs that has the given blocks.
+func newSysfs(t *testing.T, blocks ...fakeBlock) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "class", "block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range blocks {
+		b.write(t, root)
+	}
+	return root
+}
+
+// requireOwnUUID returns the device-mapper UUID go-luks2, like cryptsetup, gives a
+// mapping called name over the container on device, cut to what the kernel stores.
+func requireOwnUUID(t *testing.T, device, name string) string {
+	t.Helper()
+	const longest = 128
+	var uuid string
+	err := withVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
+		header, err := v.Header(context.Background())
+		if err != nil {
+			return err
+		}
+		uuid = "CRYPT-LUKS2-" + strings.ReplaceAll(header.UUID(), "-", "") + "-" + name
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("reading the UUID of the container on %s: %v", device, err)
+	}
+	return uuid[:min(len(uuid), longest)]
+}
+
+// go-luks2 rolls a failed activation back by the target's name, and takes a name that
+// is gone for a success. The target can have another name by then, and be live.
+func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
+	device := newFastContainerFile(t)
+	errActivate := errors.New("the activation failed")
+	const mapping = "bs-vg_vol"
+	long := strings.Repeat("x", dmcrypt.MaxNameLength) // its UUID is cut
+	own := fakeBlock{kname: "dm-1", dev: "252:1", name: mapping, uuid: requireOwnUUID(t, device, mapping)}
+	renamed := own
+	renamed.name = "renamed"
+	cut := renamed
+	cut.uuid = requireOwnUUID(t, device, long)
+	foreign := own
+	foreign.uuid = "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + mapping
+
+	// blind makes root unreadable as a sysfs, and sighted makes it one again.
+	blind := func(t *testing.T, root string) {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(root, "class")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sighted := func(t *testing.T, root string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, "class", "block"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appears := func(b fakeBlock) func(*testing.T, string) {
+		return func(t *testing.T, root string) { b.write(t, root) }
+	}
+
+	for name, tc := range map[string]struct {
+		mapping   string // what it is opened as, when not mapping
+		before    []fakeBlock
+		blind     bool // sysfs is unreadable before the activation
+		activate  func(t *testing.T, root string)
+		succeeds  bool
+		stillLive []string // what the error says of the target; none if it is the activation's alone
+	}{
+		"renamed between the resume and the readiness check": {
+			activate: appears(renamed), stillLive: []string{"dm-1", "252:1", `"renamed"`, own.uuid}},
+		"renamed, with a UUID that is cut": {
+			mapping: long, activate: appears(cut), stillLive: []string{"dm-1", `"renamed"`, cut.uuid}},
+		"under its own name": {activate: appears(own), stillLive: []string{"dm-1", own.uuid}},
+		"in place of one that was there before": {before: []fakeBlock{own}, stillLive: []string{"dm-1", `"renamed"`},
+			activate: func(t *testing.T, root string) {
+				// The first is still there, so that the second is not the same directory.
+				if err := os.Rename(own.path(root), filepath.Join(root, "gone")); err != nil {
+					t.Fatal(err)
+				}
+				renamed.write(t, root)
+			}},
+		"sysfs unreadable":            {blind: true, stillLive: []string{own.uuid}},
+		"sysfs unreadable afterwards": {activate: blind, stillLive: []string{own.uuid}},
+		"sysfs unreadable before, and there is one": {
+			blind: true, stillLive: []string{"dm-1", own.uuid},
+			activate: func(t *testing.T, root string) { sighted(t, root); own.write(t, root) }},
+		"a UUID unreadable afterwards": {
+			before: []fakeBlock{foreign}, stillLive: []string{own.uuid},
+			activate: func(t *testing.T, root string) {
+				if err := os.Remove(foreign.path(root, "dm", "uuid")); err != nil {
+					t.Fatal(err)
+				}
+			}},
+
+		"a clean rollback":                           {},
+		"sysfs unreadable before, and there is none": {blind: true, activate: sighted},
+		"a mapping that was there before":            {before: []fakeBlock{own}},
+		"one that was there before, renamed since":   {before: []fakeBlock{own}, activate: appears(renamed)},
+		"another container's mapping":                {activate: appears(foreign)},
+		"success":                                    {activate: appears(own), succeeds: true},
+		"success, with sysfs unreadable":             {blind: true, succeeds: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := newSysfs(t, tc.before...)
+			if tc.blind {
+				blind(t, root)
+			}
+			under := mapping
+			if tc.mapping != "" {
+				under = tc.mapping
+			}
+			err := openMapping(context.Background(), device, under, luksTestPassphrase(t), openSteps{
+				activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
+					if tc.activate != nil {
+						tc.activate(t, root)
+					}
+					if tc.succeeds {
+						return &dmcrypt.Mapping{Name: name}, nil
+					}
+					return nil, errActivate
+				},
+				release: (*containerLock).release,
+				sysfs:   root,
+			})
+			if tc.succeeds {
+				if err != nil {
+					t.Errorf("openMapping = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, errActivate) {
+				t.Fatalf("openMapping = %v, want it to match the activation's error", err)
+			}
+			if got, want := errors.Is(err, dmcrypt.ErrStillLive), tc.stillLive != nil; got != want {
+				t.Errorf("openMapping = %v, which matches ErrStillLive: %v, want %v", err, got, want)
+			}
+			for _, part := range tc.stillLive {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("openMapping = %v, want it to say %s", err, part)
+				}
+			}
+			if want := device + ": " + errActivate.Error(); tc.stillLive == nil && err.Error() != want {
+				t.Errorf("openMapping = %q, want %q as it was", err, want)
+			}
+		})
 	}
 }
 
