@@ -256,9 +256,10 @@ func (p *Provider) listLVs(ctx context.Context) ([]lvInfo, error) {
 	return infos, nil
 }
 
-// parseLVNumber reads a numeric lvs column, refusing anything not finite and non-negative; maxInt64Float is 2^63, refused rather than converted.
+// maxInt64Float is 2^63, the first float64 too large for an int64.
 const maxInt64Float = float64(math.MaxInt64)
 
+// parseLVNumber reads a numeric lvs column, refusing anything not finite and non-negative, and anything from maxInt64Float up.
 func parseLVNumber(raw string) (float64, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
