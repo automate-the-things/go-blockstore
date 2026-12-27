@@ -485,3 +485,53 @@ func TestFailOpenIgnoresOnlyComments(t *testing.T) {
 		}
 	}
 }
+
+// TestPrivilegedWarningMustApplyToTheFlag: a warning word elsewhere on the line
+// does not turn a recommendation into a warning.
+func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, text string
+		reported         bool
+	}{
+		{"avoid something else", "a.md", "Run the container with --privileged to avoid permission errors", true},
+		{"without something else", "a.md", "Pass --privileged and it starts without errors", true},
+		{"never something else", "a.md", "With --privileged the mount never fails", true},
+		{"negation in another clause", "a.md", "If it does not start, use --privileged", true},
+		{"preferred flag", "a.md", "We prefer to use --privileged", true},
+		{"flag over the alternative", "a.md", "Use --privileged rather than a capability", true},
+		{"needed flag", "a.md", "The container does not start without --privileged", true},
+		{"never without", "a.md", "Never run the plugin without --privileged", true},
+		{"previous sentence", "a.md", "Do not panic.\nUse --privileged", true},
+		{"comment above a command", "a.sh", "# never use\ndocker run --privileged busybox", true},
+
+		{"do not use", "a.md", "do not use --privileged", false},
+		{"contraction", "a.md", "Don't run the container with `--privileged`.", false},
+		{"never", "a.md", "**Never `--privileged`.** It grants every capability", false},
+		{"avoid", "a.md", "Avoid using --privileged", false},
+		{"without", "a.md", "Run the container without --privileged", false},
+		{"rather than", "a.md", "Grant CAP_SYS_ADMIN rather than --privileged", false},
+		{"instead of", "a.md", "Pass the device instead of --privileged", false},
+		{"prefer", "a.md", "Prefer one capability to --privileged", false},
+		{"no", "a.md", "There is no --privileged in this command", false},
+		{"not the fix", "a.md", "--privileged is not the fix", false},
+		{"not a remedy", "a.md", "`--privileged` is not a remedy", false},
+		{"nowhere", "a.sh", "# --privileged appears nowhere in this file", false},
+		{"use it", "a.md", "--privileged grants everything, so do not use it", false},
+		{"wrapped prose", "a.md", "no script that\noffers `--privileged` as a fix", false},
+		{"wrapped comment", "a.sh", "# Do not use\n# --privileged here", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, tc.file), []byte(tc.text+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			result, err := PrivilegedAsRemedy().Scan(root)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := len(result.Findings) > 0; got != tc.reported {
+				t.Errorf("reported = %v, want %v for %q", got, tc.reported, tc.text)
+			}
+		})
+	}
+}
