@@ -481,11 +481,15 @@ separate nodes, are what separate tenants here.
 
 `go test ./...` runs the whole suite against fakes — no root, no LVM, no block
 devices. On a Unix host the tests in `internal/guards` also run shell steps of
-`.github/workflows/ci.yml`: they need `bash`, `git` and `jq`, beside `go` and the
-host's own `cat`, `mkdir`, `mktemp`, `od` and `rm`, and they call `locale` where
-there is one. The tests that drive real LVM, LUKS and filesystems are selected by a
-build tag rather than skipped at run time, so a suite that cannot run fails
-instead of quietly passing. They also require an explicit acknowledgement,
+`.github/workflows/ci.yml`: they need `bash`, `git`, `jq` and a UTF-8 locale such
+as `C.UTF-8`, beside `go` and the host's own `awk`, `cat`, `grep`, `mkdir`,
+`mktemp`, `od`, `rm` and `sed`. They fail where one is missing. They call `locale`
+where there is one, to find a UTF-8 locale of another name. With a `git` before
+2.38 they check less, and in CI that is a failure.
+
+The tests that drive real LVM, LUKS and filesystems are selected by a build tag
+rather than skipped at run time, so a suite that cannot run fails instead of
+quietly passing. They also require an explicit acknowledgement,
 `GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1`, because they create and destroy loop
 devices, volume groups and LUKS volumes on the host:
 

@@ -444,11 +444,11 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
 		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs", docsOnly},
 	}
-	// A host without a UTF-8 locale does not have the scenario: see ciScenarios.
-	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciHalfName }) &&
-		losesNames(t, scenario(t, ciHalfName).env) {
-		mistakes = append(mistakes, mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", ciHalfName})
-	}
+	// A bash that keeps every name is right without the setting, too, and must show
+	// it. For any other bash this is a mistake like the rest.
+	hostLocale := mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", ciHalfName}
+	mistakes = append(mistakes, hostLocale)
+	keepsNames := !losesNames(t, scenario(t, ciHalfName).env)
 	const (
 		running = "!" + ciCanceled + "() && "
 		unsure  = "needs.changes.result != 'success' || "
@@ -483,7 +483,14 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			broken := replaceInCIJob(t, source, m.job, m.old, m.broken)
-			if checkCIScenario(broken, scenario(t, m.scenario), t.TempDir()) == nil {
+			err := checkCIScenario(broken, scenario(t, m.scenario), t.TempDir())
+			if m == hostLocale && keepsNames {
+				if err != nil {
+					t.Errorf("bash keeps every name in a small script, but not in the workflow: %v", err)
+				}
+				return
+			}
+			if err == nil {
 				t.Errorf("%q passes with %q in place of %q in job %s", m.scenario, m.broken, m.old, m.job)
 			}
 		})
@@ -684,13 +691,9 @@ func ciScenarios(t *testing.T) []ciScenario {
 	// git lists the page first. Its name ends in half a character, and in UTF-8
 	// bash loses the name after it: only pages would be left. So the locale of the
 	// host is a UTF-8 one here, and only here.
-	if locale := ciUTF8(t); locale != "" {
-		half := changing(ciHalfName, false, "docs/a.md\xc3", "docs/b.go")
-		half.env = []string{"LC_ALL=" + locale}
-		scenarios = append(scenarios, half)
-	} else {
-		t.Logf("skipped: %q, and the mistake it catches. This host has no UTF-8 locale that bash takes without a warning", ciHalfName)
-	}
+	half := changing(ciHalfName, false, "docs/a.md\xc3", "docs/b.go")
+	half.env = []string{"LC_ALL=" + ciUTF8(t)}
+	scenarios = append(scenarios, half)
 
 	// A branch and a main that merged each other have two merge bases, and the Go
 	// file is in the list of one of them only. Whichever git picks by itself, it
@@ -1495,7 +1498,8 @@ func misreadsOneBase(t *testing.T, p ciPull) bool {
 // computesMerges reports whether the installed git has merge-tree --write-tree,
 // which came with 2.38, by computing the merge of p. A git without it reads the
 // option as a revision, or refuses the usage. Any other failure is an error, so
-// that a git which has the option must take the short path.
+// that a git which has the option must take the short path. Without the option
+// the scenarios demand full CI.
 func computesMerges(t *testing.T, p ciPull) bool {
 	t.Helper()
 	out, err := (&ciRepo{t: t, dir: p.dir}).try("merge-tree", "--write-tree", p.base, p.head)
@@ -1507,12 +1511,24 @@ func computesMerges(t *testing.T, p ciPull) bool {
 	if !usage && !strings.Contains(out, "unknown rev --write-tree") {
 		t.Fatalf("git merge-tree --write-tree: %v\n%s", err, out)
 	}
-	t.Log("this git cannot compute a merge: a checkout of the head runs full CI")
+	ciWeaker(t, "this git cannot compute a merge, so nothing shows that a checkout of the head can be documentation only", "install git 2.38 or later")
 	return false
 }
 
+// ciWeaker says that this host shows less than the tests can show. The caller
+// checks what there is to see here, and that is enough on a desk. In CI it is a
+// failure, or the full check could end there and nobody would know. Both hosts
+// of the workflow set CI.
+func ciWeaker(t *testing.T, what, remedy string) {
+	t.Helper()
+	if os.Getenv("CI") == "true" {
+		t.Fatalf("%s. CI must make the full check: %s", what, remedy)
+	}
+	t.Logf("%s. For the full check, %s", what, remedy)
+}
+
 // ciUTF8 is a UTF-8 locale that bash takes on this host without a warning. The
-// names differ between systems, and a small image can have none: then it is "".
+// names differ between systems. A host that has none fails the test.
 func ciUTF8(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
@@ -1534,12 +1550,13 @@ func ciUTF8(t *testing.T) string {
 			return name
 		}
 	}
+	t.Fatalf("%q needs a UTF-8 locale that bash takes without a warning, and this host has none of %q. Install one: on Debian and Ubuntu the package libc-bin has C.UTF-8; elsewhere take a language pack, or generate en_US.UTF-8 with localedef", ciHalfName, names)
 	return ""
 }
 
 // losesNames reports whether bash, in the locale of this environment, reads past
 // a NUL that follows half a character. If not, only checkCIStructure can see that
-// the workflow does not set its own locale.
+// the workflow does not set its own locale, and the scenario must pass without it.
 func losesNames(t *testing.T, env []string) bool {
 	t.Helper()
 	cmd := exec.Command("bash", "-c", `builtin printf 'a\303\0b\0' | while IFS= read -r -d '' name; do echo "$name"; done`)
@@ -1550,7 +1567,7 @@ func losesNames(t *testing.T, env []string) bool {
 	}
 	loses := !strings.HasSuffix(string(out), "\nb\n")
 	if !loses {
-		t.Log("bash keeps every name here: the setting of the locale is checked by the text of the workflow alone")
+		ciWeaker(t, "this bash keeps every name, so nothing shows why the workflow sets LC_ALL", "use a bash that loses one, such as 5.2, or drop this check if no bash does any more")
 	}
 	return loses
 }

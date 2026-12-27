@@ -453,8 +453,8 @@ func checkCIStructure(source string) error {
 			wrongf("the changes job fetches depth %q, want 0", got)
 		}
 
-		// The scenarios show what this is for, but only where the machine has a
-		// UTF-8 locale. LC_ALL, because it wins over what the host sets.
+		// The scenarios show what this is for, but not on Windows, and not with a
+		// bash that keeps every name. LC_ALL, because it wins over what the host sets.
 		for _, step := range jobs.child("changes").items("steps") {
 			if step.has("run") && (!step.has("env") || !step.child("env").has("LC_ALL") || step.child("env").scalar("LC_ALL") != "C") {
 				wrongf("%s reads file names in the locale of the host, want LC_ALL: C", step.path)
