@@ -376,8 +376,10 @@ func (c *Controller) yieldRole(v *volume, reason error) {
 	if err := c.provider.Demote(ctx, v.volID); err != nil {
 		c.cfg.Logger.Error("demote after losing the lease failed; the local copy may still be writable",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", err)
-		v.demoteFailed(fmt.Errorf("%w; %w: demoting %q afterwards failed: %w",
-			reason, ErrRoleNotYielded, v.volID, err))
+		v.demoteFailed(&VolumeError{
+			Op: "demoting", VolumeID: v.volID, Detail: " afterwards failed",
+			Prior: reason, Sentinel: ErrRoleNotYielded, Err: err,
+		})
 		return
 	}
 	c.cfg.Logger.Info("demoted after losing the lease", "node", c.cfg.NodeID, "volume", v.volID)
