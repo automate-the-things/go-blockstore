@@ -172,7 +172,7 @@ func withVolume(ctx context.Context, device string, mode access, op func(v *luks
 // package looks for that one in sysfs by its UUID, and reports it, or that it could not
 // look, alongside the activation's own error. It removes nothing: the error names the
 // device. A target that never got a table can be missing in sysfs, and in the error; it
-// carries no plaintext.
+// carries no plaintext. After dmcrypt.ErrActive it does not look: this call made no target.
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
@@ -210,6 +210,13 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		uuid := mappingUUID(header.UUID(), name)
 		before, beforeErr := dmDevices(steps.sysfs)
 		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
+			if errors.Is(err, dmcrypt.ErrActive) {
+				// The name or the UUID was in use, and this call has not created the
+				// target: go-luks2 says so of its look before the creation and of the
+				// creation itself, and of nothing later. What is there is healthy, or
+				// was left before: two opens can hold the header's shared lock at once.
+				return err
+			}
 			if left := leftByActivation(steps.sysfs, uuid, before, beforeErr); left != nil {
 				return errors.Join(err, left)
 			}
