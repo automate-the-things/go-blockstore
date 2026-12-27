@@ -103,25 +103,25 @@ func (p *Provider) writeResourceFile(ctx context.Context, m *resourceMeta) error
 	}
 	return writeFileAtomicFunc(p.resPath(m.Name), 0o600, func(w io.Writer) error {
 		if err := resourceTemplate.ExecuteTemplate(w, "head", params); err != nil {
-			return fmt.Errorf("rendering resource %q: %w", m.Name, err)
+			return &StateError{Op: opRender, Volume: m.Name, Err: err}
 		}
 		if p.secrets == nil {
 			if err := resourceTemplate.ExecuteTemplate(w, "noAuth", params); err != nil {
-				return fmt.Errorf("rendering resource %q: %w", m.Name, err)
+				return &StateError{Op: opRender, Volume: m.Name, Err: err}
 			}
 		} else {
 			if err := resourceTemplate.ExecuteTemplate(w, "authOpen", params); err != nil {
-				return fmt.Errorf("rendering resource %q: %w", m.Name, err)
+				return &StateError{Op: opRender, Volume: m.Name, Err: err}
 			}
 			if err := p.writeSharedSecret(ctx, m.Name, w); err != nil {
 				return err
 			}
 			if err := resourceTemplate.ExecuteTemplate(w, "authClose", params); err != nil {
-				return fmt.Errorf("rendering resource %q: %w", m.Name, err)
+				return &StateError{Op: opRender, Volume: m.Name, Err: err}
 			}
 		}
 		if err := resourceTemplate.ExecuteTemplate(w, "tail", params); err != nil {
-			return fmt.Errorf("rendering resource %q: %w", m.Name, err)
+			return &StateError{Op: opRender, Volume: m.Name, Err: err}
 		}
 		return nil
 	})
@@ -265,7 +265,7 @@ func (p *Provider) loadMeta(name string) (resourceMeta, error) {
 		return resourceMeta{}, err
 	}
 	if m.Incomplete {
-		return resourceMeta{}, fmt.Errorf("volume %q is still being provisioned: %w", name, common.ErrNotFound)
+		return resourceMeta{}, &StateError{Op: opLoad, Volume: name, Err: common.ErrNotFound}
 	}
 	return m, nil
 }
@@ -275,20 +275,22 @@ func (p *Provider) readMeta(name string) (resourceMeta, error) {
 	data, err := os.ReadFile(p.metaPath(name))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return resourceMeta{}, fmt.Errorf("volume %q: %w", name, common.ErrNotFound)
+			return resourceMeta{}, &StateError{Op: opFind, Volume: name, Err: common.ErrNotFound}
 		}
-		return resourceMeta{}, fmt.Errorf("reading state for volume %q: %w", name, err)
+		return resourceMeta{}, &StateError{Op: opRead, Volume: name, Err: err}
 	}
 	var m resourceMeta
 	if err := json.Unmarshal(data, &m); err != nil {
-		return resourceMeta{}, fmt.Errorf("parsing state for volume %q: %w", name, err)
+		return resourceMeta{}, &StateError{Op: opParse, Volume: name, Err: err}
 	}
 	// A record naming a volume group other than the configured one is refused, so destructive paths never act on a same-named LV elsewhere.
 	if m.VG != p.cfg.VG {
-		return resourceMeta{}, fmt.Errorf(
-			"state record %s describes volume group %q but this provider is configured for %q; "+
-				"refusing to act on it — point the provider at the recorded group or remove the record by hand",
-			p.metaPath(name), m.VG, p.cfg.VG)
+		return resourceMeta{}, &VolumeGroupError{
+			Path:       p.metaPath(name),
+			Recorded:   m.VG,
+			Configured: p.cfg.VG,
+			Remedy:     "point the provider at the recorded group or remove the record by hand",
+		}
 	}
 	return m, nil
 }
@@ -300,7 +302,7 @@ func (p *Provider) listMeta() ([]resourceMeta, error) {
 		if os.IsNotExist(err) {
 			return []resourceMeta{}, nil
 		}
-		return nil, fmt.Errorf("listing state directory %q: %w", p.cfg.StateDir, err)
+		return nil, &StateError{Op: opList, Path: p.cfg.StateDir, Err: err}
 	}
 	out := []resourceMeta{}
 	for _, e := range entries {
@@ -312,7 +314,7 @@ func (p *Provider) listMeta() ([]resourceMeta, error) {
 		name := strings.TrimSuffix(e.Name(), ".json")
 		m, err := p.readMeta(name)
 		if err != nil {
-			return nil, fmt.Errorf("state record for %q is unreadable, so allocation cannot tell what is already in use: %w", name, err)
+			return nil, &StateError{Op: opScan, Volume: name, Err: err}
 		}
 		out = append(out, m)
 	}
@@ -323,7 +325,7 @@ func (p *Provider) listMeta() ([]resourceMeta, error) {
 func (p *Provider) writeMeta(m *resourceMeta) error {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encoding state for volume %q: %w", m.Name, err)
+		return &StateError{Op: opEncode, Volume: m.Name, Err: err}
 	}
 	return writeFileAtomic(p.metaPath(m.Name), append(data, '\n'), 0o600)
 }
@@ -343,7 +345,7 @@ func writeFileAtomicFunc(path string, perm os.FileMode, fn func(w io.Writer) err
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
 	if err != nil {
-		return fmt.Errorf("creating temporary file in %q: %w", dir, err)
+		return &StateError{Op: opCreateTemp, Path: dir, Err: err}
 	}
 	tmp := f.Name()
 	defer func() {
@@ -357,21 +359,21 @@ func writeFileAtomicFunc(path string, perm os.FileMode, fn func(w io.Writer) err
 	}
 	if err := f.Chmod(perm); err != nil {
 		f.Close()
-		return fmt.Errorf("setting mode on %q: %w", tmp, err)
+		return &StateError{Op: opSetMode, Path: tmp, Err: err}
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		return fmt.Errorf("syncing %q: %w", tmp, err)
+		return &StateError{Op: opSync, Path: tmp, Err: err}
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("closing %q: %w", tmp, err)
+		return &StateError{Op: opClose, Path: tmp, Err: err}
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("installing %q: %w", path, err)
+		return &StateError{Op: opInstall, Path: path, Err: err}
 	}
 	// Sync the directory so the rename survives a crash; a failure is an error.
 	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("syncing directory %q after installing %q: %w", dir, path, err)
+		return &StateError{Op: opSyncDir, Path: path, Err: err}
 	}
 	return nil
 }
@@ -407,7 +409,7 @@ func allocate(existing []resourceMeta, minorBase, portBase int) (minor, port int
 		}
 	}
 	if minor < 0 {
-		return 0, 0, fmt.Errorf("no free device minor at or above %d", minorBase)
+		return 0, 0, &ExhaustedError{Resource: "device minor", Base: minorBase}
 	}
 
 	port = -1
@@ -418,7 +420,7 @@ func allocate(existing []resourceMeta, minorBase, portBase int) (minor, port int
 		}
 	}
 	if port < 0 {
-		return 0, 0, fmt.Errorf("no free replication port at or above %d", portBase)
+		return 0, 0, &ExhaustedError{Resource: "replication port", Base: portBase}
 	}
 
 	return minor, port, nil
@@ -470,7 +472,7 @@ func usableBytes(deviceBytes int64, encrypted bool) (int64, error) {
 		return deviceBytes, nil
 	}
 	if deviceBytes <= luks.HeaderBytes {
-		return 0, fmt.Errorf("DRBD device is %d bytes, no larger than the %d-byte LUKS2 header an encrypted volume carries, so it holds no usable capacity", deviceBytes, int64(luks.HeaderBytes))
+		return 0, &DeviceSizeError{DeviceBytes: deviceBytes, HeaderBytes: luks.HeaderBytes}
 	}
 	return deviceBytes - luks.HeaderBytes, nil
 }
