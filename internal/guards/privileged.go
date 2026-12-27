@@ -61,15 +61,14 @@ var warningMarkers = []string{
 // it, and where it does damage.
 //
 // Go source is deliberately NOT examined, comments included, and that is a
-// stated limit rather than an oversight. The first version did scan Go
-// comments, and every finding it produced on this tree was a false positive:
-// engineering prose EXPLAINING why the flag is refused, and a test asserting
-// the rule —
+// stated limit rather than an oversight. Scanning Go source gives
+// false positives on this tree: engineering prose EXPLAINING why the flag is
+// refused, and a test asserting the rule —
 //
 //	if strings.Contains(remedy, "--privileged") {
 //
-// Tuning the warning markers until those passed would have shaped the rule to
-// the tree it was written against, which is how a scanner ends up matching
+// Tuning the warning markers until those pass would shape the rule to the
+// tree it was written against, which is how a scanner ends up matching
 // today's phrasing rather than tomorrow's mistake. Narrowing the scope to
 // operator-facing files is the honest version of the same guard.
 //
