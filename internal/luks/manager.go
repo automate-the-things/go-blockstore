@@ -250,7 +250,7 @@ func (m *Manager) Open(ctx context.Context, volID, device string) error {
 // Close tears down the plaintext mapping.
 func (m *Manager) Close(ctx context.Context, volID string) error {
 	if err := m.backend.Close(ctx, m.MappingName(volID)); err != nil {
-		return fmt.Errorf("%s: locking %s: %w", m.errScope, m.MappingName(volID), err)
+		return &ManagerError{Scope: m.errScope, Op: opLock, Device: m.MappingName(volID), Err: err}
 	}
 	return nil
 }
