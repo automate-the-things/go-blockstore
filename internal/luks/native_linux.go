@@ -577,8 +577,9 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // renamed the mapping. So after a success, and after dmcrypt.ErrNotActive, this package
 // asks device-mapper for the UUID of the device it found under name at first, and returns
 // an error matching dmcrypt.ErrStillLive when something has it, or when there is no answer.
-// A device without a UUID cannot be asked for, so its close returns that error too. If
-// nothing was found at first, there is no device to ask for.
+// A device without a UUID cannot be asked for, so its close returns that error too. When
+// the first look finds nothing, or fails, Close removes nothing and returns that look's
+// error: one that matches dmcrypt.ErrNotActive when there is no mapping called name.
 //
 // The removal itself is by name too, in go-luks2. So when another mapping takes the name
 // between go-luks2's look and that removal, that other mapping is the one removed.
@@ -605,10 +606,13 @@ type closeSteps struct {
 
 // closeMapping is Close with its steps given.
 func closeMapping(ctx context.Context, name string, steps closeSteps) error {
-	target, lookupErr := steps.lookup(ctx, name)
-	plain := lookupErr == nil && isPlain(steps.sysfs, target)
-	err := steps.deactivate(ctx, name)
-	if lookupErr == nil && (err == nil || errors.Is(err, dmcrypt.ErrNotActive)) {
+	target, err := steps.lookup(ctx, name)
+	if err != nil {
+		return err // there is nothing to ask for afterwards, so nothing is removed
+	}
+	plain := isPlain(steps.sysfs, target)
+	err = steps.deactivate(ctx, name)
+	if err == nil || errors.Is(err, dmcrypt.ErrNotActive) {
 		if live := stillLive(steps, target); live != nil {
 			return live
 		}
