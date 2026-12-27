@@ -61,6 +61,7 @@ type ciScenario struct {
 	checkoutFails bool     // the checkout step fails, and still leaves repo
 	canceled      bool     // the run is stopped when the jobs that need none are over
 	env           []string // more environment for the steps
+	unset         string   // a variable that the steps do not have
 
 	results map[string]string // a job's result, instead of the simulated one
 	outputs map[string]string // an output of `changes`, instead of the real one
@@ -345,7 +346,10 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		ignored("the merge base", `git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`, "git cannot tell the merge base"),
 		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`, "the diff of the branch fails"),
 		ignored("the merge's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`, "the diff of the merge fails"),
-		ignored("the temporary directory", "mktemp -d", "mktemp fails"),
+		ignored("the temporary directory", `mktemp -d "${RUNNER_TEMP:?}/classify.XXXXXX"`, "mktemp fails"),
+		{"a temporary directory that stays on the host", "changes", ` "${RUNNER_TEMP:?}/classify.XXXXXX"`, "", docsOnly},
+		{"another temporary directory for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}", "${RUNNER_TEMP:-$TMPDIR}", "RUNNER_TEMP is empty"},
+		{"a RUNNER_TEMP that is not set fails the job", "changes", "! dir=$(mktemp ", `: "$RUNNER_TEMP" && ! dir=$(mktemp `, "RUNNER_TEMP is not set"},
 		ignored("the two lists in one", `cat "$dir/branch" "$dir/merge"`, "the lists cannot be read"),
 		{"status of reading the list", "changes", `done < "$dir/all" ||`, `done < "$dir/all" || docs_only=true ||`, "the list in one cannot be opened"},
 		{"names as git quotes them, of the branch", "changes", `-z --no-renames --ignore-submodules=none "$fork" `, `--no-renames --ignore-submodules=none "$fork" `, "fixture with an accent at the root"},
@@ -587,7 +591,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 		// The lists of files: `dir` is the step's own variable.
 		replacing("mktemp fails", docs, "mktemp", `command mktemp "$@"; return 1`),
 		replacing("the lists cannot be written", docs, "mktemp", "echo /dev/null"),
-		replacing("the list in one cannot be written", docs, "mktemp", `local d; d=$(command mktemp -d); mkdir "$d/all"; echo "$d"`),
+		replacing("the list in one cannot be written", docs, "mktemp", `local d; d=$(command mktemp "$@"); mkdir "$d/all"; echo "$d"`),
 		replacing("the lists cannot be read", docs, "cat", `builtin printf 'docs/x.md\0'; return 1`),
 		replacing("the list in one cannot be opened", docs, "printf", `builtin printf "$@"; rm "${dir:?}/all"`),
 		replacing("the list in one cannot be read to its end", docs, "printf", `builtin printf "$@"; rm "${dir:?}/all"; mkdir "$dir/all"`),
@@ -611,10 +615,6 @@ func ciScenarios(t *testing.T) []ciScenario {
 		}),
 	}
 
-	// A branch and a main that merged each other have two merge bases, and the Go
-	// file is in the list of one of them only. Whichever git picks by itself, it
-	// must read one of these two as documentation, or they prove nothing.
-	addGo := func(r *ciRepo) { r.write("pkg/b.go", "changed\n") }
 	// git lists the page first. Its name ends in half a character, and in UTF-8
 	// bash loses the name after it: only pages would be left. So the locale of the
 	// host is a UTF-8 one here, and only here.
@@ -626,6 +626,10 @@ func ciScenarios(t *testing.T) []ciScenario {
 		t.Logf("skipped: %q, and the mistake it catches. This host has no UTF-8 locale that bash takes without a warning", ciHalfName)
 	}
 
+	// A branch and a main that merged each other have two merge bases, and the Go
+	// file is in the list of one of them only. Whichever git picks by itself, it
+	// must read one of these two as documentation, or they prove nothing.
+	addGo := func(r *ciRepo) { r.write("pkg/b.go", "changed\n") }
 	fromMain := newCICrissCross(t, addGo, nil, editDocs)
 	fromBranch := newCICrissCross(t, nil, addGo, editDocs)
 	if misreadsOneBase(t, fromMain) == misreadsOneBase(t, fromBranch) {
@@ -639,6 +643,15 @@ func ciScenarios(t *testing.T) []ciScenario {
 		pull("two merge bases, a Go file from main", fromMain, false),
 		pull("two merge bases, a Go file from the branch", fromBranch, false),
 		pull("no merge base", unrelated, false))
+
+	// Without a place for the lists the job still answers.
+	emptyTemp := pull("RUNNER_TEMP is empty", docs, false)
+	emptyTemp.env = []string{"RUNNER_TEMP="}
+	unsetTemp := pull("RUNNER_TEMP is not set", docs, false)
+	unsetTemp.unset = "RUNNER_TEMP"
+	noTemp := pull("RUNNER_TEMP does not exist", docs, false)
+	noTemp.env = []string{"RUNNER_TEMP=" + filepath.Join(t.TempDir(), "missing")}
+	scenarios = append(scenarios, emptyTemp, unsetTemp, noTemp)
 
 	missing := pull("the base commit is missing", docs, false)
 	missing.base = strings.Repeat("1", len(docs.base))
@@ -750,6 +763,9 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 			wrong = append(wrong, fmt.Errorf("the log holds the command %q", command))
 		}
 	}
+	if len(run.left) > 0 {
+		wrong = append(wrong, fmt.Errorf("left in the temporary directory of the host: %q", run.left))
+	}
 	if run.gate != sc.wantGate {
 		wrong = append(wrong, fmt.Errorf("CI Gate: %s, want %s", run.gate, sc.wantGate))
 	}
@@ -771,7 +787,15 @@ type ciRun struct {
 	docsOnly string   // the output of the changes job
 	gate     string   // the result of CI Gate
 	log      string   // what the simulated steps printed
+	left     []string // what the steps left in the temporary directory of the host
 }
+
+// ciHostTemp and ciRunnerTemp are the temporary directories of a simulated run:
+// the host's, which nobody empties, and the one the runner empties for each job.
+const (
+	ciHostTemp   = "tmp"
+	ciRunnerTemp = "runner-temp"
+)
 
 // simulateCI walks the jobs in file order. It runs the steps of `changes` and
 // `ci-gate`; any other job succeeds when its condition holds. Of lint it also
@@ -780,6 +804,11 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 	var run ciRun
 	results := map[string]string{}
 	outputs := map[string]map[string]string{}
+	for _, dir := range []string{ciHostTemp, ciRunnerTemp} {
+		if err := os.Mkdir(filepath.Join(work, dir), 0o700); err != nil {
+			breakf("%v", err)
+		}
+	}
 
 	jobs := parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs")
 	for _, name := range ciOrder(jobs) {
@@ -836,6 +865,13 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 	}
 	slices.Sort(run.ran)
 	run.gate = results["ci-gate"]
+	left, err := os.ReadDir(filepath.Join(work, ciHostTemp))
+	if err != nil {
+		breakf("%v", err)
+	}
+	for _, entry := range left {
+		run.left = append(run.left, entry.Name())
+	}
 	return run
 }
 
@@ -905,8 +941,12 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		// The host's own default: bash -e, on a file.
 		cmd := exec.Command("bash", "-e", script)
 		cmd.Dir = dir
-		cmd.Env = append(ciCleanEnv(work), "GITHUB_OUTPUT="+output)
+		cmd.Env = append(ciCleanEnv(work), "GITHUB_OUTPUT="+output,
+			"TMPDIR="+filepath.Join(work, ciHostTemp), "RUNNER_TEMP="+filepath.Join(work, ciRunnerTemp))
 		cmd.Env = append(cmd.Env, sc.env...)
+		if sc.unset != "" {
+			cmd.Env = slices.DeleteFunc(cmd.Env, func(v string) bool { return strings.HasPrefix(v, sc.unset+"=") })
+		}
 		if step.has("env") {
 			env := step.child("env")
 			for _, key := range env.keys {
