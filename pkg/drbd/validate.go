@@ -186,7 +186,10 @@ var allowedMountFlags = map[string]struct{}{
 func validateMountFlags(flags []string) error {
 	for _, f := range flags {
 		if _, ok := allowedMountFlags[f]; !ok {
-			return fmt.Errorf("%w: mount flag %q is not allowed", common.ErrInvalidArgument, f)
+			return &common.ArgumentError{
+				Name:   "mount flag",
+				Reason: fmt.Sprintf("mount flag %q is not allowed", f),
+			}
 		}
 	}
 	return nil
