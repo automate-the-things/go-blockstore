@@ -1122,7 +1122,11 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	}
 	if err == nil && !grown {
 		// Mounted ext4 and xfs always grow; anything else is an error.
-		err = fmt.Errorf("volume %q: the grow it owes could not be performed even mounted at %q", meta.Name, target)
+		err = &VolumeError{
+			Op:     opPayGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: the grow it owes could not be performed even mounted at %q", meta.Name, target),
+		}
 	}
 	if err == nil {
 		return nil
@@ -1130,7 +1134,7 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	cleanupCtx, cancel := cleanupContext(ctx)
 	defer cancel()
 	if unmountErr := p.mounter.Unmount(cleanupCtx, target); unmountErr != nil {
-		return errors.Join(err, fmt.Errorf("unmounting %q after the grow it owed failed: %w", target, unmountErr))
+		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: unmountErr})
 	}
 	return err
 }
