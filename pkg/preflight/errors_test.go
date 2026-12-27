@@ -139,6 +139,79 @@ func TestRemedyIsSpecificWhereThereIsASpecificAnswer(t *testing.T) {
 	}
 }
 
+// TestMissingDeviceRemedyAgreesWithTheDeniedOne keeps the remedy for a missing
+// control node from sending a Kubernetes operator into the next refusal: a
+// hostPath makes the node visible without allowing the container to open it.
+func TestMissingDeviceRemedyAgreesWithTheDeniedOne(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityDeviceMapper, Cause: CauseDeviceMissing}).Remedy()
+	_, kubernetes, found := strings.Cut(remedy, "Kubernetes:")
+	if !found {
+		t.Fatalf("the remedy has no Kubernetes part:\n%s", remedy)
+	}
+	for _, want := range []string{"allowed to the container", "device plugin", "hostPath volume alone is not enough"} {
+		if !strings.Contains(kubernetes, want) {
+			t.Errorf("the Kubernetes part does not say %q:\n%s", want, kubernetes)
+		}
+	}
+	if !strings.Contains(remedy, "--cap-add SYS_ADMIN alone will not fix this") {
+		t.Errorf("the remedy no longer says that a capability does not create the node:\n%s", remedy)
+	}
+}
+
+// TestKeyQuotaRemedySaysWhenAnEntryIsReleased pins how long an activation holds
+// its keyring entry: across the load and the resume of the mapping, not for one
+// ioctl.
+func TestKeyQuotaRemedySaysWhenAnEntryIsReleased(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityKernelKeyring, Cause: CauseResourceExhausted}).Remedy()
+	if strings.Contains(remedy, "ioctl returns") {
+		t.Errorf("the remedy ties the release to a single ioctl:\n%s", remedy)
+	}
+	if !strings.Contains(remedy, "while the mapping is loaded and resumed") {
+		t.Errorf("the remedy does not say how long an entry is held:\n%s", remedy)
+	}
+}
+
+// TestMountRemedyDoesNotOverstateTheWitness covers a witness that opened the
+// control node and still could not decide, which is ambiguous as well.
+func TestMountRemedyDoesNotOverstateTheWitness(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityMount, Cause: CausePrivilegeOrPolicy}).Remedy()
+	if !strings.Contains(remedy, "was inconclusive") {
+		t.Errorf("the remedy names one reason for a witness that can fail in several ways:\n%s", remedy)
+	}
+	if !strings.Contains(remedy, "CHECK BOTH") {
+		t.Errorf("the remedy no longer asks for both checks:\n%s", remedy)
+	}
+}
+
+// TestDRBDRemedyCoversAKernelWithoutGenericNetlink covers the answers other than
+// ENOENT that the probe reports as an unsupported kernel. Loading the module
+// does not fix those.
+func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported}).Remedy()
+	for _, want := range []string{"modprobe drbd", "address family or protocol is not supported"} {
+		if !strings.Contains(remedy, want) {
+			t.Errorf("the remedy does not say %q:\n%s", want, remedy)
+		}
+	}
+}
+
+// Each ethtool read opens its own socket, and any failure of the unprivileged
+// one ends in this cause, so the remedy claims neither a shared socket nor that
+// the second read was refused.
+func TestNetAdminRemedySaysWhatTheProbeDid(t *testing.T) {
+	remedy := (&CapabilityError{Capability: CapabilityNetAdmin, Cause: CauseSyscallBlocked}).Remedy()
+	for _, wrong := range []string{"same socket", "was refused too"} {
+		if strings.Contains(remedy, wrong) {
+			t.Errorf("the remedy says %q, which the probe does not establish:\n%s", wrong, remedy)
+		}
+	}
+	for _, want := range []string{"UNPRIVILEGED read on a socket of its own failed too", "seccomp", "socket and ioctl"} {
+		if !strings.Contains(remedy, want) {
+			t.Errorf("the remedy does not say %q:\n%s", want, remedy)
+		}
+	}
+}
+
 // TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing keeps the guard from
 // handing an operator a fix for a condition it did not diagnose.
 func TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing(t *testing.T) {
@@ -293,6 +366,15 @@ func TestMountPropagationVocabulary(t *testing.T) {
 		t.Error("the remedy does not carry the --privileged warning")
 	}
 
+	// Kubernetes accepts Bidirectional only on a privileged container, so a
+	// blanket warning would contradict the fix the same remedy gives.
+	if strings.Contains(remedy, neverPrivileged) {
+		t.Error("the remedy requires privileged: true and then forbids it without an exception")
+	}
+	if !strings.Contains(remedy, "only exception") {
+		t.Error("the remedy does not say that privileged: true for Bidirectional is an exception")
+	}
+
 	// And the rendered error names what was actually looked at.
 	if !strings.Contains(err.Error(), "/mnt/data") {
 		t.Errorf("the finding does not name the mount: %v", err)
@@ -327,6 +409,13 @@ func TestIndeterminatePropagationHasItsOwnRemedy(t *testing.T) {
 	}
 	if !strings.Contains(err.Remedy(), "/proc") {
 		t.Errorf("the remedy does not point at /proc: %s", err.Remedy())
+	}
+	// hidepid hides other users' processes, never a process from itself.
+	if strings.Contains(err.Remedy(), "hidepid") {
+		t.Errorf("the remedy blames hidepid, which cannot hide /proc/self: %s", err.Remedy())
+	}
+	if !strings.Contains(err.Remedy(), "another PID namespace") {
+		t.Errorf("the remedy does not name a /proc of another PID namespace: %s", err.Remedy())
 	}
 	if !errors.Is(err, ErrIndeterminate) {
 		t.Error("an indeterminate propagation finding does not match ErrIndeterminate")

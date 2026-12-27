@@ -133,7 +133,7 @@ jobs:
           linked=
           while IFS= read -r job; do
             own=$(jq -r --arg j "$job" '.[$j].outputs.issue // ""' <<<"$NEEDS_JSON" \
-              | grep -oE '[0-9]+' | sed 's/^/#/' | paste -sd' ' - || true)
+              | grep -oE '[0-9]+' | sed 's/^/#/' | paste -sd' ' - || true)  # guard:fail-open grep exits 1 when there is no number to list; the list is then empty
             if [ -n "$own" ]; then
               lines+="- \`$job\`: tracked in $own"$'\n'
               linked+="$own "

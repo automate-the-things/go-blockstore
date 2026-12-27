@@ -15,11 +15,9 @@
 //
 // # Why a binary and not just `go test -run TestGuards ./internal/guards/`
 //
-// That is what the first version did, and it is the very defect #47 is about
-// wearing a different hat: `go test -run <pattern>` that matches NOTHING prints
-// `ok` and exits 0. Rename a test, mistype the pattern, move the package, and
-// the gate reports a clean run having executed no assertion at all — the same
-// silence-reads-as-success shape as the empty guard sweep that opened the issue.
+// `go test -run <pattern>` that matches NOTHING prints `ok` and exits 0. Rename
+// a test, mistype the pattern, move the package, and the gate reports a clean
+// run having executed no assertion at all: silence reads as success.
 //
 // This binary cannot do that. It refuses an empty scanner list, refuses a
 // scanner that examined no files, and prints the examined counts whether or not
@@ -32,6 +30,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -40,7 +39,7 @@ import (
 )
 
 // Exit statuses. They are distinguished because a caller acts on them
-// differently: 1 means look at the tree, 2 means look at the invocation.
+// differently: 1 means look at the tree, 2 means look at the run itself.
 const (
 	exitClean      = 0
 	exitFindings   = 1
@@ -55,10 +54,15 @@ func run(out, errOut io.Writer, dir string, scanners []guards.Scanner) int {
 		return exitCannotScan
 	}
 
-	if err := guards.Report(out, root, scanners); err != nil {
+	err = guards.Report(out, root, scanners)
+	switch {
+	case err == nil:
+		return exitClean
+	case errors.Is(err, guards.ErrFindings):
 		return exitFindings
+	default:
+		return exitCannotScan
 	}
-	return exitClean
 }
 
 func main() {

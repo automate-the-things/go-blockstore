@@ -29,8 +29,7 @@ import (
 
 // DeviceMapperControl is the control node every device-mapper ioctl goes
 // through. It is exported because an operator reading a refusal needs the exact
-// path to pass into the container, and because the deployment documentation and
-// the probe must not be able to drift apart.
+// path to pass into the container.
 const DeviceMapperControl = "/dev/mapper/control"
 
 // deviceMapperSteps is the device-mapper probe split into its three operations, so tests can drive each refusal.
@@ -43,6 +42,19 @@ type deviceMapperSteps struct {
 	// consulted only when opening the control node answers EPERM, which two
 	// different things produce.
 	openWorks func() openWitness
+}
+
+// run opens the control node, issues DM_VERSION and closes the descriptor. It
+// returns each step's own error, because the callers classify them differently;
+// when the open fails, the other two steps do not run.
+func (s deviceMapperSteps) run() (openErr, versionErr, closeErr error) {
+	fd, openErr := s.open(DeviceMapperControl)
+	if openErr != nil {
+		return openErr, nil, nil
+	}
+	versionErr = s.version(fd)
+	closeErr = s.close(fd)
+	return nil, versionErr, closeErr
 }
 
 // openWitness is what opening a self-created file concluded, to tell a device-cgroup EPERM from a seccomp one.
@@ -182,14 +194,11 @@ func liveMountSteps() mountSteps {
 
 // deviceMapperWitness reports whether this process holds CAP_SYS_ADMIN: DM_VERSION succeeding proves it, EACCES disproves it, anything else is witnessUnknown.
 func deviceMapperWitness(steps deviceMapperSteps) capabilityWitness {
-	fd, err := steps.open(DeviceMapperControl)
-	if err != nil {
-		return witnessUnknown
-	}
-	versionErr := steps.version(fd)
-	closeErr := steps.close(fd)
+	openErr, versionErr, closeErr := steps.run()
 
 	switch {
+	case openErr != nil:
+		return witnessUnknown
 	case versionErr == nil && closeErr == nil:
 		return witnessHeld
 	case errors.Is(versionErr, unix.EACCES):
@@ -204,26 +213,32 @@ func liveRemount(target string) error {
 	return unix.Mount("", target, "", unix.MS_REMOUNT, "")
 }
 
+// canceledBeforeStart returns the finding for a probe whose context ended before
+// it started, or nil. The result is an error, not a *CapabilityError, so that
+// nil stays a true nil.
+func canceledBeforeStart(ctx context.Context, capability Capability, probe string) error {
+	if err := ctx.Err(); err != nil {
+		return &CapabilityError{
+			Capability: capability,
+			Cause:      CauseIndeterminate,
+			Probe:      "starting the " + probe + " probe",
+			Err:        err,
+		}
+	}
+	return nil
+}
+
 // deviceMapperProbe builds the device-mapper probe over a set of steps.
 func deviceMapperProbe(steps deviceMapperSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityDeviceMapper,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the device-mapper probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityDeviceMapper, "device-mapper"); err != nil {
+			return err
 		}
 
-		fd, err := steps.open(DeviceMapperControl)
-		if err != nil {
-			return classifyDeviceMapperOpen(err, steps.openWorks)
+		openErr, versionErr, closeErr := steps.run()
+		if openErr != nil {
+			return classifyDeviceMapperOpen(openErr, steps.openWorks)
 		}
-
-		versionErr := steps.version(fd)
-		closeErr := steps.close(fd)
-
 		if versionErr != nil {
 			return classifyDeviceMapperIoctl(versionErr)
 		}
@@ -243,13 +258,8 @@ func deviceMapperProbe(steps deviceMapperSteps) Probe {
 // mountProbe builds the mount probe over a set of steps.
 func mountProbe(steps mountSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityMount,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the mount probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityMount, "mount"); err != nil {
+			return err
 		}
 
 		target, err := steps.tempDir()
@@ -285,13 +295,8 @@ func mountProbe(steps mountSteps) Probe {
 // keyringProbe builds the kernel-keyring probe over go-luks2's dmcrypt.CheckKeyring.
 func keyringProbe(check func(context.Context) error) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityKernelKeyring,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the kernel-keyring probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityKernelKeyring, "kernel-keyring"); err != nil {
+			return err
 		}
 		// Tested rather than returned directly, to avoid a typed-nil error.
 		if failure := classifyKeyring(check(ctx)); failure != nil {
@@ -350,7 +355,7 @@ var mountEPERMCauses = map[capabilityWitness]Cause{
 var mountEPERMProbeDetail = map[capabilityWitness]string{
 	witnessHeld:    ", and the kernel then confirmed CAP_SYS_ADMIN IS held by accepting a device-mapper ioctl gated on it",
 	witnessNotHeld: ", and the kernel then refused a device-mapper ioctl gated on the same capability",
-	witnessUnknown: ", and CAP_SYS_ADMIN could not be witnessed either way because the device-mapper control node is not reachable from here",
+	witnessUnknown: ", and CAP_SYS_ADMIN could not be witnessed either way because the device-mapper check that would show it was inconclusive (the control node may not open here, for example)",
 }
 
 const deviceMapperOpenProbe = "opening the device-mapper control node " + DeviceMapperControl +
@@ -493,13 +498,8 @@ const drbdGenlFamily = "drbd"
 // netAdminProbe issues the read-only ETHTOOL_GWOL on loopback: EOPNOTSUPP means held, EPERM is attributed to the capability only if the witness reaches the driver.
 func netAdminProbe(steps netAdminSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityNetAdmin,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the CAP_NET_ADMIN probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityNetAdmin, "CAP_NET_ADMIN"); err != nil {
+			return err
 		}
 		// Tested rather than returned directly, to avoid a typed-nil error.
 		if failure := classifyNetAdmin(steps.privileged(probeInterface), func() error {
@@ -518,35 +518,24 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 		", which the kernel gates on CAP_NET_ADMIN and which configures nothing"
 
 	// The driver was reached; loopback has no wake-on-LAN, so EOPNOTSUPP is success.
-	if err == nil || errors.Is(err, unix.EOPNOTSUPP) {
+	if isEthtoolReachable(err) {
 		return nil
 	}
 
 	if errors.Is(err, unix.EPERM) {
-		if witness == nil {
-			// No witness means the refusal cannot be attributed, and the two
-			// candidates have opposite fixes. Reported as the ambiguity rather
-			// than resolved by assuming the likelier one.
-			return &CapabilityError{
-				Capability: CapabilityNetAdmin,
-				Cause:      CausePrivilegeOrPolicy,
-				Probe:      probe + ", with no witness available to say whether the ioctl path is reachable",
-				Err:        err,
-			}
-		}
 		if !isEthtoolReachable(witness()) {
 			return &CapabilityError{
 				Capability: CapabilityNetAdmin,
 				Cause:      CauseSyscallBlocked,
-				Probe: probe + ", and an UNPRIVILEGED ethtool read on the same socket was refused too, " +
-					"so the ioctl path itself is filtered rather than the capability being absent",
+				Probe: probe + ", and an UNPRIVILEGED ethtool read through the same ioctl did not reach the driver either, " +
+					"which points to a filter on the ioctl path rather than to an absent capability",
 				Err: err,
 			}
 		}
 		return &CapabilityError{
 			Capability: CapabilityNetAdmin,
 			Cause:      CausePrivilegeMissing,
-			Probe: probe + ", and an UNPRIVILEGED ethtool read on the same socket succeeded, " +
+			Probe: probe + ", and an UNPRIVILEGED ethtool read through the same ioctl reached the driver, " +
 				"so the ioctl path is live and the refusal is the capability itself",
 			Err: err,
 		}
@@ -560,7 +549,7 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	}
 }
 
-// isEthtoolReachable reports whether the unprivileged witness reached the driver (EOPNOTSUPP or nil).
+// isEthtoolReachable reports whether an ethtool read, privileged or not, reached the driver (EOPNOTSUPP or nil).
 func isEthtoolReachable(err error) bool {
 	return err == nil || errors.Is(err, unix.EOPNOTSUPP)
 }
@@ -568,13 +557,8 @@ func isEthtoolReachable(err error) bool {
 // drbdControlProbe resolves the drbd generic-netlink family by name, a read that creates nothing.
 func drbdControlProbe(steps drbdControlSteps) Probe {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return &CapabilityError{
-				Capability: CapabilityDRBDControl,
-				Cause:      CauseIndeterminate,
-				Probe:      "starting the DRBD control-interface probe",
-				Err:        err,
-			}
+		if err := canceledBeforeStart(ctx, CapabilityDRBDControl, "DRBD control-interface"); err != nil {
+			return err
 		}
 		// See netAdminProbe: a nil *CapabilityError is not a nil error.
 		if failure := classifyDRBDControl(steps.family(drbdGenlFamily)); failure != nil {

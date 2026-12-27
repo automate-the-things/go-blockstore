@@ -112,9 +112,11 @@ func (c *Controller) Status(volID string) (Status, error) {
 // It returns nil for a clean stop, and an error only for a request it would not
 // start: an invalid volume id, or a volume this controller already manages
 // ([ErrAlreadyManaged]). A stop that could not complete cleanly — a demote or a
-// release the backend refused — is reported through the final [Status] and the
-// logger, not through this return value, because by then the caller has already
-// asked for a shutdown and there is nothing left for it to decide.
+// release the backend refused — is reported through the final [Status] given to
+// Config.Observer and the logger, not through this return value, because by
+// then the caller has already asked for a shutdown and there is nothing left
+// for it to decide. [Controller.Status] no longer answers for the volume once
+// Manage has returned.
 func (c *Controller) Manage(ctx context.Context, volID string) error {
 	if err := validateVolumeID(volID); err != nil {
 		return err
@@ -457,23 +459,23 @@ func (c *Controller) stopLeading(v *volume, lease common.Lease) {
 
 // releaseLease retries an unacknowledged release every RenewInterval until ReleaseAttempts or ActionTimeout, then leaves the key to the deadline.
 func (c *Controller) releaseLease(ctx context.Context, lease common.Lease) error {
-	var err error
-	for attempt := 1; attempt <= c.cfg.ReleaseAttempts; attempt++ {
-		if err = lease.Release(ctx); err == nil {
+	for attempt := 1; ; attempt++ {
+		err := lease.Release(ctx)
+		if err == nil {
 			return nil
 		}
-		// Stop at the timeout, not only the attempt count.
-		if ctx.Err() != nil {
-			break
-		}
-		if attempt < c.cfg.ReleaseAttempts {
+		if attempt < c.cfg.ReleaseAttempts && ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
 			case <-c.cfg.Clock.After(c.cfg.RenewInterval):
 			}
 		}
+		// Stop at the timeout, not only the attempt count. The context can end
+		// during the attempt or during the wait after it.
+		if attempt >= c.cfg.ReleaseAttempts || ctx.Err() != nil {
+			return fmt.Errorf("after %d attempts: %w", attempt, err)
+		}
 	}
-	return fmt.Errorf("after %d attempts: %w", c.cfg.ReleaseAttempts, err)
 }
 
 // guardRemaining refuses when too little acknowledged lease remains to start a promotion.

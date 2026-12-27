@@ -305,6 +305,24 @@ func TestParseLVNumberRefusesUnrepresentableSizes(t *testing.T) {
 	}
 }
 
+// TestRecordMappingOwnerKeepsItsOwnTagAmongSeveral: the current record is not
+// deleted and added again in the lvchange that removes a stale one beside it.
+func TestRecordMappingOwnerKeepsItsOwnTagAmongSeveral(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{
+			Name: "data", SizeBytes: gib, Active: true,
+			Tags: []string{unlockedBy(thisNode, priorBoot), unlockedBy(thisNode, thisBoot)},
+		}).
+		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
+	p := newTestProvider(t, runner, withKey, onBoot(thisBoot))
+
+	if _, err := p.Attach(context.Background(), "data", "node-a"); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	assertLine(t, runner, "lvchange --deltag "+unlockedBy(thisNode, priorBoot)+
+		" --addtag "+unlockedBy(thisNode, thisBoot)+" vg0/data")
+}
+
 func TestProbeFSTypeParsesBlkidExport(t *testing.T) {
 	runner := newFakeRunner().on("blkid", func([]string, []byte) ([]byte, error) {
 		return []byte("DEVNAME=/dev/vg0/data\nUUID=6a5b\nTYPE=xfs\nUSAGE=filesystem\n"), nil
@@ -457,12 +475,22 @@ func TestMountpointsForOnAnEmptyDevice(t *testing.T) {
 	runner := newFakeRunner().withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
 	p := newTestProvider(t, runner)
 
-	mounts, err := p.mountpointsFor(context.Background(), "")
-	if err != nil {
-		t.Fatalf("mountpointsFor: %v", err)
-	}
-	if len(mounts) != 0 {
-		t.Fatalf("mountpointsFor = %v, want none", mounts)
+	for name, lookup := range map[string]func(context.Context, string) ([]string, error){
+		"mountpointsFor":        p.mountpointsFor,
+		"visibleMountpointsFor": p.visibleMountpointsFor,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mounts, err := lookup(context.Background(), "")
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if mounts == nil {
+				t.Fatalf("%s = nil, want an empty slice", name)
+			}
+			if len(mounts) != 0 {
+				t.Fatalf("%s = %v, want none", name, mounts)
+			}
+		})
 	}
 }
 

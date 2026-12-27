@@ -55,8 +55,10 @@ import (
 type SecretProvider func(ctx context.Context, resource string) (enclave.ByteAccess, error)
 
 // FileSecretProvider returns a SecretProvider that reads the secret from a
-// file, re-reading it on each call so a rotated file takes effect without
-// restarting the process. The file's bytes are the secret, minus trailing
+// file, re-reading it on each call, so a changed file is used for the next
+// resource file generated, without restarting the process. Only Provision
+// generates one: a volume that already exists keeps the secret in its resource
+// file until that file is regenerated and adjusted on both nodes. The file's bytes are the secret, minus trailing
 // newline: an operator writing one with a text editor gets a newline they did
 // not intend, and unlike a LUKS key file — where the bytes are the passphrase
 // and cryptsetup says so — DRBD's shared secret is a string in a config file
@@ -131,7 +133,7 @@ func validateSharedSecret(secret []byte) error {
 	return nil
 }
 
-// trimSecretFileNewline removes one trailing newline only.
+// trimSecretFileNewline removes one trailing LF, then one trailing CR, so a CR is removed with or without an LF after it.
 func trimSecretFileNewline(b []byte) []byte {
 	b = trimSuffixByte(b, '\n')
 	return trimSuffixByte(b, '\r')
@@ -173,9 +175,9 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 	return errors.Join(borrowErr, enc.Destroy())
 }
 
-// errNoSecretProvider marks a provider configured without a way to obtain a
-// shared secret. It is internal: callers see it wrapped by the check in
-// Provision, which explains what to set.
+// errNoSecretProvider is a defensive guard in writeSharedSecret. New refuses a
+// provider without a secret source unless unauthenticated peers are allowed, and
+// writeResourceFile then writes no secret, so callers do not see this error.
 var errNoSecretProvider = errors.New("no replication secret provider is configured")
 
 // sharedSecretHash is the peer-authentication HMAC: SHA-256, FIPS-approved, not configurable.

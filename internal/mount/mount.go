@@ -30,30 +30,22 @@ package mount
 
 import "context"
 
-// Mounter performs the two operations this provider cannot route through
-// CommandRunner: mounting and unmounting.
+// Mounter performs the two operations a storage provider cannot route through
+// an exec'd binary; the package comment says why.
 //
-// They are not exec'd like everything else because the target has to be PINNED.
-// Validating a path and then handing the string to mount(8) leaves a window in
-// which the path can become a symlink — and the mount that follows it is
-// privileged and lands wherever the symlink points, including over /. Closing
-// that window means resolving the path to a descriptor with symlink resolution
-// refused and then operating on the descriptor, which no amount of argument
-// checking around an exec'd binary can reproduce.
-//
-// It is an interface for the same reason a command runner is: so tests can
-// drive every path around it without root or a real filesystem. System() is
-// used unless a provider is given one.
+// It is an interface so tests can drive every path around it without root or a
+// real filesystem. System() is used unless a provider is given one.
 type Mounter interface {
 	// Mount attaches source at target. flags are MS_* bits and data is the
-	// filesystem-specific option string, split by mountArguments.
+	// filesystem-specific option string, as Arguments returns them.
 	Mount(ctx context.Context, source, target, fsType string, flags uintptr, data string) error
 
 	// Unmount detaches whatever is mounted at target.
 	Unmount(ctx context.Context, target string) error
 }
 
-// System returns the real Mounter: it pins a target to a descriptor and then
-// operates on the descriptor. Off Linux it refuses, because a target cannot be
-// pinned there.
+// System returns the real Mounter: it pins a directory to a descriptor and
+// addresses the operation through it, the target itself for a mount and the
+// target's parent for an unmount. Off Linux it refuses, because a target cannot
+// be pinned there.
 func System() Mounter { return systemMounter{} }

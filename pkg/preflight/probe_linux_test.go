@@ -355,6 +355,46 @@ func TestDeviceMapperWitness(t *testing.T) {
 	}
 }
 
+// TestMountProbeDetailHoldsForEveryInconclusiveWitness covers each way the
+// device-mapper witness ends without an answer. The control node opens in most
+// of them, so the finding must not state that it was unreachable.
+func TestMountProbeDetailHoldsForEveryInconclusiveWitness(t *testing.T) {
+	cases := map[string]struct {
+		openErr    error
+		versionErr error
+		closeErr   error
+	}{
+		"the control node does not open":      {openErr: unix.ENOENT},
+		"the ioctl is filtered":               {versionErr: unix.EPERM},
+		"the ioctl fails for another reason":  {versionErr: unix.ENOTTY},
+		"the descriptor does not close clean": {closeErr: unix.EBADF},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyMount(unix.EPERM, func() capabilityWitness {
+				return deviceMapperWitness(deviceMapperSteps{
+					open:    func(string) (int, error) { return 7, tc.openErr },
+					version: func(int) error { return tc.versionErr },
+					close:   func(int) error { return tc.closeErr },
+				})
+			})
+			if got == nil {
+				t.Fatal("classifyMount(EPERM) reported a pass")
+			}
+			if got.Cause != CausePrivilegeOrPolicy {
+				t.Fatalf("Cause = %q, want %q", got.Cause, CausePrivilegeOrPolicy)
+			}
+			if !strings.Contains(got.Probe, "was inconclusive") {
+				t.Errorf("the finding does not say the check was inconclusive: %q", got.Probe)
+			}
+			if strings.Contains(got.Probe, "is not reachable") {
+				t.Errorf("the finding states the control node is unreachable, which the witness did not establish: %q", got.Probe)
+			}
+		})
+	}
+}
+
 // TestClassifyKeyring maps go-luks2's sentinels onto this package's causes and
 // keeps an unrecognized keyring condition from being guessed at.
 func TestClassifyKeyring(t *testing.T) {
@@ -996,6 +1036,38 @@ func requireClassified(t *testing.T, err error) {
 // CAP_NET_ADMIN and the DRBD control interface
 // -----------------------------------------------------------------------------
 
+// TestACanceledProbeNamesItself: every probe refuses a canceled context with its own capability and wording.
+func TestACanceledProbeNamesItself(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := map[Capability]struct {
+		probe Probe
+		want  string
+	}{
+		CapabilityDeviceMapper:  {deviceMapperProbe(deviceMapperSteps{}), "starting the device-mapper probe"},
+		CapabilityMount:         {mountProbe(mountSteps{}), "starting the mount probe"},
+		CapabilityKernelKeyring: {keyringProbe(nil), "starting the kernel-keyring probe"},
+		CapabilityNetAdmin:      {netAdminProbe(netAdminSteps{}), "starting the CAP_NET_ADMIN probe"},
+		CapabilityDRBDControl:   {drbdControlProbe(drbdControlSteps{}), "starting the DRBD control-interface probe"},
+	}
+	for capability, tc := range cases {
+		t.Run(string(capability), func(t *testing.T) {
+			var got *CapabilityError
+			if err := tc.probe(ctx); !errors.As(err, &got) {
+				t.Fatalf("probe = %v, want a *CapabilityError", err)
+			}
+			if got.Capability != capability || got.Cause != CauseIndeterminate || got.Probe != tc.want {
+				t.Errorf("probe = %q, %q, %q; want %q, %q, %q",
+					got.Capability, got.Cause, got.Probe, capability, CauseIndeterminate, tc.want)
+			}
+			if !errors.Is(got, context.Canceled) {
+				t.Errorf("probe = %v, want it to carry context.Canceled", got)
+			}
+		})
+	}
+}
+
 // TestTheNewProbesReturnATrueNilOnSuccess is a regression test for a trap this
 // package has now hit twice: a probe that returns a *CapabilityError directly
 // hands back a non-nil error holding a nil pointer on the success path, which
@@ -1053,9 +1125,6 @@ func TestClassifyNetAdmin(t *testing.T) {
 		"refused, and the socket could not even be created": {
 			unix.EPERM, answering(errors.New("socket: operation not permitted")), false, CauseSyscallBlocked,
 		},
-		"refused, with no witness to attribute it": {
-			unix.EPERM, nil, false, CausePrivilegeOrPolicy,
-		},
 		"an errno neither case explains": {
 			unix.EIO, answering(unix.EOPNOTSUPP), false, CauseIndeterminate,
 		},
@@ -1100,6 +1169,36 @@ func TestNetAdminRemedyMatchesTheWitness(t *testing.T) {
 	}
 	if !strings.Contains(filtered.Remedy(), "seccomp") {
 		t.Errorf("a filtered syscall was not answered with a profile change:\n%s", filtered.Remedy())
+	}
+}
+
+// TestNetAdminProbeDetailMatchesTheReads keeps the finding to what the two
+// reads show: each opens a socket of its own, EOPNOTSUPP counts as reaching the
+// driver without the read succeeding, and a witness can fail without a refusal.
+func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
+	cases := map[string]struct {
+		witness error
+		want    string
+	}{
+		"the driver has no answer to give": {unix.EOPNOTSUPP, "reached the driver"},
+		"the read succeeds":                {nil, "reached the driver"},
+		"the read is refused":              {unix.EPERM, "did not reach the driver either"},
+		"no socket could be made":          {unix.EMFILE, "did not reach the driver either"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyNetAdmin(unix.EPERM, func() error { return tc.witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin(EPERM) reported a pass")
+			}
+			if !strings.Contains(got.Probe, tc.want) {
+				t.Errorf("the finding does not say the unprivileged read %q: %q", tc.want, got.Probe)
+			}
+			if strings.Contains(got.Probe, "same socket") {
+				t.Errorf("the finding says the two reads share a socket: %q", got.Probe)
+			}
+		})
 	}
 }
 

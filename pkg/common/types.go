@@ -27,9 +27,11 @@ type VolumeState string
 
 const (
 	// VolumeStateUnknown indicates the volume state could not be determined.
+	// No built-in provider reports it.
 	VolumeStateUnknown VolumeState = "unknown"
 
 	// VolumeStateProvisioning indicates the volume is being created.
+	// No built-in provider reports it.
 	VolumeStateProvisioning VolumeState = "provisioning"
 
 	// VolumeStateAvailable indicates the volume exists and is not attached.
@@ -42,6 +44,7 @@ const (
 	VolumeStateMounted VolumeState = "mounted"
 
 	// VolumeStateDeleting indicates the volume is being deleted.
+	// No built-in provider reports it.
 	VolumeStateDeleting VolumeState = "deleting"
 
 	// VolumeStateError indicates the volume is in an error state.
@@ -173,8 +176,9 @@ type VolumeSpec struct {
 	Replicas int
 
 	// FSType is the filesystem to create on the volume (e.g. "ext4", "xfs").
-	// An empty value requests a raw, unformatted block device. The provider
-	// checks it against the filesystems it supports rather than passing it
+	// An empty value requests a raw, unformatted block device, except on a
+	// restore, where it must be empty and the volume carries the snapshot's
+	// filesystem. The provider checks it against the filesystems it supports rather than passing it
 	// through to mkfs unexamined.
 	FSType string
 
@@ -266,8 +270,11 @@ type MountOptions struct {
 	// ReadOnly requests a read-only mount.
 	ReadOnly bool
 
-	// FSType overrides the filesystem type used for the mount. An empty value
-	// uses the volume's provisioned filesystem.
+	// FSType names the filesystem type to mount with. When it is empty the
+	// local provider uses the type it finds on the device, and the replicated
+	// one the type it recorded for the volume. The replicated provider mounts a
+	// device that already carries a filesystem it supports with that type,
+	// whatever this field says.
 	FSType string
 
 	// Flags carries additional mount flags (e.g. "noatime"). They are
@@ -285,7 +292,9 @@ type ReplState struct {
 	// Role is the replication role held locally for the volume.
 	Role ReplRole
 
-	// Peer identifies the replication peer, when connected.
+	// Peer identifies the configured replication peer, whether or not it is
+	// connected; Conn says which. It is empty when the volume is down or has no
+	// peer connection.
 	Peer NodeID
 }
 

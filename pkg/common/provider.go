@@ -42,10 +42,11 @@ type VolumeProvider interface {
 	// A non-empty spec.SourceSnapshotID provisions the volume from that
 	// snapshot rather than empty, giving the new volume the snapshot's
 	// contents; it returns ErrSnapshotNotFound if no such snapshot exists. The
-	// rest of the spec still applies — notably spec.SizeBytes, which must be at
-	// least the snapshot's USABLE size, since a provider is not required to
-	// support shrinking during restore and returns ErrUnsupported if asked to.
-	// Comparing against the snapshot's usable size rather than its image size
+	// restored volume carries the snapshot's filesystem, so spec.FSType must be
+	// empty; a value there is ErrInvalidArgument. The rest of the spec still
+	// applies — notably spec.SizeBytes, which must be at least the snapshot's
+	// USABLE size, since a provider is not required to support shrinking during
+	// restore and returns ErrUnsupported if asked to. Comparing against the snapshot's usable size rather than its image size
 	// is what keeps the restore threshold in the same units as the request: on
 	// a backend with overhead the two differ by exactly that overhead, and a
 	// caller that read a volume's size from Status can hand the same number
@@ -61,12 +62,14 @@ type VolumeProvider interface {
 	// of reach. The request is not wrong — a different backend could serve it,
 	// and the caller placing the workload is the one that knows the topology —
 	// so it is reported as a capability this provider lacks rather than as a bad
-	// argument. A single-host backend answers this way for every node but its
-	// own; a replicated one only for nodes outside the set it replicates to.
+	// argument. The local provider answers this way for every node but its own
+	// (an empty name means its own), since it knows of no other. The replicated one drives only the local node,
+	// and answers this way for the configured peer, which its own provider
+	// serves.
 	//
-	// A node that is not merely unreachable but meaningless to the backend —
-	// absent from its configuration entirely — is ErrInvalidArgument instead,
-	// because no amount of choosing a different provider makes that name valid.
+	// The replicated provider knows both hosts of its volumes, so a name that is
+	// neither of them is ErrInvalidArgument instead: no provider of that volume
+	// serves such a node.
 	Attach(ctx context.Context, volID string, node NodeID) (AttachInfo, error)
 
 	// Detach removes the volume's block device from the given node. It returns
@@ -77,6 +80,10 @@ type VolumeProvider interface {
 	// supplied options. It returns ErrNotFound if the volume does not exist and
 	// ErrNotAttached if the volume is not attached on this node — mounting
 	// requires a block device, so Attach must have succeeded here first.
+	//
+	// A replicated provider returns ErrNotPrimary when the volume is attached
+	// but the local node does not hold the primary role, for a read-only mount
+	// too: Promote the volume first.
 	Mount(ctx context.Context, volID, target string, opts MountOptions) error
 
 	// Unmount unmounts the volume from the given target path. It returns
@@ -101,6 +108,12 @@ type VolumeProvider interface {
 	// still grown and the call still succeeds; the provider documents the state
 	// that leaves behind, so an operator knows an unmounted XFS volume needs
 	// growing after its next mount. A raw volume has nothing to grow but itself.
+	//
+	// An encrypted volume whose plaintext mapping is open is the exception,
+	// because the mapping cannot be grown in place. The local provider refuses
+	// it before growing anything; the replicated one returns an error, with the
+	// device already grown, when the mapping is smaller than its device. Each
+	// error names the step that lets a repeat of the request succeed.
 	//
 	// Growing what sits on top of the device is part of the operation, not a
 	// separate one, so a provider whose device growth succeeded and whose
