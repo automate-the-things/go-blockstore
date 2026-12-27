@@ -112,13 +112,6 @@ func (f *Fake) FailUnmount(err error) {
 	f.unmountErr = err
 }
 
-// Reset forgets what has been recorded, leaving any scripted failures in place.
-func (f *Fake) Reset() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.mounts, f.unmounts = nil, nil
-}
-
 // Compile-time proof that the fake and the real implementation stay
 // interchangeable.
 var _ Mounter = (*Fake)(nil)

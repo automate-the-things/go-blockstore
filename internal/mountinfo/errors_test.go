@@ -15,6 +15,8 @@ package mountinfo
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -72,14 +74,20 @@ func TestDeviceErrorNamesThePath(t *testing.T) {
 	}
 }
 
-func TestItoa(t *testing.T) {
+// TestParseErrorPrintsItsLineInFull reads the line number back out of the
+// message, down to the smallest int.
+func TestParseErrorPrintsItsLineInFull(t *testing.T) {
 	cases := map[int]string{
 		0: "0", 1: "1", 9: "9", 10: "10", 12345: "12345",
 		-1: "-1", -12345: "-12345",
+		// The width of an int depends on the platform.
+		math.MinInt: fmt.Sprint(math.MinInt),
 	}
 	for in, want := range cases {
-		if got := itoa(in); got != want {
-			t.Errorf("itoa(%d) = %q, want %q", in, got, want)
+		err := &ParseError{Line: in, Text: "bad record", Err: ErrNoSeparator}
+		wantText := "mountinfo: line " + want + ": " + ErrNoSeparator.Error() + ": bad record"
+		if got := err.Error(); got != wantText {
+			t.Errorf("ParseError with line %d = %q, want %q", in, got, wantText)
 		}
 	}
 }
