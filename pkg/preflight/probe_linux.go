@@ -45,6 +45,19 @@ type deviceMapperSteps struct {
 	openWorks func() openWitness
 }
 
+// run opens the control node, issues DM_VERSION and closes the descriptor. It
+// returns each step's own error, because the callers classify them differently;
+// when the open fails, the other two steps do not run.
+func (s deviceMapperSteps) run() (openErr, versionErr, closeErr error) {
+	fd, openErr := s.open(DeviceMapperControl)
+	if openErr != nil {
+		return openErr, nil, nil
+	}
+	versionErr = s.version(fd)
+	closeErr = s.close(fd)
+	return nil, versionErr, closeErr
+}
+
 // openWitness is what opening a self-created file concluded, to tell a device-cgroup EPERM from a seccomp one.
 type openWitness int
 
@@ -182,14 +195,11 @@ func liveMountSteps() mountSteps {
 
 // deviceMapperWitness reports whether this process holds CAP_SYS_ADMIN: DM_VERSION succeeding proves it, EACCES disproves it, anything else is witnessUnknown.
 func deviceMapperWitness(steps deviceMapperSteps) capabilityWitness {
-	fd, err := steps.open(DeviceMapperControl)
-	if err != nil {
-		return witnessUnknown
-	}
-	versionErr := steps.version(fd)
-	closeErr := steps.close(fd)
+	openErr, versionErr, closeErr := steps.run()
 
 	switch {
+	case openErr != nil:
+		return witnessUnknown
 	case versionErr == nil && closeErr == nil:
 		return witnessHeld
 	case errors.Is(versionErr, unix.EACCES):
@@ -216,14 +226,10 @@ func deviceMapperProbe(steps deviceMapperSteps) Probe {
 			}
 		}
 
-		fd, err := steps.open(DeviceMapperControl)
-		if err != nil {
-			return classifyDeviceMapperOpen(err, steps.openWorks)
+		openErr, versionErr, closeErr := steps.run()
+		if openErr != nil {
+			return classifyDeviceMapperOpen(openErr, steps.openWorks)
 		}
-
-		versionErr := steps.version(fd)
-		closeErr := steps.close(fd)
-
 		if versionErr != nil {
 			return classifyDeviceMapperIoctl(versionErr)
 		}
