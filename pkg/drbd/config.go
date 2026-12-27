@@ -470,8 +470,10 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 
 	switch {
 	case haveNode != havePeer:
-		return 0, 0, fmt.Errorf("%w: %s and %s must be set together or not at all: a node id given on one side of a pair and derived on the other is how the two copies of a resource end up disagreeing",
-			common.ErrInvalidArgument, SettingNodeID, SettingPeerNodeID)
+		return 0, 0, &common.ArgumentError{
+			Name:   SettingNodeID,
+			Reason: fmt.Sprintf("%s and %s must be set together or not at all: a node id given on one side of a pair and derived on the other is how the two copies of a resource end up disagreeing", SettingNodeID, SettingPeerNodeID),
+		}
 
 	case !haveNode:
 		// Derived: the smaller name takes 0, on both hosts.
@@ -490,7 +492,10 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 		return 0, 0, err
 	}
 	if nodeID == peerNodeID {
-		return 0, 0, fmt.Errorf("%w: %s and %s are both %d", common.ErrInvalidArgument, SettingNodeID, SettingPeerNodeID, nodeID)
+		return 0, 0, &common.ArgumentError{
+			Name:   SettingNodeID,
+			Reason: fmt.Sprintf("%s and %s are both %d", SettingNodeID, SettingPeerNodeID, nodeID),
+		}
 	}
 	return nodeID, peerNodeID, nil
 }
