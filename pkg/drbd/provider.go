@@ -786,10 +786,16 @@ func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resou
 func parseLabelInt(label, raw string, min, max int) (int, error) {
 	n, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%w: label %s is not an integer: %q", common.ErrInvalidArgument, label, raw)
+		return 0, &common.ArgumentError{
+			Name:   label,
+			Reason: fmt.Sprintf("label %s is not an integer: %q", label, raw),
+		}
 	}
 	if n < min || n > max {
-		return 0, fmt.Errorf("%w: label %s must be in [%d,%d], got %d", common.ErrInvalidArgument, label, min, max, n)
+		return 0, &common.ArgumentError{
+			Name:   label,
+			Reason: fmt.Sprintf("label %s must be in [%d,%d], got %d", label, min, max, n),
+		}
 	}
 	return n, nil
 }
