@@ -46,11 +46,10 @@ var guardNames = map[preflight.Capability]string{
 //
 // It exists because an off guard is invisible. The startup capability checks
 // announce themselves by refusing construction, so an operator learns about them
-// the moment they are wrong; the mount-propagation guard added in #40 defaults
-// to OFF, so without this an operator who never enabled it sees exactly what an
-// operator whose cluster does not need it sees — nothing at all. Off-by-default
-// with no way to see it is not a conservative default, it is a silently absent
-// guard, which is the defect the guard was written to remove one level up.
+// the moment they are wrong. The mount-propagation guard defaults to OFF, so
+// without this an operator who never enabled it sees exactly what an operator
+// whose cluster does not need it sees: nothing at all. A guard that is off by
+// default has to be visible, or it is silently absent.
 //
 // It is derived from the configuration the provider was built with and from
 // which seams were injected, so it describes THIS Provider rather than what the
