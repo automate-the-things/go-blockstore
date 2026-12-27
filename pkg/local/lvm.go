@@ -98,9 +98,14 @@ func (l lvInfo) active() bool {
 // size. There should be at most one; LVM will happily hold several, so the
 // caller decides what to do about it rather than this silently picking.
 func (l lvInfo) luksHeaderTags() []string {
+	return l.tagsWithPrefix(encryptedTagPrefix)
+}
+
+// tagsWithPrefix returns the volume's tags that start with prefix, in the order LVM reported them.
+func (l lvInfo) tagsWithPrefix(prefix string) []string {
 	var found []string
 	for _, t := range l.Tags {
-		if strings.HasPrefix(t, encryptedTagPrefix) {
+		if strings.HasPrefix(t, prefix) {
 			found = append(found, t)
 		}
 	}
