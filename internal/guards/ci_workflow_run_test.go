@@ -369,6 +369,8 @@ type ciCheckoutCase struct {
 	server string // the address of the host; empty for the directory that repo is in
 	commit string // the commit that the host starts the run for
 
+	noToken bool // the run has no token
+
 	used func(workspace *ciRepo) // leaves there what an older run left
 	env  []string                // more environment
 
@@ -406,7 +408,8 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	)
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
-	for _, m := range []struct{ name, old, broken, scenario, says string }{
+	type mistake struct{ name, old, broken, scenario, says string }
+	mistakes := []mistake{
 		{"the old files stay", " -delete\n", "\n", ciUsedName, "the files that differ from the commit"},
 		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
 		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
@@ -414,7 +417,16 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
 		{"a fetch that fails is no failure", fetch, fetch + " || :", ciHalfFetch, "the step passed"},
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
-	} {
+	}
+	has := func(scenario string) bool {
+		return slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == scenario })
+	}
+	if has(ciPrivateName) {
+		mistakes = append(mistakes,
+			mistake{"no helper", `-c "credential.$SERVER.helper=$helper" `, "", ciPrivateName, "terminal prompts disabled"},
+			mistake{"the token for a helper of the host", "-c credential.helper= ", "", ciPrivateName, "files that hold"})
+	}
+	for _, m := range mistakes {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			i := slices.IndexFunc(cases, func(c ciCheckoutCase) bool { return c.name == m.scenario })
@@ -437,7 +449,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	commit := r.git("rev-parse", "HEAD")
 	r.git("tag", "v1", commit) // which the step leaves where it is
 	long := r.commitTree(r.tree(ciLongFile + strings.Repeat("h", 256)))
-	return []ciCheckoutCase{
+	cases := []ciCheckoutCase{
 		{name: "a good run", repo: p.dir, commit: commit},
 		{name: ciUsedName, repo: p.dir, commit: commit, used: func(workspace *ciRepo) {
 			workspace.git("init", "--quiet")
@@ -459,6 +471,14 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		{name: ciHalfFetch, repo: p.dir, commit: commit, fails: "the fetch failed", env: []string{
 			`BASH_FUNC_git%%=() { command git "$@" || return; [[ "$*" != *" fetch "* ]] || { builtin echo 'the fetch failed'; return 1; }; }`}},
 	}
+	if server := ciPrivate(t, p.dir); server != "" {
+		cases = append(cases,
+			ciCheckoutCase{name: ciPrivateName, repo: p.dir, server: server, commit: commit, env: []string{ciStoring(t)}},
+			// git got an answer, and did not ask at a terminal for a better one.
+			ciCheckoutCase{name: "the repository is private, and the run has no token", repo: p.dir, server: server, commit: commit,
+				noToken: true, fails: "Authentication failed"})
+	}
+	return cases
 }
 
 // checkCICheckout runs the step of lint in a workspace of its own, and compares what
@@ -490,6 +510,9 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			"github.repository": filepath.Base(c.repo),
 			"github.sha":        c.commit,
 			"github.token":      ciSecret,
+		}
+		if c.noToken {
+			context["github.token"] = ""
 		}
 		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir)
 		env = append(env, c.env...)
@@ -1047,13 +1070,8 @@ func ciScenarios(t *testing.T) []ciScenario {
 			`[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`))
 
 	if server := ciPrivate(t, docs.dir); server != "" {
-		// The host has a helper of its own that stores what it is given.
-		config := filepath.Join(t.TempDir(), "gitconfig")
-		if err := os.WriteFile(config, []byte(`[credential] helper = "!f() { cat >> \"$TMPDIR/stored\"; }; f"`+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		private := pull(ciPrivateName, docs, true)
-		private.server, private.env = server, []string{"GIT_CONFIG_GLOBAL=" + config}
+		private.server, private.env = server, []string{ciStoring(t)}
 		refused := pull("the repository is private, and the event has no token", docs, false)
 		refused.server, refused.given = server, map[string]string{"TOKEN": ""}
 		scenarios = append(scenarios, private, refused)
@@ -1882,6 +1900,17 @@ func ciPrivate(t *testing.T, repo string) string {
 	}))
 	t.Cleanup(server.Close)
 	return server.URL
+}
+
+// ciStoring is the environment of a host with a credential helper of its own, which
+// stores what it is given.
+func ciStoring(t *testing.T) string {
+	t.Helper()
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(config, []byte(`[credential] helper = "!f() { cat >> \"$TMPDIR/stored\"; }; f"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return "GIT_CONFIG_GLOBAL=" + config
 }
 
 // ciHolding lists the files under a directory that hold a text.
