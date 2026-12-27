@@ -65,6 +65,9 @@ var errNilKey = errors.New("luks: no key enclave was given")
 var errIntegrity = fmt.Errorf("the LUKS container uses dm-integrity, which this library does not support: %w",
 	luks2.ErrUnsupported)
 
+// errNoUUID is why device-mapper cannot be asked for a target that was made without one.
+var errNoUUID = errors.New("it has no UUID to ask device-mapper for")
+
 // lentKey is the caller's key as go-luks2 gets it, which is only ever through one:
 // go-luks2 completes a *luks2.Error it returns with its own operation and path, in
 // place, and one the key returned is the caller's. The caller can return it to
@@ -180,10 +183,8 @@ func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAcc
 	return openMapping(ctx, device, name, key, openSteps{
 		activate: dmcrypt.Activate,
 		release:  (*containerLock).release,
-		status: func(uuid string) (*unix.DmIoctl, error) {
-			return targetStatus(mapperControl, uuid)
-		},
-		sysfs: sysfsRoot,
+		status:   liveStatus,
+		sysfs:    sysfsRoot,
 	})
 }
 
@@ -294,6 +295,9 @@ func findTarget(steps openSteps, uuid string) (*unix.DmIoctl, os.FileInfo, error
 
 // mapperControl is the file that takes device-mapper's requests.
 const mapperControl = "/dev/mapper/control"
+
+// liveStatus is targetStatus of this host's device-mapper.
+func liveStatus(uuid string) (*unix.DmIoctl, error) { return targetStatus(mapperControl, uuid) }
 
 // targetStatus asks device-mapper, through the file control, for the target whose UUID is
 // uuid. It returns nil only when the kernel answered that there is none.
@@ -565,14 +569,16 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 // package opens no container with integrity, and a caller told of a failure would keep
 // the volume attached although its plaintext is gone. So that one error is dropped, but
 // only when sysfs proved before the removal that the mapping had no such device beneath
-// it, and proves after it that nothing of the mapping is left.
+// it, and when after it device-mapper has neither the mapping nor such a device under its
+// own name, and sysfs shows none under another.
 //
 // go-luks2 finds the mapping by its name each time it looks. When the name is gone, or is
 // another mapping's, on a later look, it takes that for a success, though somebody can have
 // renamed the mapping. So after a success, and after dmcrypt.ErrNotActive, this package
-// looks for the device it found under name at first, and returns an error matching
-// dmcrypt.ErrStillLive when that is still there, or when sysfs cannot tell. If nothing was
-// found at first, there is no device to look for.
+// asks device-mapper for the UUID of the device it found under name at first, and returns
+// an error matching dmcrypt.ErrStillLive when something has it, or when there is no answer.
+// A device without a UUID cannot be asked for, so its close returns that error too. If
+// nothing was found at first, there is no device to ask for.
 //
 // The removal itself is by name too, in go-luks2. So when another mapping takes the name
 // between go-luks2's look and that removal, that other mapping is the one removed.
@@ -582,15 +588,18 @@ func (Native) Close(ctx context.Context, name string) error {
 	return closeMapping(ctx, name, closeSteps{
 		lookup:     dmcrypt.Lookup,
 		deactivate: dmcrypt.Deactivate,
+		status:     liveStatus,
 		sysfs:      sysfsRoot,
 	})
 }
 
 // closeSteps are the parts of Close that need device-mapper, and the root of the
-// sysfs that describes it. They are a parameter so tests can supply their own.
+// sysfs that describes it. They are a parameter so tests can supply their own. status is
+// as in openSteps.
 type closeSteps struct {
 	lookup     func(ctx context.Context, name string) (*dmcrypt.Mapping, error)
 	deactivate func(ctx context.Context, name string) error
+	status     func(uuid string) (*unix.DmIoctl, error)
 	sysfs      string
 }
 
@@ -600,41 +609,35 @@ func closeMapping(ctx context.Context, name string, steps closeSteps) error {
 	plain := lookupErr == nil && isPlain(steps.sysfs, target)
 	err := steps.deactivate(ctx, name)
 	if lookupErr == nil && (err == nil || errors.Is(err, dmcrypt.ErrNotActive)) {
-		if live := stillLive(steps.sysfs, target); live != nil {
+		if live := stillLive(steps, target); live != nil {
 			return live
 		}
 	}
-	if plain && onlyLayerUnknown(err) && nothingLeft(steps.sysfs, name, target.UUID) {
+	if plain && onlyLayerUnknown(err) && nothingLeft(ctx, steps, name, target) {
 		return nil
 	}
 	return err
 }
 
-// stillLive returns an error matching dmcrypt.ErrStillLive unless sysfs proves that target,
-// as it was looked up before a close, is gone. It reads that one device. A device
-// with the same number and UUID can also be a new mapping of the same container under the
-// same name: the plaintext is live then too.
-func stillLive(sysfs string, target *dmcrypt.Mapping) error {
-	numbers := filepath.Join(sysfs, "dev", "block")
-	number := deviceNumber(unix.Mkdev(target.Major, target.Minor))
-	dir := filepath.Join(numbers, number)
-	var uuid string
-	err := readAttribute(filepath.Join(dir, "dm", "uuid"), &uuid)
-	if err == nil {
-		if uuid != target.UUID {
-			return nil // another device has the number
-		}
-		return fmt.Errorf("%w: the device-mapper device %s with the UUID %q is still there",
-			dmcrypt.ErrStillLive, number, target.UUID)
+// stillLive returns an error matching dmcrypt.ErrStillLive unless device-mapper answers
+// that nothing has the UUID of target, as it was looked up before a close. It does not ask
+// sysfs: a container can hide single devices there. What has the UUID can also be a new
+// mapping of the same container under the same name: the plaintext is live then too.
+func stillLive(steps closeSteps, target *dmcrypt.Mapping) error {
+	var left *unix.DmIoctl
+	err := errNoUUID // the kernel finds nothing by an empty one, whatever there is
+	if target.UUID != "" {
+		left, err = steps.status(target.UUID)
 	}
-	if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
-		if _, statErr = os.Stat(numbers); statErr == nil {
-			return nil
-		}
-		err = statErr // there is no sysfs, which says nothing about the device
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: whether the device-mapper device %s with the UUID %q is still there is not known: %w",
+			dmcrypt.ErrStillLive, deviceNumber(unix.Mkdev(target.Major, target.Minor)), target.UUID, err)
+	case left != nil:
+		return fmt.Errorf("%w: the device-mapper device %s, with the UUID %q, is still there",
+			dmcrypt.ErrStillLive, describe(left), target.UUID)
 	}
-	return fmt.Errorf("%w: whether the device-mapper device %s with the UUID %q is still there is not known: %w",
-		dmcrypt.ErrStillLive, number, target.UUID, err)
+	return nil
 }
 
 // deviceNumber returns a device's number as sysfs writes it.
@@ -700,14 +703,24 @@ func isPlain(sysfs string, target *dmcrypt.Mapping) bool {
 	return err == nil && below.uuid != "" && !strings.HasPrefix(below.uuid, cryptUUIDPrefix)
 }
 
-// nothingLeft reports whether sysfs proves that no device has the UUID of the mapping
-// that was called name, under whatever name, and that none is an integrity layer of a
-// mapping of that name. The layer can be of another container: a mapping that took the
-// name just before the removal is the one that was removed.
-func nothingLeft(sysfs, name, uuid string) bool {
-	devices, err := dmDevices(sysfs)
+// nothingLeft reports whether nothing has the UUID of target, the mapping that was called
+// name, and nothing is an integrity layer of a mapping of that name. The layer can be of
+// another container: a mapping that took the name just before the removal is the one that
+// was removed. Device-mapper answers for the UUID and for the layer's name. Only sysfs
+// tells of a layer that was renamed, so one that is hidden there as well is not found.
+func nothingLeft(ctx context.Context, steps closeSteps, name string, target *dmcrypt.Mapping) bool {
+	if stillLive(steps, target) != nil {
+		return false
+	}
+	layer := name + layerNameSuffix
+	if dmcrypt.ValidateName(layer) == nil { // or it is too long for any target to have
+		if _, err := steps.lookup(ctx, layer); !errors.Is(err, dmcrypt.ErrNotActive) {
+			return false
+		}
+	}
+	devices, err := dmDevices(steps.sysfs)
 	return err == nil && !slices.ContainsFunc(devices, func(d dmDevice) bool {
-		return d.uuid == uuid || d.name == name+layerNameSuffix || isLayerUUID(d.uuid, name)
+		return d.name == layer || isLayerUUID(d.uuid, name)
 	})
 }
 
@@ -746,7 +759,7 @@ func readDMDevice(dir string) (dmDevice, error) {
 
 // dmDevices returns every device-mapper device in sysfs. A target that never got a table
 // can be missing there, although device-mapper has it and its UUID is taken; it carries no
-// data. A device that disappears during the reading is left out; one that is there and
+// data. So can one that a container hides. A device that disappears during the reading is left out; one that is there and
 // cannot be read is an error.
 func dmDevices(sysfs string) ([]dmDevice, error) {
 	class := filepath.Join(sysfs, "class", "block")
