@@ -126,8 +126,9 @@ func Orphaned(findings []MappingFinding) []MappingFinding {
 	return orphans
 }
 
-// InspectMappings finds every plaintext mapping this provider owns and says
-// what it concluded about each, without changing anything.
+// InspectMappings finds every plaintext mapping under a name this provider would
+// have chosen for one of its volumes and says what it concluded about each,
+// without changing anything.
 //
 // It never enumerates device-mapper. The candidate set is derived from the
 // volumes in THIS provider's own volume group, and for each one it asks whether
@@ -259,12 +260,12 @@ func (p *Provider) sameBootVerdict(ctx context.Context, volID string) (MappingVe
 // The caller supplies the tick, so this holds no timer of its own and never
 // sleeps: a test drives it by sending on a channel and gets a deterministic
 // sweep rather than a wall-clock wait, and a component in production supplies a
-// time.Ticker. Each sweep's findings go to report, which is what makes a reaped
-// mapping an audit event rather than a silent removal.
+// time.Ticker. Each sweep's findings go to report, and nothing is removed: acting
+// on a finding is the caller's.
 //
 // A sweep that fails is reported and does not stop the loop. The condition that
-// broke one sweep — an LVM tool that failed, a mapping whose identity could not
-// be read — is very often gone by the next, and a reaper that exits on the
+// broke one sweep — an LVM tool that failed, a boot ID that could not be read —
+// is very often gone by the next, and a reaper that exits on the
 // first failure stops being a guard at the moment something is wrong.
 func (p *Provider) RunReaper(ctx context.Context, tick <-chan struct{}, report func([]MappingFinding, error)) error {
 	sweep := func() {
