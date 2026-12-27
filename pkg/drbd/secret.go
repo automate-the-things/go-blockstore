@@ -70,29 +70,29 @@ func FileSecretProvider(path string) SecretProvider {
 	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		f, err := os.Open(path) // #nosec G304 -- path is operator configuration, not caller input
 		if err != nil {
-			return nil, fmt.Errorf("reading the replication secret file: %w", err)
+			return nil, &SecretError{Op: opSecretRead, Err: err}
 		}
 		defer func() { _ = f.Close() }()
 
 		info, err := f.Stat()
 		if err != nil {
-			return nil, fmt.Errorf("sizing the replication secret file: %w", err)
+			return nil, &SecretError{Op: opSecretSize, Err: err}
 		}
 		size := info.Size()
 		if size <= 0 {
-			return nil, errors.New("the replication secret file is empty")
+			return nil, &SecretError{Op: opSecretSize, Size: size, Limit: maxSecretFileBytes}
 		}
 		if size > maxSecretFileBytes {
-			return nil, fmt.Errorf("the replication secret file is %d bytes, over the %d-byte limit", size, maxSecretFileBytes)
+			return nil, &SecretError{Op: opSecretSize, Size: size, Limit: maxSecretFileBytes}
 		}
 
 		enc, err := enclave.NewMemorySized(int(size))
 		if err != nil {
-			return nil, fmt.Errorf("locking memory for the replication secret: %w", err)
+			return nil, &SecretError{Op: opSecretLock, Size: size, Err: err}
 		}
 		if err := enc.WithBytes(func(buf []byte) error {
 			if _, readErr := io.ReadFull(f, buf); readErr != nil {
-				return fmt.Errorf("reading the replication secret file: %w", readErr)
+				return &SecretError{Op: opSecretRead, Size: size, Err: readErr}
 			}
 			return nil
 		}); err != nil {
