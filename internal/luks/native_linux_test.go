@@ -1496,9 +1496,6 @@ func (m *fakeMapper) status(uuid string) (*unix.DmIoctl, error) {
 			return nil, err
 		}
 		status := &unix.DmIoctl{Dev: unix.Mkdev(major, minor)}
-		if !target.tableless {
-			status.Flags = unix.DM_ACTIVE_PRESENT_FLAG
-		}
 		copy(status.Name[:], target.name)
 		copy(status.Uuid[:], target.uuid)
 		return status, nil
@@ -1593,6 +1590,9 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 			activate: replaced(renamed), stillLive: []string{"dm-1", `"renamed"`}},
 		"without a table, in place of one that was there before": {before: []fakeTarget{own},
 			activate: replaced(tableless), stillLive: []string{"dm-1", own.uuid}},
+		// Another target can have both by then, and nothing tells the two apart.
+		"without a table, with the number and the UUID of one that was there before": {before: []fakeTarget{tableless},
+			activate: appears(tableless), stillLive: []string{"dm-1", own.uuid}},
 		"without a table, in place of another without one": {before: []fakeTarget{tableless},
 			activate: appears(elsewhere), stillLive: []string{"dm-2", own.uuid}},
 		"device-mapper does not answer afterwards": {
@@ -1602,7 +1602,6 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 		"a clean rollback":                             {},
 		"a mapping that was there before":              {before: []fakeTarget{own}},
 		"one that was there before, renamed since":     {before: []fakeTarget{own}, activate: appears(renamed)},
-		"one without a table that was there before":    {before: []fakeTarget{tableless}},
 		"another container's mapping":                  {activate: appears(foreign)},
 		"another open of the container was first":      {activate: appears(own), err: errActive},
 		"another open was first, and has no table yet": {activate: appears(tableless), err: errActive},
