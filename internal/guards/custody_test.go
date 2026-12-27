@@ -14,6 +14,8 @@
 package guards
 
 import (
+	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"slices"
@@ -236,13 +238,34 @@ func handedOn(enc enclave.ByteAccess, use func(enclave.ByteAccess) error) error 
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
+	if from, want := borrowers(result), []string{"pkg/p.generic", "pkg/p.unnamed"}; !slices.Equal(from, want) {
+		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
+	}
+}
+
+// borrowers returns the functions a scan found a borrow in, in the order of the report.
+func borrowers(result Result) []string {
 	var from []string
 	for _, finding := range result.Findings {
 		_, after, _ := strings.Cut(finding.Message, " is called from ")
 		name, _, _ := strings.Cut(after, ",")
 		from = append(from, name)
 	}
-	if want := []string{"pkg/p.generic", "pkg/p.unnamed"}; !slices.Equal(from, want) {
+	return from
+}
+
+// TestCustodyFindsABorrowInAPackageUnrelatedToTheEnclave: a package can read an enclave
+// through an interface of its own, and import nothing that leads to go-enclave.
+func TestCustodyFindsABorrowInAPackageUnrelatedToTheEnclave(t *testing.T) {
+	result, err := KeyMaterialCustody().Scan(filepath.Join("testdata", "borrowed"))
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	want := []string{
+		"pkg/caller.bound", "pkg/caller.unbound",
+		"pkg/helper.Read", "pkg/helper.ReadLabeled", "pkg/helper.ReadAny", "pkg/helper.ReadAs",
+	}
+	if from := borrowers(result); !slices.Equal(from, want) {
 		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
 	}
 }
@@ -273,6 +296,49 @@ func read(provider luks.KeyProvider) error {
 	}
 	if len(result.Findings) != 1 || result.Findings[0].File != "pkg/p/p.go" {
 		t.Errorf("want one finding in pkg/p/p.go, got %v", result.Findings)
+	}
+}
+
+// TestCustodyAnUnresolvedEnclaveIsAScanFailure: without the one type rule 1 is about, a
+// tree that uses go-enclave must not pass, and one that does not still can.
+func TestCustodyAnUnresolvedEnclaveIsAScanFailure(t *testing.T) {
+	empty := func() *types.Package { return types.NewPackage(enclavePackage, "enclave") }
+	declares := func(underlying types.Type) *types.Package {
+		pkg := empty()
+		object := types.NewTypeName(token.NoPos, pkg, enclaveType, nil)
+		types.NewNamed(object, underlying, nil)
+		pkg.Scope().Insert(object)
+		return pkg
+	}
+	borrow := types.NewFunc(token.NoPos, nil, borrowMethod, types.NewSignatureType(nil, nil, nil, nil, nil, false))
+	whole := declares(types.NewInterfaceType([]*types.Func{borrow}, nil).Complete())
+
+	for name, tc := range map[string]struct {
+		imports  []*types.Package // each by a package of its own, and that by a scanned one
+		resolved bool
+		fails    bool
+	}{
+		"not used":             {},
+		"used":                 {imports: []*types.Package{whole}, resolved: true},
+		"used by two packages": {imports: []*types.Package{whole, whole}, resolved: true},
+		"without the type":     {imports: []*types.Package{empty()}, fails: true},
+		"no interface":         {imports: []*types.Package{declares(types.NewStruct(nil, nil))}, fails: true},
+		"without the method":   {imports: []*types.Package{declares(types.NewInterfaceType(nil, nil).Complete())}, fails: true},
+		"loaded twice":         {imports: []*types.Package{whole, empty()}, fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scanned := []*types.Package{types.NewPackage("scanned/unrelated", "unrelated")}
+			for _, imported := range tc.imports {
+				between, pkg := types.NewPackage("between", "between"), types.NewPackage("scanned/p", "p")
+				between.SetImports([]*types.Package{imported})
+				pkg.SetImports([]*types.Package{between})
+				scanned = append(scanned, pkg)
+			}
+			access, err := byteAccessOf(scanned)
+			if (err != nil) != tc.fails || (access != nil) != tc.resolved {
+				t.Errorf("byteAccessOf = %v, %v; want a type: %v, an error: %v", access, err, tc.resolved, tc.fails)
+			}
+		})
 	}
 }
 
