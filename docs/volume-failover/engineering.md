@@ -31,7 +31,7 @@ go func() { errs <- ctrl.Manage(ctx, volumeID) }()
 
 ## Configuration
 
-An invalid value fails with `common.ErrInvalidArgument`. A duration of zero or less becomes the default.
+An invalid value, or a nil provider or coordinator, makes `New` fail with `common.ErrInvalidArgument`. A duration of zero or less becomes the default.
 
 | Field | Default | Rule |
 |---|---|---|
@@ -68,14 +68,15 @@ whole seconds, so a fractional `LeaseTTL` is rounded up.
 
 The wait before a renewal is `RenewInterval` or half of the remaining lease, whichever is shorter.
 It is at least 20 ms, or the rest of the lease if that is shorter. After a failed renewal the next attempt
-therefore comes sooner as the deadline gets closer.
+therefore comes sooner as the deadline gets closer. Once the deadline has passed, the controller
+tries every 20 ms until `Done` closes or a renewal succeeds.
 
 ## States
 
 | Phase | Meaning |
 |---|---|
-| `idle` | The first lease request has not been answered yet |
-| `campaigning` | Does not hold the lease and keeps asking for it. `Err` says why: `common.ErrLeaseHeld` if another node holds it, otherwise the coordinator's error. An earlier `ErrRoleNotYielded` stays in place of both |
+| `idle` | The first lease request has not been answered yet. The Observer is not called for this phase |
+| `campaigning` | Does not hold the lease and keeps asking for it. `Err` says why: `common.ErrLeaseHeld` if the lease is already held, otherwise the coordinator's error. An earlier `ErrRoleNotYielded` stays in place of both |
 | `leading` | Holds the lease |
 | `fenced` | Lost the lease, or stopped during a promotion. Lasts through the demotion and until the next lease request is answered |
 | `stopped` | `Manage` is returning. The Observer sees it; `Status` then returns `ErrNotManaged` |
@@ -100,7 +101,7 @@ be used. `Repl.Role` is the last known role of the device, and the two can diffe
 | `standalone`, `sync-target`, `inconsistent`, `down`, `unknown` | no: `ErrNotPromotable` | no: `ErrNotServiceable` |
 
 `ErrNotServiceable` withdraws the announcement but does not demote. The node stays
-DRBD primary until the lease ends or an operator acts.
+DRBD primary until the lease ends, the controller is stopped or an operator acts.
 
 While the lease is held, a refused or failed promotion is tried again after each successful
 renewal.
@@ -127,35 +128,39 @@ A read of the replication state that fails keeps the last announcement
    Fencing follows the lease's `Done` channel.
 4. The lease is released only after a successful demotion. Otherwise it expires.
 5. A failed renewal alone does not fence. The end of the lease does.
-6. Provider calls made while leading are cancelled when the lease ends. A promotion that completes
-   after that is void and is not announced.
+6. Provider calls made while leading are cancelled when the lease ends or `Manage` is cancelled. A
+   promotion that completes after that is void and is not announced.
 7. `PromoteGuard` is checked before the state read and again immediately before `Promote`.
 8. If the lease ends and `Manage` is cancelled at the same time, the status records a fence.
 
 ## Shutdown
 
 Cancel the context and wait for `Manage` to return. A controller without the lease only
-stops; a node that is still primary stays primary. A controller with the lease keeps renewing
-the lease while it demotes, and then releases it. This can take up to
+stops; a node that is still primary stays primary. If it is demoting after a lost lease, it
+first waits for that demotion. A controller with the lease keeps renewing
+the lease while it demotes, and releases it if the demotion succeeded. Either wait can take up to
 `ActionTimeout`. Unmount before cancelling, because a mounted volume cannot be
 demoted. Do not wait for the Observer to tell you: in a clean shutdown `Primary`
 becomes false only after the demotion has returned.
 
 `Manage` returns nil after a clean stop. It returns an error only for an invalid
-volume ID or `ErrAlreadyManaged`. All other failures appear in the status. The last one
+volume ID (`common.ErrInvalidArgument`) or `ErrAlreadyManaged`. All other failures appear in the status. The last one
 reaches only the Observer and the log, because `Status` then returns `ErrNotManaged`. A volume ID
 is invalid if it is empty or contains `/` or a control character.
 
 ## Observer
 
-The Observer is called synchronously and in order, when the phase, `Primary` or
-the error text changes.
+The Observer is called synchronously, when the phase, `Primary` or the error text changes.
+A change of `Repl` or `LeaseDeadline` alone does not call it; read `Status` for those.
 
-- Calls never overlap, but they can come from different goroutines.
-- Do not block in it. A blocked Observer stops the renewal, and the lease runs out.
+- For one volume, calls arrive in order and never overlap, but they can come from different
+  goroutines. All volumes share the one Observer, and calls for different volumes can overlap.
+  Make it safe for concurrent use.
+- Do not block in it. A blocked Observer stops the renewal of that volume, and the lease runs out.
 - Pass the status to another goroutine that mounts and unmounts.
 - When `Primary` becomes false, stop the workload and unmount at once. The demotion
-  fails while the volume is mounted.
+  fails while the volume is mounted. After a lost lease, the demotion starts as soon as the
+  Observer returns.
 
 ## Error semantics
 
@@ -193,9 +198,21 @@ demote the node.
 lost or expires, even while the coordinator cannot be reached. The controller fences
 only on `Done`, never on its own deadline. A lease held by another node must return `common.ErrLeaseHeld`.
 
+## Provider contract
+
+`pkg/ha` calls only `ReplicationState`, `Promote` and `Demote` of the
+`common.ReplicatedProvider`.
+
+- It never attaches a volume. After a node restart the state is `down`, and nothing is promoted
+  until your program attaches the volume.
+- It calls `Demote` each time it loses the lease or is stopped while holding it, also when this
+  node was not primary. If that call fails, the error is reported in the same way.
+- The calls must return when their context ends. The controller waits for them.
+
 ## Persistence
 
-None. After a restart, the controller competes for the lease again. If it gets the
+None. After a restart, the controller competes for the lease again. If the last run did not
+release its lease, this node also gets `common.ErrLeaseHeld` until that lease expires. If it gets the
 lease and the node is already primary, it takes the volume over under the rules above.
 If the other node holds the lease, it does **not** demote this node. This node stays
 primary until an operator demotes it.

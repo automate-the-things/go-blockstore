@@ -66,6 +66,9 @@ The controller never attaches, mounts, unmounts or forces.
    the replication state again. If the copy must no longer be used, it withdraws the announcement.
 5. When the lease ends, it first announces that the volume is no longer primary.
    Then it tries once to demote the node, and competes again.
+6. When it is stopped while it holds the lease, it demotes the node first and keeps renewing
+   the lease meanwhile. It releases the lease only if the demotion succeeded. See
+   [Shutdown](engineering.md#shutdown).
 
 ## What the lease does and does not fence
 

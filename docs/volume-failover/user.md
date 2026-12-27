@@ -52,6 +52,8 @@ configuration contains neither.
 2. Stop the service normally. It hands the volume over and releases the lease.
    Allow clearly more than 30 seconds before you force it to stop.
 3. Check that the other node is primary.
+4. If you restarted the node, attach the volume there again. Failover does not do this. See
+   [After a node restarts](../replicated-volumes/user.md#after-a-node-restarts).
 
 ### Estimate the takeover time
 
@@ -73,8 +75,9 @@ faster, but it also gives up sooner when the coordination service is slow.
 3. On the remaining node, run `drbdadm status <volume>`. Its own `disk` must be
    `UpToDate`. If it is not, stop: the copy is incomplete, and promotion is refused.
 4. Promote the remaining node through your program. Do not force it.
-5. Check that the node reports primary, then mount the volume and start the
-   application.
+5. Check that the node reports primary. With the defaults this takes up to 5 seconds, and the
+   node must hold the lease. Then mount the volume and start the application, unless your
+   program does this by itself.
 
 Nobody has tested here whether DRBD accepts this promotion while the other node is
 gone. Try it before you depend on it.
@@ -87,7 +90,9 @@ Then see [When a lost node comes back](../replicated-volumes/user.md#when-a-lost
 | What you see | Cause | What to do |
 |---|---|---|
 | Both nodes stay `campaigning` | The coordination service is unreachable, does not support leases, or does not remove expired ones | Read the error in the status, then check the service |
-| A node is `leading` but not primary | Its copy is not up to date, it cannot reach the other node, or the promotion failed | Read the error in the status and check the replication state. Let a synchronisation finish. If the other node has died, [promote by hand](#recover-when-the-active-node-has-died) |
+| A node is `leading` but not primary | Its copy is not up to date, the volume is not attached (`down`), it cannot reach the other node, or the promotion failed | Read the error in the status and check the replication state. Let a synchronisation finish. Attach a volume that is `down`. If the other node has died, [promote by hand](#recover-when-the-active-node-has-died) |
+| The status says the local copy is primary but not in a state safe to serve | The volume is still primary on this node, but its state is `standalone`, `sync-target`, `inconsistent`, `down` or `unknown` | Stop the application. Check the replication state, then see [Troubleshooting](../replicated-volumes/user.md#troubleshooting) for replicated volumes |
+| The status says insufficient lease remains to promote | The coordination service answers too slowly | Fix the connection to it, or use a longer lease. The node tries again after the next renewal |
 | No takeover after a node failure | Expected. With the other node gone, the remaining copy reports `connecting` and is not promoted | [Promote it by hand](#recover-when-the-active-node-has-died) |
 | The status says the role was not yielded | The volume could not be demoted, usually because it is mounted | Act at once: stop the application, unmount, **and demote the node**. It is not demoted for you. Check whether the other node is primary too |
 | Both nodes are primary | The lease could not stop the old node | Stop the application on both. Decide which copy to keep before you reconnect them |
