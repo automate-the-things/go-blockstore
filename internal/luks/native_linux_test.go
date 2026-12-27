@@ -1619,6 +1619,27 @@ func TestOpenActivatesNothingWhenDeviceMapperDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// The activation checks the name before it looks at anything, so the look before it does too.
+func TestOpenRefusesAnInvalidNameBeforeItLooks(t *testing.T) {
+	device := newFastContainerFile(t)
+	err := openMapping(context.Background(), device, "-bad name", luksTestPassphrase(t), openSteps{
+		activate: func(context.Context, *luks2.Volume, *luks2.Key, string) (*dmcrypt.Mapping, error) {
+			t.Error("the container was activated")
+			return nil, errors.New("the activation failed")
+		},
+		release: (*containerLock).release,
+		status: func(string) (*unix.DmIoctl, error) {
+			t.Error("device-mapper was asked")
+			return nil, unix.EACCES
+		},
+		sysfs: newSysfs(t),
+	})
+	var refusal *dmcrypt.Error
+	if !errors.Is(err, dmcrypt.ErrInvalidName) || !errors.As(err, &refusal) || refusal.Op != "Activate" {
+		t.Errorf("openMapping = %v, want the *dmcrypt.Error of Activate that matches ErrInvalidName", err)
+	}
+}
+
 // go-luks2 rolls a failed activation back by the target's name, and takes a name that
 // is gone for a success. The target can have another name by then, and be live.
 func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
