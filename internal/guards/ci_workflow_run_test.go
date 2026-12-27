@@ -404,13 +404,16 @@ const (
 // ciMountName is the scenario of a mount below the workspace, ciOddName the one where
 // the table escapes the path of the workspace, ciLinesName the one of a newline in it,
 // and ciAboveName the one where the path goes through a symbolic link. ciBesideName is
-// the scenario of mounts that are not below the workspace.
+// the scenario of mounts that are not below the workspace, ciBrokenName the one of a
+// workspace with a newline inside its path and one at the end, which later steps must
+// get whole.
 const (
 	ciMountName  = "a mount below the workspace"
 	ciOddName    = "a mount below a workspace with a space, a tab and a backslash"
 	ciLinesName  = "a mount below a workspace with newlines"
 	ciAboveName  = "a mount below a workspace behind a symbolic link"
 	ciBesideName = "the workspace is a mount, and so is a directory beside it"
+	ciBrokenName = "a workspace with newlines, and no mount below it"
 )
 
 // ciNoTableName is the scenario of a mount table that cannot be read, ciNoMountsName
@@ -492,6 +495,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		mountsFail = `if ! mounts=$(cut -d ' ' -f 5 ` + ciMountTable + `) || [ -z "$mounts" ]; then` + "\n"
 		mountBelow = `if [[ $mounts == *"$below"* ]]; then` + "\n"
 
+		onePath  = `echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"` + "\n" + ciStepIndent + `  echo "$workspace"` + "\n" + ciStepIndent + `  echo "$delimiter"` + "\n"
 		slot     = "slot=$((10#$count))"
 		badCount = `echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"` + "\n" + ciStepIndent + "  exit 1\n"
 	)
@@ -529,6 +533,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
 		{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`},
 		{"a count that is no number is a zero", badCount, "count=0\n", ciCountName, "the step passed"},
+		{"the path for later steps on one line", onePath, `echo "GIT_CONFIG_VALUE_$slot=$workspace"` + "\n", ciBrokenName, `GITHUB_ENV: unexpected line "b\n"`},
 		{"an empty count is no number", "${GIT_CONFIG_COUNT:-0}", "${GIT_CONFIG_COUNT-0}", ciEmptyName, "the step ended with 1"},
 		{"a count with a zero before it is octal", slot, "slot=$((count))", ciPaddedName, "the step ended with 1"},
 	}
@@ -547,9 +552,10 @@ func TestCIWorkflowCheckout(t *testing.T) {
 			mistake{"a checkout in the workspace of another user", "git checkout", "git -c safe.directory= checkout", ciOthersName, "dubious ownership"},
 			mistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=", "GIT_CONFIG_COUNT=", ciOthersName, "dubious ownership"},
 			mistake{"a workspace that later steps do not trust", `"${GITHUB_ENV:?}"`, "/dev/null", ciOthersName, "git status in a later step"},
-			mistake{"every directory is trusted", "workspace=$(pwd -P)", "workspace='*'", ciOthersName, "a later step trusts a repository elsewhere"},
+			mistake{"every directory is trusted", "workspace=$here\n", "workspace='*'\n", ciOthersName, "a later step trusts a repository elsewhere"},
 			mistake{"the count of the settings is not raised", "$((slot + 1))", "$slot", ciSettingsName, "dubious ownership"},
-			mistake{"later steps do not get the count", ciStepIndent + `  echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"` + "\n", "", ciSettingsName, "git status in a later step"})
+			mistake{"later steps do not get the count", ciStepIndent + `  echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"` + "\n", "", ciSettingsName, "git status in a later step"},
+			mistake{"trust in a path without the newline at its end", "workspace=$here\n", "workspace=$(pwd -P)\n", ciBrokenName, "dubious ownership"})
 	}
 	for _, m := range mistakes {
 		t.Run(m.name, func(t *testing.T) {
@@ -638,6 +644,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		eight = append(eight, [2]string{fmt.Sprintf("host.setting%d", len(eight)), "a=b"})
 	}
 	cases = append(cases,
+		ciCheckoutCase{name: ciBrokenName, repo: p.dir, server: server, commit: commit, env: distrust, used: mounted, dir: "a\nb\n", mounts: []string{"."}},
 		ciCheckoutCase{name: ciSettingsName, repo: p.dir, server: server, commit: commit, env: distrust, settings: settings},
 		ciCheckoutCase{name: ciPaddedName, repo: p.dir, server: server, commit: commit, env: distrust, settings: eight, count: "08"},
 		ciCheckoutCase{name: ciEmptyName, repo: p.dir, commit: commit, env: []string{"GIT_CONFIG_COUNT="}},
@@ -1837,21 +1844,73 @@ func ciLive(stream string) []string {
 // ciOutput finds the outputs that the shell of a step writes.
 var ciOutput = regexp.MustCompile(`(?m)echo "([a-z_]+)=[^"]*" >> "\$GITHUB_OUTPUT"$`)
 
-// readCIOutput reads the name=value lines a step wrote to GITHUB_OUTPUT.
+// readCIOutput reads what a step wrote to GITHUB_OUTPUT or GITHUB_ENV, in the two forms
+// that the host takes: name=value on one line, and name<<delimiter with the lines of
+// the value after it, up to one that is the delimiter. Any other line is an error.
 func readCIOutput(file string) map[string]string {
 	content, err := os.ReadFile(file)
 	if err != nil {
 		breakf("%v", err)
 	}
 	values := map[string]string{}
-	for line := range strings.Lines(string(content)) {
-		name, value, found := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
-		if _, twice := values[name]; !found || twice {
+	lines := strings.SplitAfter(string(content), "\n")
+	for len(lines) > 0 && lines[0] != "" {
+		line := lines[0]
+		lines = lines[1:]
+		text := strings.TrimSuffix(line, "\n")
+		name, value, found := strings.Cut(text, "=")
+		// The form of the line is that of the sign that comes first.
+		if before, delimiter, several := strings.Cut(text, "<<"); several && (!found || len(before) < len(name)) {
+			name, found = before, delimiter != ""
+			end := slices.IndexFunc(lines, func(line string) bool { return strings.TrimSuffix(line, "\n") == delimiter })
+			if found && end < 0 {
+				breakf("%s: no line %q ends the value of %s", filepath.Base(file), delimiter, name)
+			}
+			if found {
+				value = strings.TrimSuffix(strings.Join(lines[:end], ""), "\n")
+				lines = lines[end+1:]
+			}
+		}
+		if _, twice := values[name]; !found || name == "" || twice {
 			breakf("%s: unexpected line %q", filepath.Base(file), line)
 		}
 		values[name] = value
 	}
 	return values
+}
+
+// The reader takes what the host takes, or a step could write a file that the host
+// refuses, and no scenario would show it.
+func TestCIOutputForms(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "GITHUB_ENV")
+	read := func(content string) (values map[string]string, err error) {
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err = catchWiring(func() { values = readCIOutput(file) })
+		return values, err
+	}
+	for content, want := range map[string]map[string]string{
+		"":                             {},
+		"a=b\n":                        {"a": "b"},
+		"a=b":                          {"a": "b"},
+		"a=\n":                         {"a": ""},
+		"a=b<<c\nd=e=f\n":              {"a": "b<<c", "d": "e=f"},
+		"a<<END\nb\nEND\nc=d\n":        {"a": "b", "c": "d"},
+		"a<<END\n\nb=c\nEND \n\nEND\n": {"a": "\nb=c\nEND \n"},
+		"a<<E=D\nb\nE=D":               {"a": "b"},
+		"a<<END\nEND\n":                {"a": ""},
+	} {
+		if got, err := read(content); err != nil || !maps.Equal(got, want) {
+			t.Errorf("%q: %q, %v, want %q", content, got, err, want)
+		}
+	}
+	for _, content := range []string{"a\n", "\n", "a=b\n\n", "=b\n", "<<END\nb\nEND\n", "a<<\nb\n\n", "a<<END\nb\n", "a<<END\nb\nEND\nc\n", "a=b\na=c\n"} {
+		if got, err := read(content); err == nil {
+			t.Errorf("%q is taken for %q", content, got)
+		}
+	}
 }
 
 // ciCleanEnv is an environment that no git configuration of the machine, and no
