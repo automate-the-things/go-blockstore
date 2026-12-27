@@ -1963,7 +1963,7 @@ func (p *Provider) Demote(ctx context.Context, volID string) error {
 
 	if err := p.drbdadm(ctx, "secondary", meta.Name); err != nil {
 		// The mapping is not re-opened; the next Promote opens one.
-		return fmt.Errorf("demoting volume %q: %w", meta.Name, err)
+		return &VolumeError{Op: opDemote, Volume: meta.Name, Err: err}
 	}
 	return nil
 }
