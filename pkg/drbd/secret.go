@@ -131,7 +131,7 @@ func validateSharedSecret(secret []byte) error {
 	return nil
 }
 
-// trimSecretFileNewline removes one trailing newline only.
+// trimSecretFileNewline removes one trailing LF, then one trailing CR, so a CR is removed with or without an LF after it.
 func trimSecretFileNewline(b []byte) []byte {
 	b = trimSuffixByte(b, '\n')
 	return trimSuffixByte(b, '\r')
@@ -173,9 +173,9 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 	return errors.Join(borrowErr, enc.Destroy())
 }
 
-// errNoSecretProvider marks a provider configured without a way to obtain a
-// shared secret. It is internal: callers see it wrapped by the check in
-// Provision, which explains what to set.
+// errNoSecretProvider is a defensive guard in writeSharedSecret. New refuses a
+// provider without a secret source unless unauthenticated peers are allowed, and
+// writeResourceFile then writes no secret, so callers do not see this error.
 var errNoSecretProvider = errors.New("no replication secret provider is configured")
 
 // sharedSecretHash is the peer-authentication HMAC: SHA-256, FIPS-approved, not configurable.
