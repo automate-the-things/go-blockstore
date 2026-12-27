@@ -31,8 +31,8 @@ import (
 )
 
 // enclavePackage is where the locked-memory primitive lives. Rule 1 is stated
-// against ITS ByteAccess and no other type, which is the whole reason this
-// scanner resolves types rather than matching names.
+// against ITS ByteAccess and what forwards to it, not against a method's name,
+// which is the whole reason this scanner resolves types.
 const enclavePackage = "github.com/jeremyhahn/go-enclave"
 
 // enclaveType is the type whose methods rule 1 is about: go-enclave's
@@ -83,8 +83,8 @@ var materialCarriers = map[string]struct{}{
 	"material": {},
 }
 
-// borrowWindow names one function that is allowed to call
-// ByteAccess.WithBytes, and says why.
+// borrowWindow names one function that is allowed to borrow: to call
+// ByteAccess.WithBytes or a method that forwards to it. It says why.
 type borrowWindow struct {
 	// Dir is the package directory relative to the tree root.
 	Dir string
@@ -154,11 +154,17 @@ var custodyBuildConfigs = []struct {
 //  1. Every borrow in a named place. ByteAccess.WithBytes may be called only
 //     from the functions in borrowWindows; anything else is a finding, and
 //     (*Manager).withKey in particular is not in the table, so the passphrase
-//     is not read out where it is lent. The tree has five sites today and the
-//     table says what each one does: the providers fill and clone enclaves with
-//     the method, internal/luks.lentKey forwards go-luks2's borrow without
-//     seeing the bytes, and pkg/drbd's replication secret has its own read-out
-//     window. The anchor is FileKeyProvider: if the tree borrows from enclaves
+//     is not read out where it is lent. A WithBytes that reaches the same bytes
+//     through another type is the same borrow: that of a type which implements
+//     or embeds ByteAccess, such as internal/luks.lentKey, and that of an
+//     interface a ByteAccess can be assigned to. Taking the method as a value
+//     counts as calling it. Handing such a value to go-luks2 does not, as no
+//     method is selected here. The tree has six sites in five functions today,
+//     and the table says what each function does: the providers fill and clone
+//     enclaves with the method (the clone borrows from both), lentKey forwards
+//     go-luks2's borrow without seeing the bytes, and pkg/drbd's replication
+//     secret has its own read-out window. Nothing calls lentKey's own WithBytes
+//     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
 //     after the window it is anchored on was removed would be passing
@@ -333,7 +339,8 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 			if dir == "." {
 				pkgPath = modulePath
 			}
-			if _, err := typeCheck.Check(pkgPath, fset, parsed, info); err != nil || len(typeErrors) > 0 {
+			checked, checkErr := typeCheck.Check(pkgPath, fset, parsed, info)
+			if checkErr != nil || len(typeErrors) > 0 {
 				return Result{}, evidence, fmt.Errorf("custody: %s does not type-check under GOOS=%s tags=%v, so its key material cannot be followed: %w",
 					dir, config.GOOS, config.Tags, errors.Join(typeErrors...))
 			}
@@ -343,6 +350,7 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 				dir:      dir,
 				fset:     fset,
 				info:     info,
+				enclave:  byteAccessSeenBy(checked),
 				anchor:   &anchor,
 				evidence: &evidence,
 			}
@@ -459,10 +467,12 @@ func sortFindings(findings []Finding) {
 
 // custodyPackage scans one type-checked package under one configuration.
 type custodyPackage struct {
-	root     string
-	dir      string
-	fset     *token.FileSet
-	info     *types.Info
+	root string
+	dir  string
+	fset *token.FileSet
+	info *types.Info
+	// enclave is enclave.ByteAccess, or nil when the package cannot reach it.
+	enclave  types.Type
 	anchor   *custodyAnchor
 	evidence *custodyEvidence
 }
@@ -478,6 +488,11 @@ func (p custodyPackage) file(file *ast.File) []Finding {
 			findings = append(findings, p.funcDecl(rel, decl)...)
 		case *ast.GenDecl:
 			findings = append(findings, p.genDecl(rel, decl)...)
+			for _, spec := range decl.Specs {
+				if value, ok := spec.(*ast.ValueSpec); ok {
+					findings = append(findings, p.methodUses(rel, value, value.Names[0].Name)...)
+				}
+			}
 		}
 	}
 	return findings
@@ -515,27 +530,7 @@ func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 		return findings
 	}
 
-	// Rules 1 and 2 on every selection in the body, and rule 1's bookkeeping.
-	ast.Inspect(decl.Body, func(node ast.Node) bool {
-		sel, ok := node.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		selection, ok := p.info.Selections[sel]
-		if !ok || selection.Kind() == types.FieldVal {
-			return true
-		}
-		fn, ok := selection.Obj().(*types.Func)
-		if !ok {
-			return true
-		}
-		recv := receiverNamed(fn)
-		if recv == nil {
-			return true
-		}
-		findings = append(findings, p.methodUse(rel, sel, fn, recv, name)...)
-		return true
-	})
+	findings = append(findings, p.methodUses(rel, decl.Body, name)...)
 
 	// Rule 4 on the declaration and every closure inside it.
 	findings = append(findings, p.borrowedKeys(rel, decl.Type, decl.Body)...)
@@ -548,8 +543,37 @@ func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 	return findings
 }
 
+// methodUses applies rules 1 and 2 to every method selected in a function's body,
+// or in a declaration outside one, and does rule 1's bookkeeping.
+func (p custodyPackage) methodUses(rel string, within ast.Node, enclosing string) []Finding {
+	var findings []Finding
+	ast.Inspect(within, func(node ast.Node) bool {
+		sel, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		selection, ok := p.info.Selections[sel]
+		if !ok || selection.Kind() == types.FieldVal {
+			return true
+		}
+		if fn, ok := selection.Obj().(*types.Func); ok {
+			findings = append(findings, p.methodUse(rel, sel, fn, enclosing)...)
+		}
+		return true
+	})
+	return findings
+}
+
 // methodUse applies rules 1 and 2 to one method selection, called or not.
-func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, fn *types.Func, recv *types.Named, enclosing string) []Finding {
+func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, fn *types.Func, enclosing string) []Finding {
+	if p.borrows(fn) {
+		return p.borrow(rel, sel, fn, enclosing)
+	}
+
+	recv := receiverNamed(fn)
+	if recv == nil {
+		return nil
+	}
 	recvPkg := ""
 	if recv.Obj().Pkg() != nil {
 		recvPkg = recv.Obj().Pkg().Path()
@@ -557,30 +581,86 @@ func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, fn *types.F
 	method := fn.Name()
 	line := p.line(sel.Sel.Pos())
 
-	switch {
-	case recvPkg == enclavePackage && recv.Obj().Name() == enclaveType:
-		if method != borrowMethod {
-			return nil
-		}
-		return p.borrow(rel, sel, enclosing)
+	if !strings.HasSuffix(recvPkg, "/"+luksDir) || recv.Obj().Name() != backendType {
+		return nil
+	}
+	if _, keyTaking := keyTakingMethods[method]; !keyTaking || p.dir == luksDir {
+		return nil
+	}
+	return []Finding{{
+		File: rel, Line: line,
+		Message: fmt.Sprintf("this calls luks.%s.%s, which takes the passphrase enclave, from outside %s. Only the code that owns the enclave's lifetime may hand it over: "+
+			"call the corresponding luks.Manager method instead, and let it take a fresh enclave from the KeyProvider and destroy it for you.",
+			backendType, method, luksDir),
+	}}
+}
 
-	case strings.HasSuffix(recvPkg, "/"+luksDir) && recv.Obj().Name() == backendType:
-		if _, keyTaking := keyTakingMethods[method]; !keyTaking || p.dir == luksDir {
+// borrows reports whether a method exposes an enclave's contents: ByteAccess's own
+// WithBytes, or one that can forward to it. It looks at the type that declares the
+// method, so a type that only gets it by embedding is covered as well.
+func (p custodyPackage) borrows(fn *types.Func) bool {
+	if fn.Name() != borrowMethod || p.enclave == nil {
+		return false
+	}
+	recv := fn.Signature().Recv()
+	if recv == nil {
+		return false
+	}
+	declaring := recv.Type()
+	if ptr, ok := declaring.(*types.Pointer); ok {
+		declaring = ptr.Elem()
+	}
+
+	if p.isEnclave(declaring) {
+		return true
+	}
+	switch t := declaring.Underlying().(type) {
+	case *types.Interface:
+		return types.AssignableTo(p.enclave, declaring)
+	case *types.Struct:
+		// Its WithBytes can have another signature, and then it is no ByteAccess.
+		for field := range t.Fields() {
+			if field.Embedded() && p.isEnclave(field.Type()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isEnclave reports whether t, or a pointer to it, implements enclave.ByteAccess.
+func (p custodyPackage) isEnclave(t types.Type) bool {
+	access, ok := p.enclave.Underlying().(*types.Interface)
+	return ok && (types.Implements(t, access) || types.Implements(types.NewPointer(t), access))
+}
+
+// byteAccessSeenBy finds enclave.ByteAccess among everything pkg imports, directly or
+// not: a package can use a wrapper without importing go-enclave itself. It returns nil
+// when there is none, and then no value in pkg can be one.
+func byteAccessSeenBy(pkg *types.Package) types.Type {
+	visited := map[*types.Package]struct{}{}
+	pending := []*types.Package{pkg}
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if _, seen := visited[next]; seen {
+			continue
+		}
+		visited[next] = struct{}{}
+		if next.Path() == enclavePackage {
+			if access := next.Scope().Lookup(enclaveType); access != nil {
+				return access.Type()
+			}
 			return nil
 		}
-		return []Finding{{
-			File: rel, Line: line,
-			Message: fmt.Sprintf("this calls luks.%s.%s, which takes the passphrase enclave, from outside %s. Only the code that owns the enclave's lifetime may hand it over: "+
-				"call the corresponding luks.Manager method instead, and let it take a fresh enclave from the KeyProvider and destroy it for you.",
-				backendType, method, luksDir),
-		}}
+		pending = append(pending, next.Imports()...)
 	}
 	return nil
 }
 
 // borrow records one WithBytes site and reports it if it is outside every
 // named window.
-func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, enclosing string) []Finding {
+func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, fn *types.Func, enclosing string) []Finding {
 	site := fmt.Sprintf("%s:%d:%d", rel, p.line(sel.Sel.Pos()), p.fset.Position(sel.Sel.Pos()).Column)
 	if p.anchor.seen == nil {
 		p.anchor.seen = map[string]struct{}{}
@@ -606,11 +686,15 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, enclosing stri
 	for _, window := range borrowWindows {
 		allowed = append(allowed, window.Dir+"."+window.Func)
 	}
+	method := enclaveType + "." + borrowMethod
+	if recv := receiverNamed(fn); recv == nil || recv.Obj().Name() != enclaveType {
+		method = fn.FullName() + ", which can forward to " + method + ","
+	}
 	return []Finding{{
 		File: rel, Line: p.line(sel.Sel.Pos()),
-		Message: fmt.Sprintf("%s.%s is called from %s.%s, which is not a borrow window. Key material becomes bytes only inside the functions named in internal/guards/custody.go (%s); "+
+		Message: fmt.Sprintf("%s is called from %s.%s, which is not a borrow window. Key material becomes bytes only inside the functions named in internal/guards/custody.go (%s); "+
 			"route the operation through luks.Manager, which borrows for you — or, if this really is a new place the model must expose bytes, add it to borrowWindows with its reason.",
-			enclaveType, borrowMethod, p.dir, enclosing, strings.Join(allowed, ", ")),
+			method, p.dir, enclosing, strings.Join(allowed, ", ")),
 	}}
 }
 

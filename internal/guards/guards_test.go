@@ -89,6 +89,16 @@ var plantedViolations = map[string][]Finding{
 		// in internal/luks itself but not in one of its providers.
 		{File: "pkg/other/custody_fixture.go", Line: 27}, // enc.WithBytes from pkg/other
 		{File: "internal/luks/manager.go", Line: 47},     // enc.WithBytes from (*Manager).peek
+		// Rule 1 through a method that forwards the borrow.
+		{File: "internal/luks/manager.go", Line: 86},      // lentKey{enc}.WithBytes, called
+		{File: "internal/luks/manager.go", Line: 90},      // the method value
+		{File: "internal/luks/manager.go", Line: 95},      // the method expression
+		{File: "internal/luks/manager.go", Line: 99},      // through a type that embeds lentKey
+		{File: "internal/luks/manager.go", Line: 102},     // in a package-level variable
+		{File: "pkg/other/custody_fixture.go", Line: 116}, // a forwarding method's own borrow, in no window
+		{File: "pkg/other/custody_fixture.go", Line: 120}, // (*relay).WithBytes, declared on a pointer
+		{File: "pkg/other/custody_fixture.go", Line: 129}, // through a narrower interface
+		{File: "pkg/other/custody_fixture.go", Line: 139}, // a wrapper whose WithBytes has another signature
 		// Rule 2: each key-taking Backend method, called from outside internal/luks.
 		{File: "pkg/other/custody_fixture.go", Line: 33}, // b.Format
 		{File: "pkg/other/custody_fixture.go", Line: 36}, // b.Open
