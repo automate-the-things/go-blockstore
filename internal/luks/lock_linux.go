@@ -29,6 +29,13 @@ import (
 
 // cryptsetupLockDir is where cryptsetup, and go-luks2 after it, keeps one lock
 // file per block device.
+//
+// A lock excludes only programs that open the same directory. A storage component
+// in a container therefore needs the host's own, mounted read-write, and it has to
+// exist on the host before the container starts. Without that mount openLockDir
+// creates a private one, and nothing outside the container is kept from writing the
+// header. It cannot be refused here: a private directory and one on a host that has
+// not run cryptsetup yet look the same.
 const cryptsetupLockDir = "/run/cryptsetup"
 
 // lockWait bounds the wait for both locks together. It is go-luks2's own bound.
