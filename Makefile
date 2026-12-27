@@ -356,9 +356,6 @@ integration-clean-local:
 # drift from what this module declares.
 GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
 
-# The name `make test-container` gives the image it builds.
-TEST_IMAGE := $(PROJECT_NAME)-test:go$(GO_VERSION)
-
 .PHONY: test-container
 ## test-container: Run the unit suite inside a container, where CI runs it
 # NOT redundant with `make test`, and this target exists because the difference
@@ -382,16 +379,27 @@ TEST_IMAGE := $(PROJECT_NAME)-test:go$(GO_VERSION)
 # there nothing is fetched: GOPROXY is off, and the module cache and the source
 # are mounted read-only. The build reads its Dockerfile from stdin, so nothing
 # of the checkout is sent to it.
+#
+# The tests run in the image that this very build made: it writes the ID of the
+# image to a file, and `docker run` takes that ID. The image has no tag, because
+# another checkout with the same Go version would build to the same one, and could
+# move it between the two steps. One shell runs both, so that its trap removes the
+# file whether the build and the tests pass, fail or are interrupted.
 test-container:
-	@echo "$(CYAN)$(BOLD)→ Building the image of the container suite...$(RESET)"
-	docker build --build-arg GO_VERSION=$(GO_VERSION) -t $(TEST_IMAGE) - < scripts/test-container.Dockerfile
-	@echo "$(CYAN)$(BOLD)→ Running the unit suite inside a container...$(RESET)"
+	@set -eu; \
+	dir=$$(mktemp -d); \
+	trap 'rm -rf -- "$${dir:?}"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	echo "$(CYAN)$(BOLD)→ Building the image of the container suite...$(RESET)"; \
+	docker build --build-arg GO_VERSION=$(GO_VERSION) --iidfile "$$dir/image" - < scripts/test-container.Dockerfile; \
+	image=$$(cat "$$dir/image"); \
+	echo "$(CYAN)$(BOLD)→ Running the unit suite in $${image:?}...$(RESET)"; \
 	docker run --rm \
 		-v "$(CURDIR):/src:ro" -v "$$(go env GOMODCACHE):/gomod:ro" \
 		-w /src --user 0 \
 		-e GOFLAGS=-mod=mod -e GOPATH=/tmp/gopath -e GOMODCACHE=/gomod \
 		-e GOPROXY=off -e GOCACHE=/tmp/gocache \
-		$(TEST_IMAGE) go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
+		"$$image" go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
 	@echo "$(GREEN)✓ Container suite complete$(RESET)"
 
 .PHONY: integration-test-cryptsetup
