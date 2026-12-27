@@ -348,6 +348,9 @@ func TestCIWorkflowGuardsNames(t *testing.T) {
 // ciUsedName is the scenario of a workspace with the files of an older run.
 const ciUsedName = "a workspace used before"
 
+// ciStuckName is the scenario of a file that cannot be removed.
+const ciStuckName = "find names files with a command and fails"
+
 // ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
 type ciCheckoutCase struct {
 	name   string
@@ -356,6 +359,9 @@ type ciCheckoutCase struct {
 	commit string // the commit that the host starts the run for
 
 	used func(workspace *ciRepo) // leaves there what an older run left
+	env  []string                // more environment
+
+	fails string // the step must fail, and its log hold this; empty for a step that must pass
 }
 
 // The step that lint, build, security and test begin with, against repositories on
@@ -388,6 +394,8 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	for _, m := range []struct{ name, old, broken, scenario, says string }{
 		{"the old files stay", " -delete\n", "\n", ciUsedName, "the files that differ from the commit"},
 		{"the old settings stay", " -delete\n", "\n", ciUsedName, "the repository has the setting"},
+		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
+		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
 	} {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -424,6 +432,9 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 				workspace.t.Fatal(err)
 			}
 		}},
+		// A stand-in, because root can remove every file.
+		{name: ciStuckName, repo: p.dir, commit: commit, fails: strings.TrimSpace(ciPrinted), env: []string{"SAYS=" + ciPrinted,
+			`BASH_FUNC_find%%=() { builtin printf '%s' "$SAYS"; builtin printf '%s' "$SAYS" >&2; return 1; }`}},
 	}
 }
 
@@ -458,6 +469,7 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			"github.token":      ciSecret,
 		}
 		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir)
+		env = append(env, c.env...)
 		for name, value := range ciCheckoutEnv {
 			env = append(env, name+"="+ciInterpolate(value, context))
 		}
@@ -481,10 +493,15 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			wrongf("files that hold %q: %q, %w", text, held, err)
 		}
 	}
-	if status != 0 {
-		wrongf("the step ended with %d", status)
-	} else {
+	switch {
+	case c.fails == "" && status != 0:
+		wrongf("the step ended with %d, want 0", status)
+	case c.fails == "":
 		wrong = append(wrong, checkCIWorkspace(workspace, c.commit)...)
+	case status == 0:
+		wrongf("the step passed, and it must fail")
+	case !strings.Contains(stdout+stderr, c.fails):
+		wrongf("the step failed without a word of %q", c.fails)
 	}
 	if len(wrong) > 0 {
 		wrongf("the step printed:\n%s%s", stdout, stderr)
@@ -506,8 +523,8 @@ func checkCIWorkspace(workspace *ciRepo, commit string) []error {
 	ask("the branch of HEAD", "HEAD", "rev-parse", "--abbrev-ref", "HEAD")
 	ask("the files that differ from the commit", "", "status", "--porcelain", "--ignored")
 	// Git says nothing of an empty directory.
-	if _, err := os.Lstat(filepath.Join(workspace.dir, "read-only")); !errors.Is(err, fs.ErrNotExist) {
-		wrong = append(wrong, fmt.Errorf("the read-only directory of an older run: %w, want none", err))
+	if _, err := os.Lstat(filepath.Join(workspace.dir, "read-only")); err == nil {
+		wrong = append(wrong, errors.New("the read-only directory of an older run is there"))
 	}
 	ask("the branches and tags", "", "for-each-ref")
 	ask("the remotes", "", "remote")
