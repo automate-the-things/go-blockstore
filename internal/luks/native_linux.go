@@ -64,6 +64,45 @@ var errNilKey = errors.New("luks: no key enclave was given")
 var errIntegrity = fmt.Errorf("the LUKS container uses dm-integrity, which this library does not support: %w",
 	luks2.ErrUnsupported)
 
+// lentKey is the caller's key as go-luks2 gets it, which is only ever through one:
+// go-luks2 completes a *luks2.Error it returns with its own operation and path, in
+// place, and one the key returned is the caller's. The caller can return it to
+// another operation at this moment, or again once the path is a closed descriptor.
+//
+// Everything else is the caller's key itself. go-luks2 asks a key for its Backend
+// and for WithBytes, and for no optional capability, which this would hide.
+type lentKey struct{ enclave.ByteAccess }
+
+// WithBytes gives go-luks2 a copy of a *luks2.Error to complete. Only the outermost
+// error is ever completed, so any other is passed on, whatever it wraps.
+func (k lentKey) WithBytes(fn func([]byte) error) error {
+	err := k.ByteAccess.WithBytes(fn)
+	original, ok := err.(*luks2.Error) //nolint:errorlint // see above
+	if !ok || original == nil {
+		return err
+	}
+	lent := *original
+	lent.Err = &lentCauseError{original}
+	return &lent
+}
+
+// lentCauseError is the cause of a copy of original: original's own cause, which also
+// matches original itself, so that errors.Is finds it under the copy.
+type lentCauseError struct{ original *luks2.Error }
+
+func (e *lentCauseError) Error() string {
+	if e.original.Err == nil {
+		return "" // a *luks2.Error leaves an empty part out of its message
+	}
+	return e.original.Err.Error()
+}
+
+func (e *lentCauseError) Unwrap() error { return e.original.Err }
+
+func (e *lentCauseError) Is(target error) bool {
+	return target == error(e.original) //nolint:errorlint // errors.Is calls this for each error of the tree
+}
+
 // Ensure the backend satisfies the seam at compile time.
 var _ Backend = Native{}
 
@@ -83,7 +122,7 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 		return errNilKey
 	}
 	return withVolume(ctx, device, readWrite, func(v *luks2.Volume) error {
-		return v.Format(ctx, key, luks2.FormatParams{
+		return v.Format(ctx, lentKey{key}, luks2.FormatParams{
 			Cipher:     cipher + "-" + cipherMode,
 			KeySize:    keySizeBits,
 			Hash:       hashFunc,
@@ -148,7 +187,7 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 	}
 	mapped := false
 	err := withLockedVolume(ctx, device, readWrite, steps.release, func(v *luks2.Volume) error {
-		volumeKey, err := v.Unlock(ctx, key)
+		volumeKey, err := v.Unlock(ctx, lentKey{key})
 		if err != nil {
 			return err
 		}
@@ -385,7 +424,7 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 		return errNilKey
 	}
 	return withCheckedVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
-		volumeKey, err := v.Unlock(ctx, key)
+		volumeKey, err := v.Unlock(ctx, lentKey{key})
 		if err != nil {
 			return err
 		}

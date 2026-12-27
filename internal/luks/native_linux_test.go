@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -775,6 +776,94 @@ func TestNativeLeavesTheKeysErrorAlone(t *testing.T) {
 		}
 		requireDevice(t, err, cached, first)
 	})
+}
+
+// TestNativeNeverWritesTheKeysError: go-luks2 completes a *luks2.Error it returns
+// with its own operation and path, in place. The key's error is not this package's
+// to have completed: operations that fail with it at the same time would race, and
+// the next one would name the last one's closed descriptor.
+func TestNativeNeverWritesTheKeysError(t *testing.T) {
+	refusal := luks2.Error{Kind: luks2.ErrInvalidCredential, Detail: "the card was removed", Err: unix.EIO}
+	named := refusal
+	named.Op, named.Path = "Card.Read", "/dev/card0"
+	bare := luks2.Error{Kind: luks2.ErrInvalidCredential}
+
+	device := newFastContainerFile(t)
+	blank := filepath.Join(filepath.Dir(device), "blank.img")
+	if err := errors.Join(os.WriteFile(blank, nil, 0o600), os.Truncate(blank, 32<<20)); err != nil {
+		t.Fatalf("creating the file to format: %v", err)
+	}
+	for name, cached := range map[string]*luks2.Error{
+		"without a path":  &refusal,
+		"with a path":     &named, // its package is still unset
+		"without a cause": &bare,
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := *cached
+			var atOnce sync.WaitGroup
+			results := map[string]chan error{}
+			devices := map[string]string{}
+			run := func(name, device string, op func(context.Context, enclave.ByteAccess) error) {
+				atOnce.Add(1)
+				arrive := sync.OnceFunc(atOnce.Done)
+				key := meetingKey{luksTestPassphrase(t), cached, func() {
+					arrive()
+					atOnce.Wait()
+				}}
+				result := make(chan error, 1)
+				results[name], devices[name] = result, device
+				t.Cleanup(arrive)
+				go func() {
+					defer arrive() // when it fails before it asks for the key
+					result <- op(context.Background(), key)
+				}()
+			}
+			atOnce.Add(1) // until every operation has been counted
+			for name, op := range keyOperations(device) {
+				run(name, device, op)
+			}
+			run("Format", blank, func(ctx context.Context, key enclave.ByteAccess) error {
+				return (Native{}).Format(ctx, blank, key)
+			})
+			atOnce.Done()
+
+			for name, result := range results {
+				err := <-result
+				for _, want := range []error{cached, before.Kind, before.Err} {
+					if want != nil && !errors.Is(err, want) {
+						t.Errorf("%s = %v, want it to match %v", name, err, want)
+					}
+				}
+				path := before.Path
+				if path == "" {
+					path = devices[name]
+				}
+				var got *luks2.Error
+				if !errors.As(err, &got) || !errors.Is(got.Kind, before.Kind) || got.Detail != before.Detail || got.Path != path {
+					t.Errorf("%s = %v with the *luks2.Error %+v, want the key's, for %s", name, err, got, path)
+				}
+				if strings.Contains(err.Error(), "/proc/") {
+					t.Errorf("%s = %v, want no descriptor in it", name, err)
+				}
+			}
+			if *cached != before {
+				t.Errorf("the key's error is now %+v, want %+v", *cached, before)
+			}
+		})
+	}
+}
+
+// meetingKey returns err when its contents are about to be used, once meet has
+// returned.
+type meetingKey struct {
+	enclave.ByteAccess
+	err  error
+	meet func()
+}
+
+func (k meetingKey) WithBytes(func([]byte) error) error {
+	k.meet()
+	return k.err
 }
 
 // panickingKey panics when its contents are about to be used.
