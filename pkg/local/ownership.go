@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 
@@ -78,12 +77,11 @@ func (l lvInfo) mappingOwner() (owner mappingOwner, recorded bool, err error) {
 		node, boot, ok := strings.Cut(raw, unlockedByTagSeparator)
 		// Both halves must be exactly what this code writes.
 		if !ok || !tagSafe(node) || !tagSafe(boot) {
-			return mappingOwner{}, true, fmt.Errorf("%w: %q", errUnreadableOwnerTag, found[0])
+			return mappingOwner{}, true, &TagError{Tags: found, Err: errUnreadableOwnerTag}
 		}
 		return mappingOwner{Node: node, Boot: boot}, true, nil
 	default:
-		return mappingOwner{}, true, fmt.Errorf("%w: the volume carries %d of them: %s",
-			errUnreadableOwnerTag, len(found), strings.Join(found, ", "))
+		return mappingOwner{}, true, &TagError{Tags: found, Reason: "of them", Err: errUnreadableOwnerTag}
 	}
 }
 
@@ -99,11 +97,11 @@ const bootIDPath = "/proc/sys/kernel/random/boot_id"
 func readBootID() (string, error) {
 	raw, err := os.ReadFile(bootIDPath)
 	if err != nil {
-		return "", fmt.Errorf("go-blockstore/local: reading %s: %w", bootIDPath, err)
+		return "", &LVMError{Op: opRead, Ref: bootIDPath, Err: err}
 	}
 	id := strings.TrimSpace(string(raw))
 	if !tagSafe(id) {
-		return "", fmt.Errorf("go-blockstore/local: %s holds %q, which cannot be recorded", bootIDPath, id)
+		return "", &TagValueError{Source: bootIDPath, Value: id}
 	}
 	return id, nil
 }
@@ -116,8 +114,7 @@ func (p *Provider) owner() (mappingOwner, error) {
 	}
 	node := string(p.nodeID)
 	if !tagSafe(node) {
-		return mappingOwner{}, fmt.Errorf("%w: node ID %q cannot be recorded on a volume, so a mapping made here could not be attributed to it",
-			common.ErrInvalidArgument, node)
+		return mappingOwner{}, &TagValueError{Source: "node ID", Value: node, Err: common.ErrInvalidArgument}
 	}
 	return mappingOwner{Node: node, Boot: boot}, nil
 }
