@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -390,6 +391,16 @@ const (
 	ciOthers     = "GIT_TEST_ASSUME_DIFFERENT_OWNER=1"
 )
 
+// ciSettingsName is the scenario of a host that gives git settings by the environment,
+// ciPaddedName the one of a count with a zero before it, ciEmptyName the one of an empty
+// count, and ciCountName the one of a count that is no number.
+const (
+	ciSettingsName = "the host gives two settings by the environment"
+	ciPaddedName   = "the host gives eight settings, and a count of 08"
+	ciEmptyName    = "the host gives an empty count of settings"
+	ciCountName    = "the host gives a count of settings that is no number"
+)
+
 // ciMountName is the scenario of a mount below the workspace, ciOddName the one where
 // the table escapes the path of the workspace, ciLinesName the one of a newline in it,
 // and ciAboveName the one where the path goes through a symbolic link. ciBesideName is
@@ -434,6 +445,9 @@ type ciCheckoutCase struct {
 	used func(workspace *ciRepo) // leaves there what an older run left
 	env  []string                // more environment
 
+	settings [][2]string // settings for git that the host gives by the environment: name and value
+	count    string      // their count as the host writes it; empty for the plain number
+
 	fetches int // how many the step must make, and all but the last fail; 0 where nobody counts them
 
 	fails string // the step must fail, and its log hold this; empty for a step that must pass
@@ -477,6 +491,9 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		mountsRead = "here=$(pwd -P && echo .)\n"
 		mountsFail = `if ! mounts=$(cut -d ' ' -f 5 ` + ciMountTable + `) || [ -z "$mounts" ]; then` + "\n"
 		mountBelow = `if [[ $mounts == *"$below"* ]]; then` + "\n"
+
+		slot     = "slot=$((10#$count))"
+		badCount = `echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"` + "\n" + ciStepIndent + "  exit 1\n"
 	)
 	// Each mistake names the scenario that must fail for it, and what that one must
 	// say: a scenario that fails for another reason shows nothing.
@@ -510,6 +527,10 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"a fetch that fails without a word", failedFetch, ":", ciRetryName, "the log has no line"},
 		{"a fetch that fails prints the token", failedFetch, failedFetch + `; echo "$TOKEN"`, ciRetryName, "the log holds the token"},
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
+		{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`},
+		{"a count that is no number is a zero", badCount, "count=0\n", ciCountName, "the step passed"},
+		{"an empty count is no number", "${GIT_CONFIG_COUNT:-0}", "${GIT_CONFIG_COUNT-0}", ciEmptyName, "the step ended with 1"},
+		{"a count with a zero before it is octal", slot, "slot=$((count))", ciPaddedName, "the step ended with 1"},
 	}
 	has := func(scenario string) bool {
 		return slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == scenario })
@@ -524,9 +545,11 @@ func TestCIWorkflowCheckout(t *testing.T) {
 			// An empty value takes back what was trusted before it.
 			mistake{"a fetch in the workspace of another user", "git -c credential.helper=", "git -c safe.directory= -c credential.helper=", ciOthersName, "dubious ownership"},
 			mistake{"a checkout in the workspace of another user", "git checkout", "git -c safe.directory= checkout", ciOthersName, "dubious ownership"},
-			mistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=1 ", "GIT_CONFIG_COUNT=1; export ", ciOthersName, "dubious ownership"},
+			mistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=", "GIT_CONFIG_COUNT=", ciOthersName, "dubious ownership"},
 			mistake{"a workspace that later steps do not trust", `"${GITHUB_ENV:?}"`, "/dev/null", ciOthersName, "git status in a later step"},
-			mistake{"every directory is trusted", "$(pwd -P)", "'*'", ciOthersName, "a later step trusts a repository elsewhere"})
+			mistake{"every directory is trusted", "workspace=$(pwd -P)", "workspace='*'", ciOthersName, "a later step trusts a repository elsewhere"},
+			mistake{"the count of the settings is not raised", "$((slot + 1))", "$slot", ciSettingsName, "dubious ownership"},
+			mistake{"later steps do not get the count", ciStepIndent + `  echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"` + "\n", "", ciSettingsName, "git status in a later step"})
 	}
 	for _, m := range mistakes {
 		t.Run(m.name, func(t *testing.T) {
@@ -586,6 +609,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		{name: ciHalfFetch, repo: p.dir, commit: commit, fetches: 3, fails: "the connection broke", env: []string{ciFetches, "FAILING=9"}},
 	}
 	server := ciPrivate(t, p.dir)
+	var distrust []string // the environment of a workspace of another user
 	// From the private repository where there is one: each try asks for the token.
 	cases = append(cases, ciCheckoutCase{name: ciRetryName, repo: p.dir, server: server, commit: commit, fetches: 3,
 		env: []string{ciFetches, "FAILING=2", ciStoring(t)}})
@@ -598,8 +622,26 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		// Over HTTP, because git would refuse a repository in a directory too.
 		if refusesOthers(t, r) {
 			cases = append(cases, ciCheckoutCase{name: ciOthersName, repo: p.dir, server: server, commit: commit, env: []string{ciOthers}})
+			distrust = append(distrust, ciOthers)
+		} else {
+			server = ""
 		}
 	}
+	// In the workspace of another user where there can be one: git works there for the
+	// setting that the step adds, and for no other.
+	settings := [][2]string{
+		{"http.sslCAInfo", "/host/ca file.pem"},
+		{"url.https://mirror.invalid/.insteadOf", "https://private.invalid/"},
+	}
+	eight := slices.Clone(settings)
+	for len(eight) < 8 {
+		eight = append(eight, [2]string{fmt.Sprintf("host.setting%d", len(eight)), "a=b"})
+	}
+	cases = append(cases,
+		ciCheckoutCase{name: ciSettingsName, repo: p.dir, server: server, commit: commit, env: distrust, settings: settings},
+		ciCheckoutCase{name: ciPaddedName, repo: p.dir, server: server, commit: commit, env: distrust, settings: eight, count: "08"},
+		ciCheckoutCase{name: ciEmptyName, repo: p.dir, commit: commit, env: []string{"GIT_CONFIG_COUNT="}},
+		ciCheckoutCase{name: ciCountName, repo: p.dir, commit: commit, settings: settings, count: "two", fails: "GIT_CONFIG_COUNT is not a number of settings for git: two"})
 	if _, err := os.Stat(ciMountTable); err != nil {
 		ciWeaker(t, "this host has no "+ciMountTable+", so nothing shows that the step can read a real one", "run on Linux")
 		for i := range cases {
@@ -683,6 +725,12 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+environment,
 			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		env = append(env, c.env...)
+		if len(c.settings) > 0 {
+			env = append(env, "GIT_CONFIG_COUNT="+cmp.Or(c.count, strconv.Itoa(len(c.settings))))
+		}
+		for i, setting := range c.settings {
+			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, setting[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, setting[1]))
+		}
 		later = slices.Clone(env)
 		for name, value := range ciCheckoutEnv {
 			env = append(env, name+"="+ciInterpolate(value, context))
@@ -733,7 +781,7 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		wrongf("the step ended with %d, want 0", status)
 	case c.fails == "":
 		wrong = append(wrong, checkCIWorkspace(workspace, c.commit, address)...)
-		wrong = append(wrong, checkCILater(workspace.dir, c.repo, later)...)
+		wrong = append(wrong, checkCILater(workspace.dir, c, later)...)
 	case status == 0:
 		wrongf("the step passed, and it must fail")
 	case !strings.Contains(stdout+stderr, c.fails):
@@ -833,22 +881,28 @@ func checkCIWorkspace(workspace *ciRepo, commit, address string) []error {
 
 // checkCILater says whether git works in the workspace for a step with this
 // environment. Where the workspace belongs to another user, it must do so for that
-// one directory, and still refuse the repository elsewhere.
-func checkCILater(workspace, elsewhere string, env []string) []error {
-	status := func(dir string) (string, error) {
-		cmd := exec.Command("git", "status", "--porcelain")
+// one directory, and still refuse the repository elsewhere. And git must have each
+// setting that the host gives.
+func checkCILater(workspace string, c *ciCheckoutCase, env []string) []error {
+	run := func(dir string, args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
 		cmd.Dir, cmd.Env = dir, env
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 	var wrong []error
-	if out, err := status(workspace); err != nil || out != "" {
+	if out, err := run(workspace, "status", "--porcelain"); err != nil || out != "" {
 		wrong = append(wrong, fmt.Errorf("git status in a later step: %q, %w", out, err))
+	}
+	for _, setting := range c.settings {
+		if out, err := run(workspace, "config", "--get", setting[0]); err != nil || out != setting[1]+"\n" {
+			wrong = append(wrong, fmt.Errorf("the setting %q of the host in a later step: %q, %w, want %q", setting[0], out, err, setting[1]))
+		}
 	}
 	if !slices.Contains(env, ciOthers) {
 		return wrong
 	}
-	if out, err := status(elsewhere); err == nil || !strings.Contains(out, "dubious ownership") {
+	if out, err := run(c.repo, "status", "--porcelain"); err == nil || !strings.Contains(out, "dubious ownership") {
 		wrong = append(wrong, fmt.Errorf("a later step trusts a repository elsewhere: %q, %w", out, err))
 	}
 	return wrong
