@@ -132,19 +132,39 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 
 // isFailOpen reports whether a line swallows an exit status in a command position; comments do not count.
 func isFailOpen(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if strings.HasPrefix(trimmed, "#") {
-		return false
-	}
-	// A Makefile recipe comment, and a shell comment after a command, both put
-	// the construction beyond the "#". Only what precedes it is executed.
-	if hash := strings.Index(trimmed, "#"); hash >= 0 {
-		trimmed = trimmed[:hash]
-	}
+	code := stripShellComment(line)
 	for _, pattern := range failOpenPatterns {
-		if strings.Contains(trimmed, pattern) {
+		if strings.Contains(code, pattern) {
 			return true
 		}
 	}
 	return false
+}
+
+// stripShellComment returns the part of a line that is executed: everything
+// before a "#" that starts a word outside quotes. Any other "#", as in "$#",
+// "${#list[@]}" or a quoted string, is part of the command.
+//
+// It sees one line at a time. A quote left open on the line hides a later
+// comment, so the error is on the side of reporting.
+func stripShellComment(line string) string {
+	var quote byte
+	wordStart := true
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && quote != '\'':
+			i++ // the next character is literal
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '#' && wordStart:
+			return line[:i]
+		}
+		wordStart = quote == 0 && strings.IndexByte(" \t;&|()<>", c) >= 0
+	}
+	return line
 }
