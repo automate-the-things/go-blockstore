@@ -519,19 +519,81 @@ func TestUnusableLockFileNamesTheDevice(t *testing.T) {
 	}
 }
 
-// TestOpenRefusalIsOpenNodesOwnWhenGoLUKS2Succeeds: a device that openNode could
-// not use and luks2.Open can is refused all the same, and not left open.
-func TestOpenRefusalIsOpenNodesOwnWhenGoLUKS2Succeeds(t *testing.T) {
-	dir := t.TempDir()
-	image := filepath.Join(dir, "container.img")
-	if err := os.WriteFile(image, nil, 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+// TestARefusedPathIsNotOpenedAgain: once a device has been refused, nothing that
+// takes its path's place can make the caller wait. The path is missing at first.
+// The trap makes it an image file, which passes a stat, and then a FIFO, whose
+// open waits for a writer. It moves on when the context is consulted, as
+// luks2.Open does before its stat and before its open.
+func TestARefusedPathIsNotOpenedAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "device")
+	// The trap is set at the given consultation of the context, counted from 1.
+	trap := func(t *testing.T, at int) context.Context {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatalf("clearing the path: %v", err)
+		}
+		consulted := 0
+		return hookedContext{Context: context.Background(), hook: func() {
+			var err error
+			switch consulted++; consulted {
+			case at:
+				err = os.WriteFile(path, nil, 0o600)
+			case at + 1:
+				err = errors.Join(os.Remove(path), unix.Mkfifo(path, 0o600))
+			}
+			if err != nil {
+				t.Errorf("setting the trap: %v", err)
+			}
+		}}
 	}
-	refusal := &luks2.Error{Op: "Open", Path: image, Kind: luks2.ErrIO, Err: unix.EIO}
-	if err := openRefusal(context.Background(), image, refusal); !errors.Is(err, refusal) {
-		t.Errorf("openRefusal = %v, want %v", err, refusal)
+	// run reports what op returned and whether it had to be freed from the FIFO.
+	run := func(t *testing.T, op func() error) (waited bool, err error) {
+		returned := make(chan error, 1)
+		go func() { returned <- op() }()
+		deadline := time.After(10 * time.Second)
+		for {
+			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
+				// This open succeeds only if somebody has the FIFO open to read, or
+				// is waiting for that, and it ends the wait.
+				if fd, openErr := unix.Open(path, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); openErr == nil {
+					if closeErr := unix.Close(fd); closeErr != nil {
+						t.Errorf("closing the FIFO: %v", closeErr)
+					}
+					waited = true
+				}
+			}
+			select {
+			case err := <-returned:
+				return waited, err
+			case <-deadline:
+				t.Fatal("still waiting after 10 seconds")
+			case <-time.After(time.Millisecond):
+			}
+		}
 	}
-	requireNoDescriptors(t, dir)
+
+	t.Run("the trap holds luks2.Open", func(t *testing.T) {
+		ctx := trap(t, 1)
+		waited, err := run(t, func() error {
+			v, err := luks2.Open(ctx, path, luks2.WithReadOnly())
+			if err != nil {
+				return err
+			}
+			return v.Close()
+		})
+		if err != nil || !waited {
+			t.Errorf("luks2.Open = %v and waited: %v; it must wait, or this test shows nothing", err, waited)
+		}
+	})
+	for op, call := range keyOperations(path) {
+		t.Run(op, func(t *testing.T) {
+			key := luksTestPassphrase(t)
+			ctx := trap(t, 2) // the first is before the path is opened at all
+			waited, err := run(t, func() error { return call(ctx, key) })
+			if waited || !errors.Is(err, luks2.ErrDeviceNotFound) {
+				t.Errorf("%s = %v and waited: %v; want ErrDeviceNotFound at once", op, err, waited)
+			}
+		})
+	}
 }
 
 // TestContainerLockReleaseClosesEverything: Open reports success over a failed

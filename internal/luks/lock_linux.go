@@ -61,9 +61,9 @@ type containerLock struct {
 // a parameter so tests can supply their own.
 func lockContainer(ctx context.Context, device, lockDir string, wait time.Duration) (*containerLock, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, openRefusal(ctx, device, &luks2.Error{Op: "Open", Path: device, Kind: err})
+		return nil, &luks2.Error{Op: "Open", Path: device, Kind: err}
 	}
-	node, rdev, err := openNode(ctx, device)
+	node, rdev, err := openNode(device)
 	if err != nil {
 		return nil, err
 	}
@@ -79,62 +79,78 @@ func lockContainer(ctx context.Context, device, lockDir string, wait time.Durati
 const noDevice = 0
 
 // openNode opens device and returns its device number, or noDevice for an image
-// file. Anything else is refused. The descriptor decides what it is, not the
-// path, which could name something else by the time it is opened; so the open
-// itself must neither block, as a FIFO's would, nor adopt a terminal.
+// file. Anything else is refused.
+//
+// The path is resolved once, by an O_PATH open: that needs what a stat needs, and
+// never waits, on a FIFO or a terminal either. What it found is then opened by
+// descriptor, so no later change of the path can matter.
 //
 // It runs before luks2.Open, and a caller is to see the errors luks2.Open gives,
-// so for a device it cannot use it returns openRefusal's.
-func openNode(ctx context.Context, device string) (*os.File, uint64, error) {
-	refusal := &luks2.Error{Op: "Open", Path: device, Kind: luks2.ErrInvalidArgument}
+// so a failure to find the device and a failure to read it have the Op, Path and
+// Kind of luks2.Open's stat and of its open.
+func openNode(device string) (*os.File, uint64, error) {
+	refuse := func(kind error, detail string, err error) (*os.File, uint64, error) {
+		return nil, noDevice, &luks2.Error{Op: "Open", Path: device, Kind: kind, Detail: detail, Err: err}
+	}
 	if !filepath.IsAbs(device) {
-		refusal.Detail = "the path is not absolute"
-		return nil, noDevice, openRefusal(ctx, device, refusal)
+		return refuse(luks2.ErrInvalidArgument, "device path is not absolute", nil)
 	}
 	// #nosec G304 -- the device path is the caller's subject.
-	node, err := os.OpenFile(device, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		refusal.Kind, refusal.Err = luks2.ErrIO, err
-		return nil, noDevice, openRefusal(ctx, device, refusal)
+	found, err := os.OpenFile(device, unix.O_PATH|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return refuse(luks2.ErrDeviceNotFound, "", err)
+	case errors.Is(err, unix.EMFILE), errors.Is(err, unix.ENFILE): // a stat needs no descriptor
+		return refuse(luks2.ErrIO, "could not open the volume", err)
+	case err != nil:
+		return refuse(luks2.ErrInvalidArgument, "", err)
 	}
+	defer func() { _ = found.Close() }() // it holds no lock, and nothing was written
+
 	var stat unix.Stat_t
-	if err := unix.Fstat(int(node.Fd()), &stat); err != nil {
-		refusal.Kind, refusal.Detail, refusal.Err = luks2.ErrIO, "identify the device", err
-		return nil, noDevice, errors.Join(refusal, node.Close())
+	if err = unix.Fstat(int(found.Fd()), &stat); err != nil {
+		return refuse(luks2.ErrIO, "could not identify the device", err)
 	}
-	kind := stat.Mode & unix.S_IFMT
-	switch kind {
+	rdev := uint64(stat.Rdev) //nolint:unconvert // Rdev is not uint64 on every GOARCH
+	switch stat.Mode & unix.S_IFMT {
 	case unix.S_IFREG:
-		return node, noDevice, nil
+		rdev = noDevice
 	case unix.S_IFBLK:
-		return node, uint64(stat.Rdev), nil //nolint:unconvert // Rdev is not uint64 on every GOARCH
+	default:
+		return refuse(luks2.ErrInvalidArgument, "device path is neither a regular file nor a block device", nil)
 	}
-	refusal.Detail = "neither a block device nor an image file"
-	if err := node.Close(); err != nil {
-		return nil, noDevice, errors.Join(refusal, err)
+
+	node, err := reopen(found)
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return refuse(luks2.ErrPermissionDenied, "could not open the volume", err)
+	case errors.Is(err, unix.EBUSY):
+		return refuse(luks2.ErrDeviceInUse, "could not open the volume", err)
+	case err != nil:
+		return refuse(luks2.ErrIO, "could not open the volume", err)
 	}
-	if kind == unix.S_IFCHR {
-		// luks2.Open takes a character device for a block device and opens it,
-		// which can wait for a terminal's carrier.
-		return nil, noDevice, refusal
-	}
-	return nil, noDevice, openRefusal(ctx, device, refusal)
+	return node, rdev, nil
 }
 
-// openRefusal returns the error luks2.Open gives for a device this package could
-// not open. It returns refusal, this package's own, if luks2.Open succeeds after
-// all. The call does not wait on a FIFO, which luks2.Open refuses on a stat
-// before it opens anything; only a FIFO put in the path's place between that
-// stat and the open could make it wait.
-func openRefusal(ctx context.Context, device string, refusal *luks2.Error) error {
-	v, err := luks2.Open(ctx, device, luks2.WithReadOnly())
-	if err != nil {
-		return err
+// reopen opens for reading what the O_PATH descriptor found is on, under the same
+// name. It goes through /proc, which must be mounted.
+func reopen(found *os.File) (*os.File, error) {
+	for {
+		fd, err := unix.Open(descriptorPath(found), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, &os.PathError{Op: "open", Path: found.Name(), Err: err}
+		}
+		return os.NewFile(uintptr(fd), found.Name()), nil // #nosec G115 -- a descriptor the kernel just returned
 	}
-	if err := v.Close(); err != nil {
-		return errors.Join(refusal, err)
-	}
-	return refusal
+}
+
+// descriptorPath is a path that leads to what f is open on, whatever has become
+// of the path it was opened by.
+func descriptorPath(f *os.File) string {
+	return fmt.Sprintf("/proc/self/fd/%d", f.Fd())
 }
 
 // acquire takes the locks in go-luks2's order, the node's first. rdev is what
@@ -162,10 +178,9 @@ func (l *containerLock) acquire(ctx context.Context, lockDir string, rdev uint64
 }
 
 // path names the locked descriptor itself, so that a volume opened on it is the
-// locked device even if the caller's path has come to name another. go-luks2
-// opens it by this path, so /proc must be mounted.
+// locked device even if the caller's path has come to name another.
 func (l *containerLock) path() string {
-	return fmt.Sprintf("/proc/self/fd/%d", l.node.Fd())
+	return descriptorPath(l.node)
 }
 
 // release gives up both locks, the one taken last first. It closes every
