@@ -390,7 +390,11 @@ func New(opts Options) (*Provider, error) {
 	if node == "" {
 		hostname, err := os.Hostname()
 		if err != nil {
-			return nil, fmt.Errorf("go-blockstore/local: determining node ID: %w", err)
+			return nil, &VolumeError{
+				Op:     opConfigure,
+				Reason: "determining node ID",
+				Err:    err,
+			}
 		}
 		node = common.NodeID(hostname)
 	}
@@ -515,8 +519,13 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 	}
 	// No storage classes or replicas here (ErrUnsupported); a negative replica count is ErrInvalidArgument.
 	if spec.StorageClass != "" {
-		return common.Volume{}, fmt.Errorf("%w: the local provider has no storage classes; volume group %q backs every volume, and StorageClass %q cannot be honored",
-			common.ErrUnsupported, p.volumeGroup, spec.StorageClass)
+		return common.Volume{}, &VolumeError{
+			Op: opProvision,
+			ID: spec.Name,
+			Reason: "the local provider has no storage classes; volume group " + strconv.Quote(p.volumeGroup) +
+				" backs every volume, and StorageClass " + strconv.Quote(spec.StorageClass) + " cannot be honored",
+			Kind: common.ErrUnsupported,
+		}
 	}
 	if spec.Replicas < 0 {
 		return common.Volume{}, &common.ArgumentError{
@@ -525,7 +534,12 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		}
 	}
 	if spec.Replicas > 1 {
-		return common.Volume{}, fmt.Errorf("%w: the local provider does not replicate; Replicas=%d", common.ErrUnsupported, spec.Replicas)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			ID:     spec.Name,
+			Reason: "the local provider does not replicate; Replicas=" + strconv.Itoa(spec.Replicas),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 	if spec.SourceSnapshotID != "" {
 		if err := validateSnapshotID(spec.SourceSnapshotID); err != nil {
@@ -558,7 +572,12 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		return common.Volume{}, err
 	}
 	if _, exists := lookupLV(lvs, spec.Name); exists {
-		return common.Volume{}, fmt.Errorf("%w: volume %q", common.ErrAlreadyExists, spec.Name)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			ID:     spec.Name,
+			Reason: "volume " + strconv.Quote(spec.Name),
+			Kind:   common.ErrAlreadyExists,
+		}
 	}
 
 	if spec.SourceSnapshotID != "" {
@@ -639,11 +658,15 @@ func (p *Provider) provisionFromSnapshot(ctx context.Context, spec common.Volume
 	snapID := string(spec.SourceSnapshotID)
 	snap, ok := lookupLV(lvs, snapID)
 	if !ok || !ownsSnapshot(snap) {
-		return common.Volume{}, fmt.Errorf("%w: %q", common.ErrSnapshotNotFound, snapID)
+		return common.Volume{}, snapshotNotFound(snapID)
 	}
 	origin, ok := lookupLV(lvs, snap.Origin)
 	if !ok {
-		return common.Volume{}, fmt.Errorf("go-blockstore/local: snapshot %q names origin %q, which does not exist", snapID, snap.Origin)
+		return common.Volume{}, &VolumeError{
+			Op:     opRestore,
+			ID:     snapID,
+			Reason: "snapshot " + strconv.Quote(snapID) + " names origin " + strconv.Quote(snap.Origin) + ", which does not exist",
+		}
 	}
 
 	// The image size from the snapshot, not the origin's current size, which may have grown since.
@@ -717,8 +740,14 @@ func (p *Provider) planRestore(ctx context.Context, spec common.VolumeSpec, snap
 	// Compared in usable bytes on both sides.
 	srcUsable := usableBytes(imageSize, srcOffset)
 	if spec.SizeBytes < srcUsable {
-		return restorePlan{}, fmt.Errorf("%w: restoring %q needs at least %d bytes of usable capacity, spec asks for %d and this provider does not shrink during restore",
-			common.ErrUnsupported, snapID, srcUsable, spec.SizeBytes)
+		return restorePlan{}, &VolumeError{
+			Op: opRestore,
+			ID: snapID,
+			Reason: "restoring " + strconv.Quote(snapID) + " needs at least " + strconv.FormatInt(srcUsable, 10) +
+				" bytes of usable capacity, spec asks for " + strconv.FormatInt(spec.SizeBytes, 10) +
+				" and this provider does not shrink during restore",
+			Kind: common.ErrUnsupported,
+		}
 	}
 
 	// The restored volume's overhead and the image's offset on it.
@@ -840,7 +869,12 @@ func (p *Provider) restoreImage(ctx context.Context, snapID string, origin lvInf
 	}
 
 	if runErr := p.blockDevices.Copy(ctx, p.lvPath(snapID), dest); runErr != nil {
-		return fmt.Errorf("go-blockstore/local: copying snapshot %q into %q: %w", snapID, volID, runErr)
+		return &VolumeError{
+			Op:     opRestore,
+			ID:     volID,
+			Reason: "copying snapshot " + strconv.Quote(snapID) + " into " + strconv.Quote(volID),
+			Err:    runErr,
+		}
 	}
 
 	// A verbatim copy of an encrypted image is tagged once it lands.
@@ -868,7 +902,12 @@ func (p *Provider) zeroTail(ctx context.Context, volID string, offset int64) (er
 	}()
 
 	if runErr := p.blockDevices.ZeroOut(ctx, p.lvPath(volID), offset); runErr != nil {
-		return fmt.Errorf("go-blockstore/local: zeroing %s past %d bytes: %w", p.lvRef(volID), offset, runErr)
+		return &VolumeError{
+			Op:     opZeroTail,
+			ID:     volID,
+			Reason: "zeroing " + p.lvRef(volID) + " past " + strconv.FormatInt(offset, 10) + " bytes",
+			Err:    runErr,
+		}
 	}
 	return nil
 }
@@ -904,7 +943,11 @@ func (p *Provider) mkfs(ctx context.Context, fsType, device string) error {
 		force = "-f"
 	}
 	if _, err := p.runner.Run(ctx, nil, binary, force, device); err != nil {
-		return fmt.Errorf("go-blockstore/local: creating %s filesystem on %s: %w", fsType, device, err)
+		return &VolumeError{
+			Op:     opMakeFS,
+			Reason: "creating " + fsType + " filesystem on " + device,
+			Err:    err,
+		}
 	}
 	return nil
 }
@@ -1121,7 +1164,12 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return err
 	}
 	if device == "" {
-		return fmt.Errorf("%w: volume %q is not attached on %q", common.ErrNotAttached, volID, p.nodeID)
+		return &VolumeError{
+			Op:     opMount,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + " is not attached on " + strconv.Quote(string(p.nodeID)),
+			Kind:   common.ErrNotAttached,
+		}
 	}
 
 	fsType := opts.FSType
@@ -1280,8 +1328,14 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 	backing := newSize + overhead
 	target := roundUpToExtent(backing, extent)
 	if target < lv.SizeBytes {
-		return fmt.Errorf("%w: shrinking %q from %d to %d usable bytes", common.ErrUnsupported,
-			volID, usableBytes(lv.SizeBytes, overhead), newSize)
+		return &VolumeError{
+			Op: opResize,
+			ID: volID,
+			Reason: "shrinking " + strconv.Quote(volID) + " from " +
+				strconv.FormatInt(usableBytes(lv.SizeBytes, overhead), 10) + " to " +
+				strconv.FormatInt(newSize, 10) + " usable bytes",
+			Kind: common.ErrUnsupported,
+		}
 	}
 
 	// Resolved before anything grows, so a refusal leaves the volume untouched.
@@ -1290,18 +1344,22 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 		return err
 	}
 	if device == p.cryptPath(volID) {
-		return fmt.Errorf("%w: %q is unlocked as %s, and growing that mapping in place would mean "+
-			"tearing it down and unlocking again — which loses the caller's plaintext device outright "+
-			"if the second half fails. Detach the volume and resize it again; a detached resize grows "+
-			"the filesystem inside the container and cannot lose a mapping, because it opens and closes "+
-			"its own",
-			ErrResizeWhileAttached, volID, device)
+		return &VolumeError{
+			Op: opResize,
+			ID: volID,
+			Reason: strconv.Quote(volID) + " is unlocked as " + device + ", and growing that mapping in place would mean " +
+				"tearing it down and unlocking again — which loses the caller's plaintext device outright " +
+				"if the second half fails. Detach the volume and resize it again; a detached resize grows " +
+				"the filesystem inside the container and cannot lose a mapping, because it opens and closes " +
+				"its own",
+			Kind: ErrResizeWhileAttached,
+		}
 	}
 
 	if target > lv.SizeBytes {
 		_, err = p.runner.Run(ctx, nil, "lvextend", "--size", strconv.FormatInt(backing, 10)+"b", p.lvRef(volID))
 		if err != nil {
-			return fmt.Errorf("go-blockstore/local: growing %s: %w", p.lvRef(volID), err)
+			return &LVMError{Op: opGrow, Ref: p.lvRef(volID), Err: err}
 		}
 	}
 
@@ -1365,14 +1423,24 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 			}
 		}
 		if _, err := p.runner.Run(ctx, nil, "resize2fs", device); err != nil {
-			return fmt.Errorf("go-blockstore/local: growing %s filesystem on %s: %w", fsType, device, err)
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "growing " + fsType + " filesystem on " + device,
+				Err:    err,
+			}
 		}
 	case "xfs":
 		if len(mounts) == 0 {
 			return nil
 		}
 		if _, err := p.runner.Run(ctx, nil, "xfs_growfs", mounts[0]); err != nil {
-			return fmt.Errorf("go-blockstore/local: growing xfs filesystem at %s: %w", mounts[0], err)
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "growing xfs filesystem at " + mounts[0],
+				Err:    err,
+			}
 		}
 	}
 	return nil
@@ -1390,7 +1458,11 @@ func (p *Provider) checkExtFilesystem(ctx context.Context, device string) error 
 	if exitErr, ok := asExitError(err); ok && exitErr.Code == e2fsckCorrected {
 		return nil
 	}
-	return fmt.Errorf("go-blockstore/local: checking the filesystem on %s before growing it: %w", device, err)
+	return &VolumeError{
+		Op:     opCheckFS,
+		Reason: "checking the filesystem on " + device + " before growing it",
+		Err:    err,
+	}
 }
 
 // Snapshot takes a copy-on-write snapshot of the volume.
@@ -1416,7 +1488,12 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 
 	snapLV := volID + snapSeparator + name
 	if _, exists := lookupLV(lvs, snapLV); exists {
-		return "", fmt.Errorf("%w: snapshot %q of volume %q", common.ErrAlreadyExists, name, volID)
+		return "", &VolumeError{
+			Op:     opTakeSnapshot,
+			ID:     snapLV,
+			Reason: "snapshot " + strconv.Quote(name) + " of volume " + strconv.Quote(volID),
+			Kind:   common.ErrAlreadyExists,
+		}
 	}
 
 	// lvcreate rejects --setautoactivation for snapshots; activation follows the origin.
@@ -1428,7 +1505,7 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 		p.lvRef(volID),
 	)
 	if err != nil {
-		return "", fmt.Errorf("go-blockstore/local: snapshotting %s: %w", p.lvRef(volID), err)
+		return "", &LVMError{Op: opSnapshot, Ref: p.lvRef(volID), Err: err}
 	}
 	return common.SnapshotID(snapLV), nil
 }
@@ -1452,7 +1529,7 @@ func (p *Provider) ListSnapshots(ctx context.Context, volID string) ([]common.Sn
 		return nil, err
 	}
 	if _, exists := lookupLV(lvs, volID); !exists {
-		return nil, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+		return nil, volumeNotFound(volID)
 	}
 
 	snapshots := make([]common.SnapshotInfo, 0)
@@ -1498,7 +1575,7 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 	}
 	lv, exists := lookupLV(lvs, string(snapID))
 	if !exists || !ownsSnapshot(lv) {
-		return fmt.Errorf("%w: %q", common.ErrSnapshotNotFound, snapID)
+		return snapshotNotFound(string(snapID))
 	}
 	return p.removeLV(ctx, string(snapID))
 }
@@ -1548,8 +1625,12 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	}
 	if len(snapshots) > 0 {
 		sort.Strings(snapshots)
-		return fmt.Errorf("volume %q: delete %s first: %w",
-			volID, strings.Join(snapshots, ", "), common.ErrHasSnapshots)
+		return &VolumeError{
+			Op:     opDelete,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + ": delete " + strings.Join(snapshots, ", ") + " first",
+			Kind:   common.ErrHasSnapshots,
+		}
 	}
 
 	if lv.active() {
@@ -1567,9 +1648,14 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 		}
 		// An over-mounted mount cannot be unmounted from here; stop the delete.
 		if hidden := excluding(mounts, visible); len(hidden) > 0 {
-			return fmt.Errorf(
-				"go-blockstore/local: volume %q is mounted at %s beneath another filesystem; unmount that first: %w",
-				volID, strings.Join(hidden, ", "), ErrMountedBeneathAnother)
+			return &VolumeError{
+				Op: opDelete,
+				ID: volID,
+				Reason: "volume " + strconv.Quote(volID) + " is mounted at " + strings.Join(hidden, ", ") +
+					" beneath another filesystem",
+				Err:    ErrMountedBeneathAnother,
+				Remedy: "unmount the filesystem on top first",
+			}
 		}
 		for _, target := range deepestFirst(visible) {
 			if err := p.umount(ctx, target); err != nil {
@@ -1607,7 +1693,7 @@ func (p *Provider) wipe(ctx context.Context, volID string, wasActive bool) error
 		return err
 	}
 	if err := p.blockDevices.ZeroOut(ctx, p.lvPath(volID), 0); err != nil {
-		wipeErr := fmt.Errorf("go-blockstore/local: wiping %s: %w", p.lvRef(volID), err)
+		wipeErr := &LVMError{Op: opWipe, Ref: p.lvRef(volID), Err: err}
 		if wasActive {
 			return wipeErr
 		}
@@ -1660,7 +1746,7 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 	}
 	lv, exists := lookupLV(lvs, volID)
 	if !exists {
-		return common.VolumeStatus{}, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+		return common.VolumeStatus{}, volumeNotFound(volID)
 	}
 
 	device, fsType, err := p.resolveDevice(ctx, volID, lv)
@@ -1714,7 +1800,7 @@ func (p *Provider) reportedSize(ctx context.Context, volID string, lv lvInfo, fs
 		case listErr != nil:
 			return 0, listErr
 		case !exists:
-			return 0, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+			return 0, volumeNotFound(volID)
 		case !current.active():
 			// It was detached underneath us. Answered by the detached path
 			// itself, not by something that resembles it.
@@ -1757,7 +1843,7 @@ func (p *Provider) lockAndFind(ctx context.Context, volID string) (release func(
 	lv, exists := lookupLV(lvs, volID)
 	if !exists {
 		release()
-		return nil, nil, lvInfo{}, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+		return nil, nil, lvInfo{}, volumeNotFound(volID)
 	}
 	return release, lvs, lv, nil
 }
@@ -1786,7 +1872,7 @@ func (p *Provider) usableSize(ctx context.Context, volID string, lv lvInfo) (int
 	case listErr != nil:
 		return 0, errors.Join(err, listErr)
 	case !exists:
-		return 0, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+		return 0, volumeNotFound(volID)
 	case !current.active():
 		// Detached underneath the header read: the detached answer.
 		return p.detachedSize(volID, current)
@@ -1864,8 +1950,12 @@ func (p *Provider) checkNode(node common.NodeID) error {
 	if node == "" || node == p.nodeID {
 		return nil
 	}
-	return fmt.Errorf("%w: the local provider manages volume group %q on node %q and cannot act on node %q",
-		common.ErrUnsupported, p.volumeGroup, p.nodeID, node)
+	return &VolumeError{
+		Op: opCheckNode,
+		Reason: "the local provider manages volume group " + strconv.Quote(p.volumeGroup) + " on node " +
+			strconv.Quote(string(p.nodeID)) + " and cannot act on node " + strconv.Quote(string(node)),
+		Kind: common.ErrUnsupported,
+	}
 }
 
 // validateSnapshotID checks that an ID is one this provider composed and that
