@@ -188,7 +188,7 @@ func (c *Controller) campaign(ctx context.Context, v *volume) {
 			c.cfg.Logger.Error("coordinator could not answer an acquisition",
 				"node", c.cfg.NodeID, "volume", v.volID, "key", v.key, "err", err)
 			// A Coordinator without lease support also lands here; this controller requires one that leases.
-			v.campaigning(fmt.Errorf("acquiring the primary lease for %q: %w", v.volID, err))
+			v.campaigning(&VolumeError{Op: "acquiring the primary lease for", VolumeID: v.volID, Err: err})
 		}
 
 		if !c.wait(ctx, c.cfg.RetryInterval) {
