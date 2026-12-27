@@ -438,106 +438,30 @@ the duration of one activation ioctl, but the residual is real: a multi-tenant
 deployment must not assume keyring isolation it does not have. Separate uids, or
 separate nodes, are what separate tenants here.
 
-## Testing
+## Build and test
 
-`go test ./...` runs the whole suite against fakes — no root, no LVM, no block
-devices. The tests that drive real LVM, LUKS and filesystems are selected by a
-build tag rather than skipped at run time, so a suite that cannot run fails
-instead of quietly passing. They also require an explicit acknowledgement,
-`GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1`, because they create and destroy loop
-devices, volume groups and LUKS volumes on the host:
+| Command | What it does |
+|---|---|
+| `make build` | Builds every package |
+| `make test` | Runs the unit tests with the race detector. Needs no root and no block device |
+| `make lint` | Checks formatting, runs the linters and runs `make guards` |
+| `make guards` | Scans the repository for [forbidden patterns](docs/release-readiness/engineering.md#whole-tree-guards) |
+| `make coverage` | Runs the unit tests and enforces the coverage threshold |
+| `make ci` | Runs lint, build, security, coverage and `make integration-test`, which repeats the unit tests |
+| `make help` | Lists every target |
 
-```
-sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-local
-# or, directly:
-sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 go test -tags local_integration -race ./pkg/local/
-```
+`make build`, `make test` and `make coverage` use the `drbd` build tag. Add `TAGS=` to
+leave it out. A plain `go test ./...` leaves out the DRBD provider.
 
-They build their own volume group on a loopback file and tear it down again.
-They need root and the `lvm2` and `e2fsprogs` tooling, plus `blkid` from
-`util-linux`. `cryptsetup` is not required: the containers are formatted,
-unlocked and inspected in-process by go-luks2, and the loop device is attached
-with the loop ioctls rather than by forking `losetup`. Neither are `findmnt`,
-`dd`, `blkdiscard` or `mount`/`umount`: those operations are syscalls and ioctls
-made in-process.
+An operator runs the suites below by hand on a
+[suitable host](docs/release-readiness/engineering.md#suites-that-need-a-real-host).
+Neither CI nor `make ci` runs them. On a host that cannot run them they fail, they do not
+skip.
 
-The **one** test that does need `cryptsetup` — the migration gate proving a
-container written by the pre-go-luks2 implementation still opens — lives behind
-its own tag, because the suite above advertises that it needs no such binary:
-
-```
-sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-cryptsetup
-```
-
-It previously sat in the local suite behind a **runtime skip**, so on any host
-without `cryptsetup` — CI included — the migration gate for every encrypted
-volume in the fleet reported success without running. Selecting the tag is an
-operator declaring the binary is present, so its absence is now a hard failure
-rather than a quiet pass. `make guards` is what found it.
-
-### Whole-tree guards
-
-```
-make guards          # also run by `make lint`, and by the CI Lint job
-```
-
-The scanners in `internal/guards` assert properties across the **entire**
-repository rather than over whatever a test happens to touch: no runtime skip
-anywhere, no unexplained `|| true`, no document, script or workflow that
-offers `--privileged` rather than a specific capability as a fix, and no code
-that takes key material out of its custody. The first three read source
-instead of compiling it, so a build tag cannot hide anything from them — which
-matters, because a tag-gated file is exactly where a skip hides from a
-compile-based check.
-
-The fourth, `key-material-custody`, is the custody model made mechanical. A
-LUKS passphrase here is never a plain `[]byte` or `string` at rest: it lives in
-a go-enclave `MemoryEnclave` that `internal/luks.(*Manager).withKey` lends to
-one `Backend` call and then destroys; go-luks2 does the borrowing. The scanner
-type-checks every non-test package — under both the Linux and a non-Linux build
-configuration, so the `_other.go` stubs are read too, and with a scan failure
-for any file no configuration selects — and refuses four things: a `WithBytes`
-borrow anywhere but the named windows (the key and secret providers, which fill
-and clone enclaves, and the replication secret's write-out; `withKey` is
-deliberately not one), with `FileKeyProvider` as an anchor that must borrow
-exactly once so the rule cannot pass vacuously; a call to the key-taking
-`Backend` methods from outside `internal/luks`; a borrowed `key []byte` used
-anywhere but as a direct call argument; and an exported signature that carries
-a `key`, `passphrase`, `secret`, `password` or `token` as a `string` or
-`[]byte`. It resolves types rather than matching names, so `os.Open` and
-`luks.Backend.Open` do not fire and go-enclave's does. The copying exits
-`Open`/`OpenString` need no rule: go-enclave v0.8.0 removed them, so a call no
-longer compiles. The two refinements it needed on this tree — a struct literal
-passed straight to a call, and a bare `key string` being a key/value key in
-`pkg/common.Coordinator` — are written in the scanner's doc comment, not tuned
-into silence.
-
-Two properties of the runner are load-bearing:
-
-- **A passing run prints what it examined.** `no-runtime-skip: examined 131
-  file(s), clean` is evidence; a bare "no findings" is not, because a scanner
-  that read nothing reports the same thing. An examined set of zero is a
-  failure, and so is an empty scanner list.
-- **Every scanner is proved able to fire.** `make guards` runs the package's
-  own tests alongside the sweep, and those run each scanner against a fixture
-  tree containing its violation — asserting each planted violation is found
-  individually, not merely that something was.
-
-Deliberate exceptions are declared in place with a reason —
-`# guard:fail-open <why>` on the line or the one above it — never by weakening
-a scanner.
-
-### Checking `internal/mountinfo` against a live kernel
-
-```
-make test-kernel-mountinfo
-```
-
-Three tests re-execute themselves inside an unprivileged user + mount namespace
-and check this package's answers against the kernel running now, rather than
-against tables frozen from an older one. They are behind the `kernel_mountinfo`
-tag because a host that will not create such a namespace cannot run them —
-including the container CI runs in, where all three previously **skipped** and
-the package printed `ok` in 0.002s. Selecting the tag states that the host
-provides the capability, so a refusal is now a hard failure. `make guards` is
-what found it.
+| Command | Needs |
+|---|---|
+| `make integration-test-local` | Root and `GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/local-volumes/engineering.md#test-strategy) |
+| `make integration-test-cryptsetup` | The same, and `cryptsetup`. [Creates and destroys real volumes](docs/volume-encryption/engineering.md#test-strategy) |
+| `make integration-test-drbd` | Root, a real DRBD pair and `GO_BLOCKSTORE_DRBD_ALLOW_DESTRUCTIVE=1`. [Creates and destroys real volumes](docs/replicated-volumes/engineering.md#test-strategy) |
+| `make preflight-matrix` | [Docker and `/dev/mapper/control`](docs/privilege-preflight/engineering.md#the-preflight-matrix) |
+| `make test-kernel-mountinfo`, `make test-kernel-keypath`, `make test-kernel-dm` | [A suitable live kernel](docs/mount-guards/engineering.md#test-strategy) |
