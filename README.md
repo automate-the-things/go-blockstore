@@ -1,5 +1,7 @@
 # go-blockstore
 
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
 Embedded block/volume storage library — pluggable providers (DRBD, Ceph-RBD, local) with lease-coordinated HA. Foundational sibling to go-objstore.
 
 ## Role
@@ -580,3 +582,7 @@ including the container CI runs in, where all three previously **skipped** and
 the package printed `ok` in 0.002s. Selecting the tag states that the host
 provides the capability, so a refusal is now a hard failure. `make guards` is
 what found it.
+
+## License
+
+go-blockstore is licensed under the [Apache License 2.0](LICENSE).
