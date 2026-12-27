@@ -217,13 +217,14 @@ func TestNewValidatesBeforeItProbes(t *testing.T) {
 // replaced and must not be reachable by accident.
 func TestPreflightSettingSpellings(t *testing.T) {
 	t.Run("accepted", func(t *testing.T) {
-		for spelling, want := range preflightModeNames {
+		for _, spelling := range preflight.ModeSpellings() {
 			t.Run(spelling, func(t *testing.T) {
 				// Every accepted spelling is exercised through NewFromSettings
 				// with the seams left real, so only "off" can succeed on an
 				// unprivileged machine. The mode itself is checked directly.
-				if got := preflightModeNames[spelling]; got != want {
-					t.Fatalf("mode for %q = %v, want %v", spelling, got, want)
+				want, known := preflight.ParseMode(spelling)
+				if !known {
+					t.Fatalf("ParseMode(%q) does not know a spelling it lists", spelling)
 				}
 				_, err := NewFromSettings(map[string]string{
 					SettingVolumeGroup: "vg0",
@@ -273,22 +274,19 @@ func TestPreflightSettingSpellings(t *testing.T) {
 	})
 }
 
-// TestPreflightModeSpellingsAreStableAndComplete keeps the error message that
-// lists the accepted values honest.
+// TestPreflightModeSpellingsAreStableAndComplete pins the whole error text of a
+// misspelt setting, including the list of accepted values and its order.
 func TestPreflightModeSpellingsAreStableAndComplete(t *testing.T) {
-	spellings := preflightModeSpellings()
-	if len(spellings) != len(preflightModeNames) {
-		t.Fatalf("preflightModeSpellings has %d entries, want %d", len(spellings), len(preflightModeNames))
+	_, err := NewFromSettings(map[string]string{
+		SettingVolumeGroup: "vg0",
+		SettingPreflight:   "none",
+	})
+	if err == nil {
+		t.Fatal("a misspelt preflight setting was accepted")
 	}
-	for i := 1; i < len(spellings); i++ {
-		if spellings[i-1] >= spellings[i] {
-			t.Fatalf("preflightModeSpellings is not sorted: %v", spellings)
-		}
-	}
-	for _, spelling := range spellings {
-		if _, ok := preflightModeNames[spelling]; !ok {
-			t.Errorf("preflightModeSpellings names %q, which the parser does not accept", spelling)
-		}
+	want := common.ErrInvalidArgument.Error() + `: preflight="none" is not one of all, configured, off`
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err, want)
 	}
 }
 
