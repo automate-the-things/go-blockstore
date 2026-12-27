@@ -128,6 +128,10 @@ func (Native) Format(ctx context.Context, device string, key enclave.ByteAccess)
 			KeySize:    keySizeBits,
 			Hash:       hashFunc,
 			SectorSize: sectorSize,
+			// The keyslot area's own cipher and key: go-luks2's defaults for them are these
+			// today, and stating them keeps the header so when the defaults change.
+			KeyslotCipher:  cipher + "-" + cipherMode,
+			KeyslotKeySize: keySizeBits,
 			KDF: luks2.KDFParams{
 				Type:     luks2.KDFType(pbkdf),
 				Hash:     hashFunc,

@@ -106,11 +106,13 @@ func newFastContainerFile(t *testing.T) string {
 	ctx := context.Background()
 	err := withVolume(ctx, path, readWrite, func(v *luks2.Volume) error {
 		return v.Format(ctx, luksTestPassphrase(t), luks2.FormatParams{
-			Cipher:     cipher + "-" + cipherMode,
-			KeySize:    keySizeBits,
-			Hash:       hashFunc,
-			SectorSize: sectorSize,
-			KDF:        luks2.KDFParams{Type: luks2.KDFType(pbkdf), Hash: hashFunc, Iterations: 210_000},
+			Cipher:         cipher + "-" + cipherMode,
+			KeySize:        keySizeBits,
+			Hash:           hashFunc,
+			SectorSize:     sectorSize,
+			KeyslotCipher:  cipher + "-" + cipherMode,
+			KeyslotKeySize: keySizeBits,
+			KDF:            luks2.KDFParams{Type: luks2.KDFType(pbkdf), Hash: hashFunc, Iterations: 210_000},
 		})
 	})
 	if err != nil {
@@ -144,8 +146,12 @@ func TestNativeFormatPinsFIPSParameters(t *testing.T) {
 	}
 
 	wantCipher := cipher + "-" + cipherMode
+	// The keyslot area is encrypted with a key of its own, which Format pins too.
 	if keyslot.Area.Encryption != wantCipher {
 		t.Errorf("keyslot area encryption = %q, want %q", keyslot.Area.Encryption, wantCipher)
+	}
+	if want := keySizeBits / 8; keyslot.Area.KeySize != want {
+		t.Errorf("keyslot area key size = %d bytes, want %d (AES-256-XTS)", keyslot.Area.KeySize, want)
 	}
 	segment, ok := metadata.Segments["0"]
 	if !ok {
