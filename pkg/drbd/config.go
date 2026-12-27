@@ -514,7 +514,10 @@ func validateCleanAbsPath(key, path string) error {
 func requiredValue(settings map[string]string, key string) (string, error) {
 	v := settings[key]
 	if v == "" {
-		return "", fmt.Errorf("%w: setting %q is required", common.ErrInvalidArgument, key)
+		return "", &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q is required", key),
+		}
 	}
 	return v, nil
 }
