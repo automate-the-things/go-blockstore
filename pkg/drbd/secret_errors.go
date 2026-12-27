@@ -26,7 +26,7 @@ const (
 	opSecretRead   = "reading the replication secret file"
 	opSecretSize   = "sizing the replication secret file"
 	opSecretLock   = "locking memory for the replication secret"
-	opSecretObtain = "obtaining the replication secret"
+	opSecretObtain = "obtaining the replication secret" // #nosec G101 -- the words of a message, not a credential
 	opSecretWrite  = "writing the replication secret"
 )
 
