@@ -146,10 +146,16 @@ func newLoopContainer(t *testing.T) loopContainer {
 // requireDevTidiedByHost fails the test, before it creates anything, on a host where the
 // files of a target in /dev can stay after removeTarget: whatever makes them there must
 // remove them too. probeDevTidying decides by seeing it happen: it makes a small target of
-// its own the way go-luks2 does, with the same requests and the same udev flags (through
-// devmapper.go, which go-luks2 uses), waits for its node and its link in /dev/mapper, and
-// removes it with removeTarget, which fails when a file of it stays. The probe's name is one
+// its own the way go-luks2 does, waits for its node and its link in /dev/mapper, and removes
+// it with removeTarget, which fails when a file of it stays. The probe's name is one
 // make integration-clean-local finds when a killed run leaves it.
+//
+// What is the same as in go-luks2 is the order of the requests, create, load and resume, and
+// their udev flags: only the resume has DM_UDEV_PRIMARY_SOURCE_FLAG. devmapper.go, which
+// go-luks2 uses, makes the create here too. What is not: devmapper.go loads and resumes by
+// the target's name, which can be another target's after a rename, so these two are sent here
+// by the UUID, with no name and otherwise with the bytes devmapper.go sends for the same
+// table; and that table is one read-only zero target of 1 MiB, not a crypt target.
 //
 // A private /dev/mapper would not need this, but udev outside the test's mount namespace
 // would make its links on the host still, go-luks2 inside would wait for a link that never
@@ -166,24 +172,26 @@ func requireDevTidiedByHost(t *testing.T) {
 	err := probeDevTidying(devProbe{
 		target: target,
 		create: func() (uint64, error) {
-			if err := devmapper.Create(name, uuid); err != nil {
-				return 0, err
-			}
-			err := errors.Join(
-				devmapper.Load(name, devmapper.ReadOnlyFlag, devmapper.ZeroTable{Length: 1 << 20}),
-				devmapper.Resume(name))
-			var status *unix.DmIoctl
-			if err == nil {
-				status, err = targetStatus(mapperControl, uuid)
-			}
-			if err == nil && status == nil {
-				err = errors.New("device-mapper has no target with the UUID " + uuid + " after making it")
-			}
-			if err != nil {
-				_, cleanup := removeOrRetry(remove, target, interval)
-				return 0, errors.Join(err, cleanup)
-			}
-			return status.Dev, nil
+			return makeProbeTarget(probeTarget{
+				uuid:   uuid,
+				create: func() error { return devmapper.Create(name, uuid) },
+				send: func(request uintptr, argument *unix.DmIoctl) error {
+					control, err := os.Open(mapperControl)
+					if err != nil {
+						return fmt.Errorf("opening device-mapper's control device: %w", err)
+					}
+					defer func() { _ = control.Close() }()
+					if errno := sendTargetRequest(control, request, argument); errno != 0 {
+						return errno
+					}
+					return nil
+				},
+				status: func() (*unix.DmIoctl, error) { return liveStatus(uuid) },
+				cleanup: func() error {
+					_, err := removeOrRetry(remove, target, interval)
+					return err
+				},
+			})
 		},
 		appeared: func(number uint64) bool {
 			for _, path := range []string{fmt.Sprintf("/dev/dm-%d", unix.Minor(number)), mapperPath(name)} {
