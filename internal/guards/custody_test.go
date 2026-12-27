@@ -16,6 +16,7 @@ package guards
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -197,6 +198,81 @@ func (m *Manager) withKey(op func(key []byte) error) error {
 	}
 	if !found {
 		t.Errorf("a WithBytes in withKey was not reported: %v", result.Findings)
+	}
+}
+
+// TestCustodyForwardedBorrowsAreFoundByType: a method is known by the types behind it, not
+// by the name of the wrapper, and a wrapper that is only handed on is not a borrow.
+func TestCustodyForwardedBorrowsAreFoundByType(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"internal/luks/manager.go": anchorOnly,
+		"pkg/p/p.go": `package p
+
+import "github.com/jeremyhahn/go-enclave"
+
+type Sealed struct{ enclave.ByteAccess }
+
+type sealedToo[K enclave.ByteAccess] struct {
+	Sealed
+	key K
+}
+
+func (s *sealedToo[K]) WithBytes(fn func([]byte) error) error { return nil }
+
+func generic(k *sealedToo[Sealed]) error { return k.WithBytes(nil) }
+
+func unnamed(k interface{ WithBytes(func([]byte) error) error }) error { return k.WithBytes(nil) }
+
+func narrower(k interface{ WithBytes([]byte) error }) error { return k.WithBytes(nil) }
+
+func handedOn(enc enclave.ByteAccess, use func(enclave.ByteAccess) error) error {
+	return use(Sealed{enc})
+}
+`,
+	})
+
+	result, err := KeyMaterialCustody().Scan(root)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	var from []string
+	for _, finding := range result.Findings {
+		_, after, _ := strings.Cut(finding.Message, " is called from ")
+		name, _, _ := strings.Cut(after, ",")
+		from = append(from, name)
+	}
+	if want := []string{"pkg/p.generic", "pkg/p.unnamed"}; !slices.Equal(from, want) {
+		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
+	}
+}
+
+// TestCustodyFindsABorrowWithoutAnImportOfTheEnclave: a package can get an enclave from
+// another one and read it without ever importing go-enclave.
+func TestCustodyFindsABorrowWithoutAnImportOfTheEnclave(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"internal/luks/manager.go": anchorOnly,
+		"pkg/p/p.go": `package p
+
+import "github.com/jeremyhahn/go-blockstore/internal/luks"
+
+func read(provider luks.KeyProvider) error {
+	key, err := provider(nil, "")
+	if err != nil {
+		return err
+	}
+	return key.WithBytes(nil)
+}
+`,
+	})
+
+	result, err := KeyMaterialCustody().Scan(root)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].File != "pkg/p/p.go" {
+		t.Errorf("want one finding in pkg/p/p.go, got %v", result.Findings)
 	}
 }
 
