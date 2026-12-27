@@ -1470,14 +1470,13 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 // stack whose volumes are the ones people restore from. A caller that means it
 // deletes the snapshots first, which is one more call and an explicit one.
 //
-// The refusal also removes a hazard that used to need careful ordering here.
-// Zeroing an origin that still has a snapshot is copy-on-write's worst case:
-// every block written pushes the block it replaced into the snapshot's CoW
-// area, so the wipe duplicates the very data it is destroying into extents
-// lvremove then frees. Measured on LVM 2.03.16, wiping a 64 MiB origin under
-// one snapshot drove CoW occupancy from 0% to 100% and overflowed the snapshot
-// into an unreadable state. With snapshots refused outright, a wipe can no
-// longer run under one.
+// The refusal also keeps a wipe from ever running under a snapshot. Zeroing an
+// origin that still has one is copy-on-write's worst case: every block written
+// pushes the block it replaced into the snapshot's CoW area, so the wipe
+// duplicates the very data it is destroying into extents lvremove then frees.
+// Measured on LVM 2.03.16, wiping a 64 MiB origin under one snapshot drove CoW
+// occupancy from 0% to 100% and overflowed the snapshot into an unreadable
+// state.
 //
 // With Options.WipeOnDelete the volume is zero-filled first, so its contents do
 // not linger in the free extents LVM hands to the next volume. See the package
