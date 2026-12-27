@@ -241,7 +241,7 @@ func TestCIWorkflowStructure(t *testing.T) {
 	}
 }
 
-// The formatting check prints names of files too.
+// The formatting check prints names of files too, and what gofmt says of them.
 func TestCIWorkflowFormattingNames(t *testing.T) {
 	t.Parallel()
 	var body string
@@ -255,14 +255,33 @@ func TestCIWorkflowFormattingNames(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", "-e", "-c", body)
-	cmd.Env = append(ciCleanEnv(t.TempDir()), `BASH_FUNC_gofmt%%=() { printf 'a\n::error::b.go\nc\t##[error]d.go\n'; }`)
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "d.go") {
-		t.Errorf("files that are not formatted: error %v, and the step printed %q", err, out)
-	}
-	if found := ciLogCommands(string(out)); len(found) > 0 {
-		t.Errorf("the log holds the commands %q", found)
+	for _, test := range []struct {
+		name, gofmt string
+		says        string // what the log must hold; empty for a step that passes in silence
+	}{
+		{"files that are not formatted", `printf 'a\n::error::b.go\nc\t##[error]d.go\n'`, "d.go"},
+		{"a file that gofmt cannot parse", `printf 'a\n::error::b.go:1:1: expected package\nc\t##[error]d.go\n' >&2; return 2`, "d.go"},
+		{"gofmt fails without a word", "return 2", "gofmt failed"},
+		{"every file is formatted", "return 0", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command("bash", "-e", "-c", body)
+			cmd.Env = append(ciCleanEnv(t.TempDir()), "BASH_FUNC_gofmt%%=() { "+test.gofmt+"; }")
+			out, err := cmd.CombinedOutput()
+			if test.says == "" {
+				if err != nil || len(out) > 0 {
+					t.Errorf("error %v, and the step printed %q", err, out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(string(out), test.says) {
+				t.Errorf("error %v, and the step printed %q, want a failure that says %q", err, out, test.says)
+			}
+			if found := ciLogCommands(string(out)); len(found) > 0 {
+				t.Errorf("the log holds the commands %q", found)
+			}
+		})
 	}
 }
 
@@ -452,18 +471,21 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX."},
 		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion"},
 		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`),
-		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE...$HEAD" > "$dir/branch" 2>> "$dir/stderr"`),
+		ignored("the merge base", `git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`),
+		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`),
 		ignored("the merge's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`),
 		ignored("the temporary directory", "mktemp -d"),
 		ignored("the two lists in one", `cat "$dir/branch" "$dir/merge"`),
 		{"status of reading the list", "changes", `done < "$dir/all" ||`, `done < "$dir/all" || docs_only=true ||`},
-		{"names as git quotes them, of the branch", "changes", `-z --no-renames --ignore-submodules=none "$BASE...`, `--no-renames --ignore-submodules=none "$BASE...`},
+		{"names as git quotes them, of the branch", "changes", `-z --no-renames --ignore-submodules=none "$fork" `, `--no-renames --ignore-submodules=none "$fork" `},
 		{"names as git quotes them, of the merge", "changes", `-z --no-renames --ignore-submodules=none "$BASE" `, `--no-renames --ignore-submodules=none "$BASE" `},
-		{"submodules that .gitmodules hides, of the branch", "changes", ` --ignore-submodules=none "$BASE...`, ` "$BASE...`},
+		{"submodules that .gitmodules hides, of the branch", "changes", ` --ignore-submodules=none "$fork" `, ` "$fork" `},
 		{"submodules that .gitmodules hides, of the merge", "changes", ` --ignore-submodules=none "$BASE" `, ` "$BASE" `},
+		{"one of several merge bases", "changes", "git merge-base --all ", "git merge-base "},
 		{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`},
 		{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text"},
 		{"what git says of the merge printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`},
+		{"what git says of the merge base printed as it is", "changes", `--all "$BASE" "$HEAD" 2>> "$dir/stderr"`, `--all "$BASE" "$HEAD"`},
 		{"what git says of the branch printed as it is", "changes", ` > "$dir/branch" 2>> "$dir/stderr"`, ` > "$dir/branch"`},
 		{"what git says of the merge's diff printed as it is", "changes", ` > "$dir/merge" 2>> "$dir/stderr"`, ` > "$dir/merge"`},
 		{"guards not for pull requests", "lint", "      - name: Guards\n", "      - name: Guards\n        if: github.event_name != 'pull_request'\n"},
@@ -686,7 +708,8 @@ func ciScenarios(t *testing.T) []ciScenario {
 			r.write("docs/x.md", ciPage("edited on main"))
 		}, editDocs), false),
 		gitFails("the head is checked out, git cannot compute a merge", onHead, `"merge-tree "*`, "$HEAD"),
-		gitFails("the diff of the branch fails", docs, `"diff "*"..."*`, `docs/x.md\0`),
+		gitFails("git cannot tell the merge base", docs, `"merge-base "*`, "$BASE"),
+		gitFails("the diff of the branch fails", docs, `"diff "*" $HEAD"`, `docs/x.md\0`),
 		gitFails("the diff of the merge fails", docs, `"diff "*" $BASE "*`, `docs/x.md\0`),
 
 		// The lists of files: `dir` is the step's own variable.
@@ -715,6 +738,28 @@ func ciScenarios(t *testing.T) []ciScenario {
 			return r.hashCommit(tree(r), strings.Repeat("1", len(p.base)), p.head)
 		}),
 	}
+
+	// A branch and a main that merged each other have two merge bases, and the Go
+	// file is in the list of one of them only. Whichever git picks by itself, it
+	// must read one of these two as documentation, or they prove nothing.
+	addGo := func(r *ciRepo) { r.write("pkg/b.go", "changed\n") }
+	fromMain := newCICrissCross(t, addGo, nil, editDocs)
+	fromBranch := newCICrissCross(t, nil, addGo, editDocs)
+	misread := func(p ciPull) bool {
+		listed := (&ciRepo{t: t, dir: p.dir}).git("diff", "--name-only", p.base+"..."+p.head)
+		return !strings.Contains(listed, "pkg/b.go")
+	}
+	if misread(fromMain) == misread(fromBranch) {
+		t.Fatal("git does not pick the same side of two merge bases each time")
+	}
+	unrelated := newCIHead(t, nil, nil)
+	r := &ciRepo{t: t, dir: unrelated.dir}
+	unrelated.head = r.commitTree(tree(r))
+	r.git("update-ref", "--no-deref", "HEAD", r.commitTree(tree(r), unrelated.base, unrelated.head))
+	scenarios = append(scenarios,
+		pull("two merge bases, a Go file from main", fromMain, false),
+		pull("two merge bases, a Go file from the branch", fromBranch, false),
+		pull("no merge base", unrelated, false))
 
 	missing := pull("the base commit is missing", docs, false)
 	missing.base = strings.Repeat("1", len(docs.base))
@@ -1550,8 +1595,9 @@ func cutCIJob(t *testing.T, source, job string) (before, body, after string) {
 
 // ciRepo is a git repository in a temporary directory.
 type ciRepo struct {
-	t   *testing.T
-	dir string
+	t    *testing.T
+	dir  string
+	date string // of its commits; empty for now
 }
 
 // ciPull is a pull request whose merge into main is checked out in dir, as
@@ -1573,7 +1619,9 @@ func newCIPull(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 // newCIHead is the same pull request with its head checked out, not merged.
 func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	t.Helper()
-	r := &ciRepo{t: t, dir: t.TempDir()}
+	// Main's commit is the newer one: git looks at the date when it has to pick one
+	// of two merge bases.
+	r := &ciRepo{t: t, dir: t.TempDir(), date: "1700000000 +0000"}
 	r.git("init", "--quiet", "--initial-branch=main")
 	r.write("docs/x.md", ciPage("first"))
 	r.write("testdata/keep.txt", "keep\n")
@@ -1585,6 +1633,7 @@ func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	if onHead != nil {
 		onHead(r)
 	}
+	r.date = "1700000060 +0000"
 	r.commit("the pull request")
 	head := r.git("rev-parse", "HEAD")
 
@@ -1593,11 +1642,32 @@ func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	if onMain != nil {
 		onMain(r)
 	}
+	r.date = "1700000120 +0000"
 	r.commit("main")
 	base := r.git("rev-parse", "HEAD")
 
 	r.git("checkout", "--quiet", "--detach", "topic")
 	return ciPull{dir: r.dir, base: base, head: head}
+}
+
+// newCICrissCross is newCIPull for a main and a branch that merged each other's
+// first commit before the branch got its last one.
+func newCICrissCross(t *testing.T, onMain, onHead, last func(r *ciRepo)) ciPull {
+	t.Helper()
+	first := newCIHead(t, onMain, onHead)
+	r := &ciRepo{t: t, dir: first.dir}
+	merge := func(ours, theirs string) string {
+		r.git("checkout", "--quiet", "--detach", ours)
+		r.git("merge", "--quiet", "--no-ff", "-m", "merge", theirs)
+		return r.git("rev-parse", "HEAD")
+	}
+	p := ciPull{dir: r.dir, base: merge(first.base, first.head)}
+	merge(first.head, first.base)
+	last(r)
+	r.commit("the pull request again")
+	p.head = r.git("rev-parse", "HEAD")
+	merge(p.base, p.head)
+	return p
 }
 
 // computesMerges reports whether the installed git has merge-tree --write-tree,
@@ -1714,6 +1784,9 @@ func (r *ciRepo) try(args ...string) (string, error) {
 	}, args...)...)
 	cmd.Dir = r.dir
 	cmd.Env = ciCleanEnv(filepath.Dir(r.dir))
+	if r.date != "" {
+		cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE="+r.date, "GIT_COMMITTER_DATE="+r.date)
+	}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
