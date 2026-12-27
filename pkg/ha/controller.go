@@ -278,7 +278,7 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 		}
 		c.cfg.Logger.Error("reading replication state failed",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", err)
-		v.failed(fmt.Errorf("reading the replication state of %q: %w", v.volID, err))
+		v.failed(&VolumeError{Op: "reading the replication state of", VolumeID: v.volID, Err: err})
 		return
 	}
 	v.observed(repl)
@@ -293,7 +293,10 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 		if ok, reason := adoptEligibility(repl); !ok {
 			c.cfg.Logger.Warn("the local copy is primary but will not be announced as serving",
 				"node", c.cfg.NodeID, "volume", v.volID, "conn", string(repl.Conn), "reason", reason)
-			v.refused(fmt.Errorf("%w: %q is primary and %s: %s", ErrNotServiceable, v.volID, repl.Conn, reason))
+			v.refused(&VolumeError{
+				VolumeID: v.volID, Detail: " is primary and " + string(repl.Conn) + ": " + reason,
+				Sentinel: ErrNotServiceable,
+			})
 			return
 		}
 		v.promoted()
@@ -303,7 +306,10 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 	if ok, reason := promoteEligibility(repl); !ok {
 		c.cfg.Logger.Info("declining to promote",
 			"node", c.cfg.NodeID, "volume", v.volID, "conn", string(repl.Conn), "reason", reason)
-		v.refused(fmt.Errorf("%w: %q is %s: %s", ErrNotPromotable, v.volID, repl.Conn, reason))
+		v.refused(&VolumeError{
+			VolumeID: v.volID, Detail: " is " + string(repl.Conn) + ": " + reason,
+			Sentinel: ErrNotPromotable,
+		})
 		return
 	}
 
@@ -327,7 +333,7 @@ func (c *Controller) reconcile(leaseCtx context.Context, v *volume, lease common
 		c.cfg.Logger.Error("promotion failed",
 			"node", c.cfg.NodeID, "volume", v.volID, "err", promoteErr)
 		// The promotion failed, so drop any standing primary announcement.
-		v.promotionFailed(fmt.Errorf("promoting %q: %w", v.volID, promoteErr))
+		v.promotionFailed(&VolumeError{Op: "promoting", VolumeID: v.volID, Err: promoteErr})
 		return
 	}
 
