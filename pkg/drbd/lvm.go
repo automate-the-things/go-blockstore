@@ -134,13 +134,13 @@ func (e *lvEntry) usedBytes() (int64, error) {
 	raw := strings.TrimSpace(e.DataPercent)
 	if raw == "" {
 		if e.isSnapshot() && e.active() {
-			return 0, fmt.Errorf("lvs reported no data_percent for active snapshot %s/%s", e.VG, e.Name)
+			return 0, &LVMReportError{Field: fieldDataPercent, Ref: e.VG + "/" + e.Name}
 		}
 		return 0, nil
 	}
 	pct, err := parseLVMPercent(raw)
 	if err != nil {
-		return 0, fmt.Errorf("lvs reported data_percent %q for %s/%s: %w", e.DataPercent, e.VG, e.Name, err)
+		return 0, &LVMReportError{Field: fieldDataPercent, Value: e.DataPercent, Ref: e.VG + "/" + e.Name, Err: err}
 	}
 	return int64(float64(e.sizeBytes()) * pct / 100), nil
 }
@@ -228,11 +228,11 @@ func (p *Provider) lvs(ctx context.Context) ([]lvEntry, error) {
 		p.cfg.VG,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("listing logical volumes in %q: %w", p.cfg.VG, err)
+		return nil, &LVMError{Op: opListLVs, Ref: p.cfg.VG, Err: err}
 	}
 	var rep lvReport
 	if err := json.Unmarshal(out, &rep); err != nil {
-		return nil, fmt.Errorf("parsing lvs report for %q: %w", p.cfg.VG, err)
+		return nil, &LVMReportError{Ref: p.cfg.VG, Err: err}
 	}
 	var lvs []lvEntry
 	for _, r := range rep.Report {
