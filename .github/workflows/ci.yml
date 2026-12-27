@@ -5,7 +5,7 @@
 # fetched from github.com. Divergence outside the CUSTOMIZE blocks below is a
 # defect.
 #
-# TWO DELIBERATE DIVERGENCES FROM THE TEMPLATE.
+# THREE DELIBERATE DIVERGENCES FROM THE TEMPLATE.
 #
 # 1. AHEAD OF THE TEMPLATE (#30): the four tool-install
 # steps (golangci-lint, actionlint, gosec, govulncheck) no longer install over
@@ -20,6 +20,11 @@
 # does it in `preflight`. Drop this one at the template port, but keep its one
 # rule the template lacks: a file under a testdata/ directory, or a *.go file,
 # is never documentation. internal/guards/testdata/*/DEPLOY.md are fixtures.
+#
+# 3. NO actions/checkout (#107): it prints the names of files as git does, and the
+# host can take a command in one for its own. Lint, build, security and test begin
+# with the step `Check out the commit` instead, and `changes` fetches commits only.
+# A re-copy of the template would bring the action back, and the guards would fail.
 #
 # v1.14/v1.15 (automatethethings#207, #209, #211): lint and changes start at
 # once. build, security and test need only `changes`, which takes seconds, and
@@ -268,9 +273,42 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false  # no step below needs the token
+      # In place of actions/checkout, which prints what git prints: see the first
+      # step of `changes`. Four jobs begin with this step, with the same text;
+      # internal/guards/ci_workflow_test.go compares them. A fetch or a checkout that
+      # fails is an error here, and not a reason for more CI.
+      #
+      # It leaves what the steps below need: the files and a .git directory, with a
+      # detached HEAD at the commit of the event and no branch, tag or remote.
+      - name: Check out the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. The slash follows a symbolic link.
+          cd "${GITHUB_WORKSPACE:?}"
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          git init --quiet
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # In a container the workspace can belong to another user, and git would
+          # refuse to work in it.
+          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -494,9 +532,36 @@ jobs:
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false  # as in lint
+      # The same step as in lint, which says why.
+      - name: Check out the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. The slash follows a symbolic link.
+          cd "${GITHUB_WORKSPACE:?}"
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          git init --quiet
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # In a container the workspace can belong to another user, and git would
+          # refuse to work in it.
+          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -547,9 +612,36 @@ jobs:
       GOMEMLIMIT: 10GiB
       GOMAXPROCS: 8
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false  # as in lint, and this token can write findings
+      # The same step as in lint, which says why. This token can write findings.
+      - name: Check out the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. The slash follows a symbolic link.
+          cd "${GITHUB_WORKSPACE:?}"
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          git init --quiet
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # In a container the workspace can belong to another user, and git would
+          # refuse to work in it.
+          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -738,9 +830,36 @@ jobs:
     timeout-minutes: 15       # CUSTOMIZE: two packages of unit tests; the
                               # 900s go-test bound below fires first on a hang
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false  # as in lint, and the tests could read it
+      # The same step as in lint, which says why. The tests could read a token.
+      - name: Check out the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. The slash follows a symbolic link.
+          cd "${GITHUB_WORKSPACE:?}"
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -delete
+          git init --quiet
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # In a container the workspace can belong to another user, and git would
+          # refuse to work in it.
+          git -c safe.directory='*' -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null
+          git -c safe.directory='*' checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:

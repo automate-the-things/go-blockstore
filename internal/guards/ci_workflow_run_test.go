@@ -138,7 +138,7 @@ func TestCIWorkflowLintNames(t *testing.T) {
 	}
 	for _, place := range places {
 		job, step := place.job, place.step
-		t.Run(step, func(t *testing.T) {
+		t.Run(job+", "+step, func(t *testing.T) {
 			t.Parallel()
 			if err := checkCINames(source, job, step, t.TempDir()); err != nil {
 				t.Error(err)
@@ -170,7 +170,7 @@ func TestCIWorkflowLintNames(t *testing.T) {
 			if step == "Check formatting" && mistake.old == one {
 				continue // harmless there: the step takes both streams of its tool
 			}
-			t.Run(step+", "+mistake.name, func(t *testing.T) {
+			t.Run(job+", "+step+", "+mistake.name, func(t *testing.T) {
 				t.Parallel()
 				broken := replaceInCIStep(t, bare, job, "name: "+step+"\n", mistake.old, mistake.broken)
 				if checkCINames(broken, job, step, t.TempDir()) == nil {
@@ -184,9 +184,11 @@ func TestCIWorkflowLintNames(t *testing.T) {
 // ciKilled are the steps with an error of their own, for a tool that was killed.
 var ciKilled = map[string]bool{"Run gosec": true, "Run govulncheck": true}
 
-// ciCoverage stands in for go in the step that reads the coverage: the tests pass,
-// and the total is this. ciCompares stands in for bc, and knows two questions.
+// ciCovered is the step that reads the coverage. ciCoverage stands in for go there:
+// the tests pass, and the total is this. ciCompares stands in for bc, and knows two
+// questions.
 const (
+	ciCovered  = "Run tests with coverage"
 	ciCoverage = `[ "$1" != tool ] || builtin printf 'a.go:1:\tf\t0.0%%%%\ntotal:\t(statements)\t%s%%%%\n'`
 	ciCompares = `BASH_FUNC_bc%%=() { local sum; read -r sum; case "$sum" in "95.0 < 90") echo 0 ;; "89.9 < 90") echo 1 ;; *) return 1 ;; esac; }`
 )
@@ -199,6 +201,7 @@ func checkCINames(source, job, name, work string) error {
 		body := ciInterpolate(ciStepShell(source, job, name), map[string]any{"env.COVERAGE_THRESHOLD": "90"})
 		run := func(tool string) (stdout, stderr string, status int) {
 			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted, ciCompares,
+				"GITHUB_WORKSPACE="+work, "SERVER=https://host", "REPOSITORY=a/b", "COMMIT=c", "TOKEN="+ciSecret,
 				"BASH_FUNC_"+ciPrints[job][name]+"%%=() { "+tool+"; }")
 			return runCIBody(body, work, env)
 		}
@@ -222,7 +225,7 @@ func checkCINames(source, job, name, work string) error {
 		// A tool that is content: nothing but the stop, with another token, and
 		// what the step itself says.
 		content, own := "return 0", ""
-		if job == "test" {
+		if name == ciCovered {
 			content, own = fmt.Sprintf(ciCoverage, "95.0"), "Total coverage: 95.0%\n"
 		}
 		again, stderr, status := run(content)
@@ -238,7 +241,7 @@ func checkCINames(source, job, name, work string) error {
 		}
 
 		// The total is read from stdout alone, whatever go says beside it.
-		if job == "test" {
+		if name == ciCovered {
 			for total, want := range map[string]int{"95.0": 0, "89.9": 1} {
 				stdout, _, status := run(`builtin printf '%s' "$SAYS" >&2; ` + fmt.Sprintf(ciCoverage, total))
 				if status != want || !strings.Contains(stdout, "\nTotal coverage: "+total+"%\n") || len(ciLive(stdout)) > 0 {
