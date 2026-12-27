@@ -105,10 +105,11 @@ jobs:
   #
   # Any doubt is `false`, which runs everything: another event, the label
   # `ci:full`, a checkout that failed or is neither this head nor its merge into
-  # the event's base, a merge with a conflict or that git cannot compute, a diff
-  # that fails or is empty, a list of files that cannot be written or read to its
-  # end. The label is read from the event, so put it on before the push that
-  # should run in full; a re-run reads the old event.
+  # the event's base, a merge with a conflict or that git cannot compute, a branch
+  # with no merge base or more than one, a diff that fails or is empty, a list of
+  # files that cannot be written or read to its end. The label is read from the
+  # event, so put it on before the push that should run in full; a re-run reads the
+  # old event.
   # internal/guards/ci_workflow_test.go runs all of this.
   changes:
     name: Changes
@@ -172,11 +173,14 @@ jobs:
           # What git complains about can be text of the pull request: see `show`.
           elif [ "$merge" = "$HEAD" ] && ! merge=$(git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"); then
             echo "::warning::could not merge $HEAD into $BASE: full CI"
+          # Of two merge bases git would take one, and only the other may show a Go file.
+          elif ! fork=$(git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr") || [[ ! "$fork" =~ ^[0-9a-f]+$ ]]; then
+            echo "::warning::$BASE and $HEAD do not have exactly one merge base: full CI"
           # --no-renames: a Go file renamed to .md also lists the Go file.
           # --ignore-submodules=none: .gitmodules can hide a submodule that moved.
           # -z: the real names, each ended by a NUL. No variable can hold that.
-          elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$BASE...$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
-            echo "::warning::could not diff $BASE...$HEAD: full CI"
+          elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
+            echo "::warning::could not diff $fork with $HEAD: full CI"
           elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $BASE with the merge: full CI"
           elif [ ! -s "$dir/branch" ] || [ ! -s "$dir/merge" ]; then
@@ -250,11 +254,11 @@ jobs:
 
       - name: Check formatting
         run: |
-          UNFORMATTED=$(gofmt -l .)
-          if [ -n "${UNFORMATTED}" ]; then
+          # Both streams: gofmt names a file it cannot parse on stderr.
+          if ! UNFORMATTED=$(gofmt -l . 2>&1) || [ -n "${UNFORMATTED}" ]; then
             # Quoted, on one line: see `show` in the changes job.
             printf -v UNFORMATTED '%q' "${UNFORMATTED}"
-            echo "Files not formatted: ${UNFORMATTED//'##['/'##\['}"; exit 1
+            echo "Files not formatted, or gofmt failed: ${UNFORMATTED//'##['/'##\['}"; exit 1
           fi
 
       - name: Vet
