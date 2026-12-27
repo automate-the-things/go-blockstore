@@ -112,10 +112,10 @@ var (
 	// its backend-specific "lease held" condition to this sentinel so callers
 	// remain backend-agnostic.
 	//
-	// Implementations WRAP the backend error rather than returning the bare
-	// sentinel, so that both survive:
+	// Implementations WRAP the backend error in a typed error rather than
+	// returning the bare sentinel, so that both survive:
 	//
-	//	return fmt.Errorf("%w: %w", common.ErrLeaseHeld, heldErr)
+	//	func (e *LeaseError) Unwrap() []error { return []error{common.ErrLeaseHeld, e.Err} }
 	//
 	// errors.Is(err, ErrLeaseHeld) then matches for the portable branch, while
 	// errors.As still recovers the backend error and the detail it carries —
