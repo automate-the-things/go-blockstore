@@ -161,11 +161,7 @@ func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error
 		if lvs[i].isSnapshot() {
 			continue
 		}
-		finding, found, err := p.inspectMapping(ctx, &lvs[i], owner)
-		if err != nil {
-			return findings, err
-		}
-		if found {
+		if finding, found := p.inspectMapping(ctx, &lvs[i], owner); found {
 			findings = append(findings, finding)
 		}
 	}
@@ -173,8 +169,9 @@ func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error
 	return findings, nil
 }
 
-// inspectMapping decides about one volume's mapping, if it has one.
-func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingOwner) (MappingFinding, bool, error) {
+// inspectMapping decides about one volume's mapping, and reports whether it has
+// one. A mapping that cannot be read is a finding, not an error.
+func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingOwner) (finding MappingFinding, found bool) {
 	name := p.mappingName(lv.Name)
 
 	info, open, err := p.luks.Mapping(ctx, name)
@@ -185,13 +182,13 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 			Mapping:  name,
 			Verdict:  VerdictUnattributable,
 			Reason:   "the mapping's backing device could not be established: " + err.Error(),
-		}, true, nil
+		}, true
 	}
 	if !open {
-		return MappingFinding{}, false, nil
+		return MappingFinding{}, false
 	}
 
-	finding := MappingFinding{
+	finding = MappingFinding{
 		VolumeID:  lv.Name,
 		Mapping:   name,
 		Backing:   info.Backing,
@@ -204,11 +201,11 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 	case idErr != nil:
 		finding.Verdict = VerdictUnattributable
 		finding.Reason = "the volume's own device identity could not be read: " + idErr.Error()
-		return finding, true, nil
+		return finding, true
 	case info.BackingID != wantID:
 		finding.Verdict = VerdictUnattributable
 		finding.Reason = fmt.Sprintf("the mapping decrypts %s, not this volume (%s)", info.BackingID, wantID)
-		return finding, true, nil
+		return finding, true
 	}
 
 	// Nothing here tears anything down; the verdicts are a classification. VerdictOrphaned needs this node and an ended boot; the oracle is consulted only for this node's running boot.
@@ -230,7 +227,7 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 		finding.Verdict = VerdictOrphaned
 		finding.Reason = "made by this node on a boot that has ended, so nothing holding it can still exist"
 	}
-	return finding, true, nil
+	return finding, true
 }
 
 // madeOnThisBoot is the half of every same-boot reason that is established
