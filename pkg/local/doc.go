@@ -21,7 +21,7 @@
 // A volume is a logical volume in one configured volume group, and its ID is
 // that logical volume's name. There is no sidecar metadata store and no
 // in-memory volume table — everything the provider needs to answer a question
-// it reads back from LVM, blkid and findmnt at the time it is asked. A provider
+// it reads back from LVM, blkid and the mount table at the time it is asked. A provider
 // restarted mid-flight therefore sees exactly what its predecessor saw, and two
 // processes pointed at the same volume group do not have to agree on anything
 // beyond the group's name. The cost is that most calls run a few commands
