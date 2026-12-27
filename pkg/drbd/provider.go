@@ -736,7 +736,10 @@ const labelPrefix = "drbd."
 func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resourceMeta) (minor, port int, err error) {
 	for k := range spec.Labels {
 		if strings.HasPrefix(k, labelPrefix) && k != LabelMinor && k != LabelPort {
-			return 0, 0, fmt.Errorf("%w: unknown label %q (this provider reads %s and %s)", common.ErrInvalidArgument, k, LabelMinor, LabelPort)
+			return 0, 0, &common.ArgumentError{
+				Name:   k,
+				Reason: fmt.Sprintf("unknown label %q (this provider reads %s and %s)", k, LabelMinor, LabelPort),
+			}
 		}
 	}
 
@@ -745,8 +748,10 @@ func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resou
 
 	switch {
 	case haveMinor != havePort:
-		return 0, 0, fmt.Errorf("%w: %s and %s must be given together: both are written into the resource file and both halves of the pair must agree on them",
-			common.ErrInvalidArgument, LabelMinor, LabelPort)
+		return 0, 0, &common.ArgumentError{
+			Name:   LabelMinor,
+			Reason: LabelMinor + " and " + LabelPort + " must be given together: both are written into the resource file and both halves of the pair must agree on them",
+		}
 
 	case !haveMinor:
 		return allocate(existing, p.cfg.MinorBase, p.cfg.PortBase)
@@ -763,10 +768,16 @@ func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resou
 	for i := range existing {
 		m := &existing[i]
 		if m.Minor == minor {
-			return 0, 0, fmt.Errorf("%w: %s %d is already used by volume %q", common.ErrInvalidArgument, LabelMinor, minor, m.Name)
+			return 0, 0, &common.ArgumentError{
+				Name:   LabelMinor,
+				Reason: fmt.Sprintf("%s %d is already used by volume %q", LabelMinor, minor, m.Name),
+			}
 		}
 		if m.Port == port {
-			return 0, 0, fmt.Errorf("%w: %s %d is already used by volume %q", common.ErrInvalidArgument, LabelPort, port, m.Name)
+			return 0, 0, &common.ArgumentError{
+				Name:   LabelPort,
+				Reason: fmt.Sprintf("%s %d is already used by volume %q", LabelPort, port, m.Name),
+			}
 		}
 	}
 	return minor, port, nil
