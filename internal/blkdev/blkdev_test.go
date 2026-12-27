@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,15 +257,30 @@ func TestErrorsCarryTheirContext(t *testing.T) {
 	}
 }
 
-func TestItoa(t *testing.T) {
+// TestZeroOutErrorPrintsItsNumbersInFull reads the offset and the size back out
+// of the message, up to both ends of the range an int64 holds.
+func TestZeroOutErrorPrintsItsNumbersInFull(t *testing.T) {
 	cases := map[int64]string{
 		0: "0", 1: "1", 9: "9", 10: "10", 4096: "4096",
 		-1: "-1", -4096: "-4096",
-		9223372036854775807: "9223372036854775807",
+		math.MaxInt64: "9223372036854775807",
+		math.MinInt64: "-9223372036854775808",
 	}
 	for in, want := range cases {
-		if got := itoa(in); got != want {
-			t.Errorf("itoa(%d) = %q, want %q", in, got, want)
+		offsetErr := &ZeroOutError{Device: "/dev/a", Offset: in, Err: ErrNegativeOffset}
+		wantText := "blkdev: zeroing /dev/a from offset " + want + ": " + ErrNegativeOffset.Error()
+		if got := offsetErr.Error(); got != wantText {
+			t.Errorf("ZeroOutError with offset %d = %q, want %q", in, got, wantText)
+		}
+
+		// Only a size that was determined is printed.
+		if in <= 0 {
+			continue
+		}
+		sizeErr := &ZeroOutError{Device: "/dev/a", Size: in, Err: ErrOffsetPastEnd}
+		wantText = "blkdev: zeroing /dev/a from offset 0 of " + want + " bytes: " + ErrOffsetPastEnd.Error()
+		if got := sizeErr.Error(); got != wantText {
+			t.Errorf("ZeroOutError with size %d = %q, want %q", in, got, wantText)
 		}
 	}
 }
