@@ -98,9 +98,14 @@ func (l lvInfo) active() bool {
 // size. There should be at most one; LVM will happily hold several, so the
 // caller decides what to do about it rather than this silently picking.
 func (l lvInfo) luksHeaderTags() []string {
+	return l.tagsWithPrefix(encryptedTagPrefix)
+}
+
+// tagsWithPrefix returns the volume's tags that start with prefix, in the order LVM reported them.
+func (l lvInfo) tagsWithPrefix(prefix string) []string {
 	var found []string
 	for _, t := range l.Tags {
-		if strings.HasPrefix(t, encryptedTagPrefix) {
+		if strings.HasPrefix(t, prefix) {
 			found = append(found, t)
 		}
 	}
@@ -251,9 +256,10 @@ func (p *Provider) listLVs(ctx context.Context) ([]lvInfo, error) {
 	return infos, nil
 }
 
-// parseLVNumber reads a numeric lvs column, refusing anything not finite and non-negative; maxInt64Float is 2^63, refused rather than converted.
+// maxInt64Float is 2^63, the first float64 too large for an int64.
 const maxInt64Float = float64(math.MaxInt64)
 
+// parseLVNumber reads a numeric lvs column, refusing anything not finite and non-negative, and anything from maxInt64Float up.
 func parseLVNumber(raw string) (float64, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -411,7 +417,9 @@ func (p *Provider) deleteHeaderTags(ctx context.Context, name string, tags []str
 	return nil
 }
 
-// retagLUKSHeader sets the header tag to want in one lvchange (--deltag then --addtag), so the volume is never untagged or double-tagged.
+// retagLUKSHeader replaces the stale tags with want in one lvchange (--deltag
+// then --addtag), so the volume is never untagged or double-tagged. It serves
+// any tag: the header tag and the ownership record both go through it.
 func (p *Provider) retagLUKSHeader(ctx context.Context, name string, stale []string, want string) error {
 	args := make([]string, 0, 2*len(stale)+3)
 	for _, tag := range stale {
@@ -489,7 +497,7 @@ func dmName(vg, lv string) string {
 // mountpointsFor returns every path the volume is mounted at, matched by major:minor; an unreadable mount table is an error.
 func (p *Provider) mountpointsFor(ctx context.Context, device string) ([]string, error) {
 	if device == "" {
-		return nil, nil
+		return []string{}, nil
 	}
 	return p.mountTable.MountPointsFor(ctx, device)
 }
@@ -497,7 +505,7 @@ func (p *Provider) mountpointsFor(ctx context.Context, device string) ([]string,
 // visibleMountpointsFor returns the paths where the volume is the visible filesystem, the set safe to unmount by path.
 func (p *Provider) visibleMountpointsFor(ctx context.Context, device string) ([]string, error) {
 	if device == "" {
-		return nil, nil
+		return []string{}, nil
 	}
 	return p.mountTable.VisibleMountPointsFor(ctx, device)
 }

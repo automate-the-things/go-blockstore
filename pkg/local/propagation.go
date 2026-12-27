@@ -52,7 +52,7 @@ var errUnwindTargetTakenOver = mountguard.ErrTargetTakenOver
 // order, for the error a misspelling produces.
 func mountPropagationSpellings() []string { return mountguard.Spellings() }
 
-// mountGuard is this provider's policy over its mount table, built per call so Posture reports the same value.
+// mountGuard is this provider's policy over its mount table.
 func (p *Provider) mountGuard() mountguard.Guard {
 	return mountguard.Guard{Policy: p.mountPropagation, Table: p.mountTable}
 }

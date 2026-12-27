@@ -192,20 +192,22 @@ type resourceMeta struct {
 	// device. Mount uses it when MountOptions.FSType does not override it.
 	FSType string `json:"fs_type,omitempty"`
 
-	// FSGrowPending records that the device reached SizeBytes while the
-	// filesystem on it could not be reached from this node's state — a
-	// Resize, or a restore that grew, run while the volume was Secondary,
-	// where DRBD will not open the device and an encrypted volume's container
-	// is closed. The device half of a resize is done and recorded; this says
-	// the filesystem half is owed, and Mount pays it: once the volume is
-	// mounted both filesystems this package manages grow online, resize2fs
-	// without a check and xfs_growfs by its only route.
+	// FSGrowPending records that a Resize, or a restore that grew, did the
+	// device half while the filesystem could not be grown from this node's
+	// state: the volume was Secondary, where DRBD will not open the device; an
+	// encrypted volume's container was closed; or the filesystem was an
+	// unmounted XFS, which has no offline grow. The device half is done and
+	// recorded; this says the filesystem half is owed, and the next writable
+	// Mount pays it: once the volume is mounted both filesystems this package
+	// manages grow online, resize2fs without a check and xfs_growfs by its only
+	// route. A read-only Mount cannot grow a filesystem and leaves it owed. A
+	// repeated Resize that does grow the filesystem clears it too.
 	//
 	// IT IS THIS NODE'S BOOKKEEPING, NOT THE PAIR'S. The filesystem is
 	// replicated and the record is not, so the peer may have grown the
 	// filesystem online after this node's Resize deferred it — the ordinary
-	// order, Secondary first and then the mounted Primary. That is why the
-	// debt is paid with an ONLINE grow that is idempotent and cheap when there
+	// order, Secondary first and then the mounted Primary. That is why Mount
+	// pays the debt with an ONLINE grow that is idempotent and cheap when there
 	// is nothing to do, and never with the offline route, which begins with a
 	// forced e2fsck of the whole filesystem: a flag that can over-report must
 	// not cost a full check each time it does.
@@ -296,11 +298,11 @@ func (p *Provider) listMeta() ([]resourceMeta, error) {
 	entries, err := os.ReadDir(p.cfg.StateDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return []resourceMeta{}, nil
 		}
 		return nil, fmt.Errorf("listing state directory %q: %w", p.cfg.StateDir, err)
 	}
-	var out []resourceMeta
+	out := []resourceMeta{}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue

@@ -44,8 +44,7 @@ import (
 //
 // NOTE: this seam is duplicated. pkg/local defines an equivalent one for the
 // same reason, and neither can import the other without pkg/common growing a
-// dependency this package is not free to add. Unifying them in pkg/common is
-// left to the HA wave; see the report on issue #3.
+// dependency this package is not free to add.
 type CommandRunner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }

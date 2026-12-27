@@ -13,7 +13,10 @@
 
 package blkdev
 
-import "errors"
+import (
+	"errors"
+	"strconv"
+)
 
 var (
 	// ErrNegativeOffset reports an offset below zero.
@@ -81,9 +84,9 @@ type ZeroOutError struct {
 }
 
 func (e *ZeroOutError) Error() string {
-	msg := "blkdev: zeroing " + e.Device + " from offset " + itoa(e.Offset)
+	msg := "blkdev: zeroing " + e.Device + " from offset " + strconv.FormatInt(e.Offset, 10)
 	if e.Size > 0 {
-		msg += " of " + itoa(e.Size) + " bytes"
+		msg += " of " + strconv.FormatInt(e.Size, 10) + " bytes"
 	}
 	return msg + ": " + e.Err.Error()
 }
@@ -104,26 +107,3 @@ func (e *SizeError) Error() string {
 }
 
 func (e *SizeError) Unwrap() error { return e.Err }
-
-// itoa formats without fmt, so these errors carry no formatting dependency.
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	negative := n < 0
-	if negative {
-		n = -n
-	}
-	var digits [24]byte
-	i := len(digits)
-	for n > 0 {
-		i--
-		digits[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if negative {
-		i--
-		digits[i] = '-'
-	}
-	return string(digits[i:])
-}

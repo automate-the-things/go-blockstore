@@ -971,6 +971,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	// Check the target with mount.Check before the format; Mount pins it again.
 	if targetErr := mount.Check(target); targetErr != nil {
+		// A symlinked target is already reported as an invalid argument.
+		if errors.Is(targetErr, common.ErrInvalidArgument) {
+			return fmt.Errorf("mount target %q: %w", target, targetErr)
+		}
 		return fmt.Errorf("%w: mount target %q: %w", common.ErrInvalidArgument, target, targetErr)
 	}
 
@@ -981,6 +985,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return err
 	}
 	fsType = onDisk
+	// ensureFilesystem updates the stored record only; the deferred grow below reads this one.
+	meta.FSType = onDisk
 
 	flags, data := mount.Arguments(opts.ReadOnly, opts.Flags)
 	if err := p.mounter.Mount(ctx, dev, target, fsType, flags, data); err != nil {
@@ -993,7 +999,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Pay a deferred grow after mounting, where ext4 and XFS both grow online; see FSGrowPending.
-	if meta.FSGrowPending {
+	// A read-only mount cannot be grown, so the grow stays owed to the next writable one.
+	if meta.FSGrowPending && !opts.ReadOnly {
 		if err := p.payDeferredGrow(ctx, &meta, target); err != nil {
 			return err
 		}
@@ -1511,17 +1518,12 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 // removed, so its contents do not linger in the free extents LVM hands to the
 // next volume. See that field for what the wipe covers and what it does not.
 //
-// The snapshot refusal above is also what makes that wipe safe to run
-// unconditionally, and it is worth saying why rather than leaving it to
-// coincidence. Zeroing an origin that still has a snapshot is copy-on-write's
-// worst case: every block written pushes the block it replaced into the
-// snapshot's CoW area, so the wipe duplicates the very data it is destroying
-// into extents lvremove then frees. Measured by the local lane on LVM 2.03.16,
-// wiping a 64 MiB origin under one snapshot drove CoW occupancy from 0% to 100%
-// and overflowed the snapshot into an unreadable state. Because a volume with
-// snapshots never reaches the wipe here, that trap is unreachable rather than
-// merely avoided by ordering — but it becomes reachable the moment the refusal
-// is relaxed, so the two belong together.
+// The snapshot refusal above is also what makes that wipe safe. Zeroing an
+// origin that has a snapshot pushes every replaced block into the snapshot's
+// copy-on-write area: it copies the data being destroyed into extents lvremove
+// then frees, and it overflows the snapshot into an unreadable state (measured
+// on LVM 2.03.16). The refusal prevents that, and the wipe does not check for
+// snapshots itself, so the refusal must not be relaxed on its own.
 func (p *Provider) Delete(ctx context.Context, volID string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

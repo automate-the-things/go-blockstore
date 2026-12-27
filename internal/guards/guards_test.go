@@ -47,14 +47,13 @@ func fixture(t *testing.T, name string) string {
 //
 // # Why exact locations and not "it found something"
 //
-// The first version of the test below asserted only len(Findings) > 0, and
-// mutation testing on 2026-09-04 killed it: deleting "Skip" from skipMethods,
-// and deleting "|| true" from failOpenPatterns, each left it GREEN. The
-// fixtures hold several violations apiece, so a scanner that lost the ability
-// to see one of them still fired on the rest and the count stayed non-zero.
+// The fixtures hold several violations apiece. Asserting only len(Findings) > 0
+// would stay GREEN with "Skip" deleted from skipMethods, or "|| true" deleted
+// from failOpenPatterns: a scanner that lost the ability to see one violation
+// still fires on the rest, and the count stays non-zero.
 //
 // A positive control that any surviving detection satisfies is not a positive
-// control for the detection you removed. So the fixtures now carry one
+// control for the detection you removed. So the fixtures carry one
 // violation per recognized SPELLING — each receiver, each method, each
 // exit-swallow form, each file type — and the assertion is set equality:
 // nothing missing, and nothing extra either, because a scanner that started
@@ -69,6 +68,23 @@ var plantedViolations = map[string][]Finding{
 		{File: "skip_fixture.go", Line: 40}, // b.Skip
 		{File: "skip_fixture.go", Line: 44}, // f.Skip
 		{File: "skip_fixture.go", Line: 48}, // tb.Skip
+		// A handle recognized by its declared type, under an import of another name.
+		{File: "skip_handles_fixture.go", Line: 11}, // a *testing.T parameter
+		{File: "skip_handles_fixture.go", Line: 15}, // a *testing.B parameter
+		{File: "skip_handles_fixture.go", Line: 19}, // a *testing.F parameter
+		{File: "skip_handles_fixture.go", Line: 23}, // a testing.TB parameter
+		{File: "skip_handles_fixture.go", Line: 28}, // a declared variable
+		{File: "skip_handles_fixture.go", Line: 31}, // an assigned variable
+		{File: "skip_handles_fixture.go", Line: 36}, // a function literal's parameter
+		{File: "skip_handles_fixture.go", Line: 45}, // a struct field
+		{File: "skip_handles_fixture.go", Line: 53}, // an embedded handle
+		{File: "skip_handles_fixture.go", Line: 57}, // Short through the renamed import
+		// A conventional name whose type the file does not settle.
+		{File: "skip_handles_fixture.go", Line: 64}, // a type declared elsewhere
+		{File: "skip_handles_fixture.go", Line: 73}, // an interface
+		{File: "skip_handles_fixture.go", Line: 78}, // b, of a type declared elsewhere
+		{File: "skip_handles_fixture.go", Line: 79}, // f, of a type declared elsewhere
+		{File: "skip_handles_fixture.go", Line: 80}, // tb, of a type declared elsewhere
 	},
 	"no-unexplained-fail-open": {
 		{File: "Makefile", Line: 5},   // a Makefile recipe, not only .sh
@@ -78,6 +94,12 @@ var plantedViolations = map[string][]Finding{
 		{File: "run.sh", Line: 12},    // || :
 		{File: "run.sh", Line: 14},    // ||:
 		{File: "run.sh", Line: 17},    // a trailing comment stating no reason
+		{File: "hash.sh", Line: 6},    // "#" in double quotes
+		{File: "hash.sh", Line: 8},    // $#
+		{File: "hash.sh", Line: 10},   // ${#list[@]}
+		{File: "hash.sh", Line: 12},   // ' # ' in single quotes
+		{File: "hash.sh", Line: 14},   // a "#" after an escaped quote
+		{File: "hash.sh", Line: 16},   // an escaped "#"
 	},
 	"privileged-is-never-a-remedy": {
 		{File: "DEPLOY.md", Line: 3},  // prose offering the flag
@@ -453,5 +475,80 @@ func TestFailOpenSkipsOnlyTheFleetManagedAutomerge(t *testing.T) {
 	}
 	if len(result.Findings) != 1 || result.Findings[0].File != ".github/workflows/ci.yml" {
 		t.Errorf("findings %v, want exactly one, in .github/workflows/ci.yml", result.Findings)
+	}
+}
+
+// TestFailOpenIgnoresOnlyComments pins where a "#" starts a comment: at the
+// start of a word outside quotes, and nowhere else.
+func TestFailOpenIgnoresOnlyComments(t *testing.T) {
+	for line, want := range map[string]bool{
+		`cmd || true`:               true,
+		`echo "#" || true`:          true,
+		`[ $# -eq 0 ] || true`:      true,
+		`n=${#a[@]} || true`:        true,
+		`echo a#b || true`:          true,
+		`cmd || true # why`:         true,
+		`# cmd || true`:             false,
+		`cmd # || true`:             false,
+		"cmd\t# || true":            false,
+		`cmd;# || true`:             false,
+		`echo "it's" # || true`:     false,
+		`echo 'a\' # || true`:       false,
+		`echo "a # b" # || true`:    false,
+		`cmd || die "no" # || true`: false,
+	} {
+		if got := isFailOpen(line); got != want {
+			t.Errorf("isFailOpen(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+// TestPrivilegedWarningMustApplyToTheFlag: a warning word elsewhere on the line
+// does not turn a recommendation into a warning.
+func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, text string
+		reported         bool
+	}{
+		{"avoid something else", "a.md", "Run the container with --privileged to avoid permission errors", true},
+		{"without something else", "a.md", "Pass --privileged and it starts without errors", true},
+		{"never something else", "a.md", "With --privileged the mount never fails", true},
+		{"negation in another clause", "a.md", "If it does not start, use --privileged", true},
+		{"preferred flag", "a.md", "We prefer to use --privileged", true},
+		{"flag over the alternative", "a.md", "Use --privileged rather than a capability", true},
+		{"needed flag", "a.md", "The container does not start without --privileged", true},
+		{"never without", "a.md", "Never run the plugin without --privileged", true},
+		{"previous sentence", "a.md", "Do not panic.\nUse --privileged", true},
+		{"comment above a command", "a.sh", "# never use\ndocker run --privileged busybox", true},
+
+		{"do not use", "a.md", "do not use --privileged", false},
+		{"contraction", "a.md", "Don't run the container with `--privileged`.", false},
+		{"never", "a.md", "**Never `--privileged`.** It grants every capability", false},
+		{"avoid", "a.md", "Avoid using --privileged", false},
+		{"without", "a.md", "Run the container without --privileged", false},
+		{"rather than", "a.md", "Grant CAP_SYS_ADMIN rather than --privileged", false},
+		{"instead of", "a.md", "Pass the device instead of --privileged", false},
+		{"prefer", "a.md", "Prefer one capability to --privileged", false},
+		{"no", "a.md", "There is no --privileged in this command", false},
+		{"not the fix", "a.md", "--privileged is not the fix", false},
+		{"not a remedy", "a.md", "`--privileged` is not a remedy", false},
+		{"nowhere", "a.sh", "# --privileged appears nowhere in this file", false},
+		{"use it", "a.md", "--privileged grants everything, so do not use it", false},
+		{"wrapped prose", "a.md", "no script that\noffers `--privileged` as a fix", false},
+		{"wrapped comment", "a.sh", "# Do not use\n# --privileged here", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, tc.file), []byte(tc.text+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			result, err := PrivilegedAsRemedy().Scan(root)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := len(result.Findings) > 0; got != tc.reported {
+				t.Errorf("reported = %v, want %v for %q", got, tc.reported, tc.text)
+			}
+		})
 	}
 }

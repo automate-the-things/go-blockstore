@@ -152,6 +152,50 @@ func TestReaperReportsWhatItCannotAttribute(t *testing.T) {
 	}
 }
 
+// TestReaperReportsAMappingItCannotReadAndSweepsOn: a failed read of one
+// volume's mapping or identity is a finding, and the volumes after it are still
+// inspected.
+func TestReaperReportsAMappingItCannotReadAndSweepsOn(t *testing.T) {
+	cases := map[string]struct {
+		op     string
+		target string
+		expect string
+	}{
+		"the mapping":  {op: "mapping", target: "bs-vg0_data", expect: "backing device could not be established"},
+		"the identity": {op: "identity", target: "/dev/vg0/data", expect: "device identity could not be read"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(
+					lvFixture{Name: "data", SizeBytes: gib, Active: true, Tags: []string{unlockedBy(thisNode, priorBoot)}},
+					lvFixture{Name: "next", SizeBytes: gib, Active: true, Tags: []string{unlockedBy(thisNode, priorBoot)}},
+				).
+				withOpenMappings("bs-vg0_data", "bs-vg0_next")
+			runner.on(luksBinary, func(args []string, stdin []byte) ([]byte, error) {
+				if args[0] == tc.op && args[len(args)-1] == tc.target {
+					return nil, errors.New("unreadable")
+				}
+				return runner.luks(args, stdin)
+			})
+			p := newTestProvider(t, runner, onBoot(thisBoot))
+
+			findings := mustInspect(t, p)
+			if len(findings) != 2 {
+				t.Fatalf("got %d findings, want one for each volume: %+v", len(findings), findings)
+			}
+			if got := findings[0]; got.VolumeID != "data" || got.Verdict != VerdictUnattributable || !strings.Contains(got.Reason, tc.expect) {
+				t.Errorf("the unreadable one = %s, want %q because %q", got, VerdictUnattributable, tc.expect)
+			}
+			if got := findings[1]; got.VolumeID != "next" || got.Verdict != VerdictOrphaned {
+				t.Errorf("the one after it = %s, want %q", got, VerdictOrphaned)
+			}
+			assertNothingClosed(t, runner)
+		})
+	}
+}
+
 // TestReaperRefusesAMappingOverAnotherDevice is the second of the two facts
 // ownership needs. The name is the one this provider would have chosen, and the
 // mapping decrypts something else — which is precisely the state a name-based

@@ -17,11 +17,14 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
 // These exercise the resolution itself, which needs a real filesystem but no
@@ -196,6 +199,51 @@ func TestSystemMounterRefusesUnpinnableTargets(t *testing.T) {
 	}
 	if err := m.Unmount(ctx, realDir); err == nil {
 		t.Error("Unmount of a directory that is not a mount point succeeded")
+	}
+}
+
+// TestSymlinkedTargetIsAnInvalidArgument: a target that is a symbolic link, or
+// lies under one, is refused as invalid input by Check and by Mount, so a caller
+// can tell the refusal from a mount that failed. The cause stays reachable.
+func TestSymlinkedTargetIsAnInvalidArgument(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	targets := map[string]string{
+		"the target is a link":          link,
+		"the target's parent is a link": filepath.Join(link, "sub"),
+	}
+	calls := map[string]func(target string) error{
+		"Check": Check,
+		"Mount": func(target string) error {
+			return systemMounter{}.Mount(context.Background(), "/dev/null", target, "ext4", 0, "")
+		},
+	}
+
+	for call, refuse := range calls {
+		for name, target := range targets {
+			t.Run(call+"/"+name, func(t *testing.T) {
+				err := refuse(target)
+				if !errors.Is(err, common.ErrInvalidArgument) {
+					t.Errorf("%s(%q) = %v, want it to match common.ErrInvalidArgument", call, target, err)
+				}
+				if !errors.Is(err, unix.ELOOP) {
+					t.Errorf("%s(%q) = %v, want it to match unix.ELOOP", call, target, err)
+				}
+			})
+		}
+	}
+
+	// A target that is merely absent is not a malformed request.
+	if err := Check(filepath.Join(base, "absent")); err == nil || errors.Is(err, common.ErrInvalidArgument) {
+		t.Errorf("Check of an absent target = %v, want an error that does not match common.ErrInvalidArgument", err)
 	}
 }
 

@@ -66,7 +66,10 @@ type injectedSeams struct {
 	luks         bool
 }
 
-// requiredCapabilities: NetAdmin, DRBDControl, DeviceMapper and Mount, plus KernelKeyring only when encrypting.
+// requiredCapabilities derives what the provider will use. The real runner needs
+// DeviceMapper, NetAdmin and DRBDControl, and the real mounter needs Mount.
+// Encryption with the real LUKS backend needs DeviceMapper, whichever runner is
+// used, and KernelKeyring. PreflightAll returns all five, PreflightOff none.
 func requiredCapabilities(seams injectedSeams, encrypted bool, mode PreflightMode) []preflight.Capability {
 	if mode == PreflightOff {
 		return nil
@@ -75,12 +78,20 @@ func requiredCapabilities(seams injectedSeams, encrypted bool, mode PreflightMod
 
 	var capabilities []preflight.Capability
 
-	// The real CommandRunner drives drbdadm, drbdsetup and the LVM tools. The
-	// first two are the netlink control path; all of them are device-mapper
-	// underneath.
+	// The real LUKS backend is reached only when this provider handles encrypted
+	// volumes. An injected one derives no keys and creates no mappings.
+	realLUKS := encrypted && !seams.luks
+
+	// The LVM tools the real CommandRunner drives work through device-mapper, and
+	// so does the real LUKS backend, which opens its mappings without the runner.
+	if all || !seams.runner || realLUKS {
+		capabilities = append(capabilities, preflight.CapabilityDeviceMapper)
+	}
+
+	// The real CommandRunner also drives drbdadm and drbdsetup, the netlink
+	// control path.
 	if all || !seams.runner {
 		capabilities = append(capabilities,
-			preflight.CapabilityDeviceMapper,
 			preflight.CapabilityNetAdmin,
 			preflight.CapabilityDRBDControl,
 		)
@@ -91,10 +102,8 @@ func requiredCapabilities(seams injectedSeams, encrypted bool, mode PreflightMod
 		capabilities = append(capabilities, preflight.CapabilityMount)
 	}
 
-	// The kernel keyring is reached only when this provider handles encrypted
-	// volumes, and only through the real LUKS backend — a test driving an
-	// injected one derives no keys and creates no mappings.
-	if all || (!seams.luks && encrypted) {
+	// The real LUKS backend also uses the kernel keyring.
+	if all || realLUKS {
 		capabilities = append(capabilities, preflight.CapabilityKernelKeyring)
 	}
 

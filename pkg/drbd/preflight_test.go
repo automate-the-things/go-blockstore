@@ -81,6 +81,16 @@ func TestRequiredCapabilitiesFollowsTheConfiguration(t *testing.T) {
 			encrypted: true,
 			want:      "device-mapper,net-admin,drbd-control,mount",
 		},
+		"an injected runner with encryption still needs device-mapper": {
+			seams:     injectedSeams{runner: true},
+			encrypted: true,
+			want:      "device-mapper,mount,kernel-keyring",
+		},
+		"an injected runner and LUKS backend need neither": {
+			seams:     injectedSeams{runner: true, luks: true},
+			encrypted: true,
+			want:      "mount",
+		},
 	}
 
 	for name, tc := range cases {

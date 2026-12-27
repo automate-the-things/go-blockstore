@@ -26,7 +26,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jeremyhahn/go-blockstore/internal/blkdev"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
@@ -725,6 +724,8 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
 	r.on(binDRBDAdm, "up", testVolume).returns("")
 
+	broughtUp := r.ranSignal(binDRBDAdm, "up", testVolume)
+
 	deleteErr := make(chan error, 1)
 	go func() { deleteErr <- p.Delete(context.Background(), testVolume) }()
 	<-inWindow
@@ -735,13 +736,10 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 		attachErr <- err
 	}()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "drbdadm up vol1") >= 0 {
-			close(release)
-			t.Fatalf("the resource was brought up while a delete sat between its status probe "+
-				"and its lvremove:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(broughtUp, lockedOutWindow) {
+		close(release)
+		t.Fatalf("the resource was brought up while a delete sat between its status probe "+
+			"and its lvremove:\n  %s", strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -817,6 +815,8 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	r.on(binDRBDAdm, "down", testVolume).returns("")
 	r.on(binDRBDAdm, "primary", testVolume).returns("")
 
+	promoted := r.ranSignal(binDRBDAdm, "primary", testVolume)
+
 	detachErr := make(chan error, 1)
 	go func() { detachErr <- p.Detach(context.Background(), testVolume, testNode) }()
 	<-inWindow
@@ -824,13 +824,10 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	promoteErr := make(chan error, 1)
 	go func() { promoteErr <- p.Promote(context.Background(), testVolume) }()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "drbdadm primary vol1") >= 0 {
-			close(release)
-			t.Fatalf("the volume was promoted while a detach sat between its role check "+
-				"and its teardown:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(promoted, lockedOutWindow) {
+		close(release)
+		t.Fatalf("the volume was promoted while a detach sat between its role check "+
+			"and its teardown:\n  %s", strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2128,6 +2125,8 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 		"--extents", "20%ORIGIN", "vg0/vol1").returns("")
 	r.on(binDRBDAdm, "secondary", testVolume).returns("")
 
+	demoted := r.ranSignal(binDRBDAdm, "secondary", testVolume)
+
 	snapErr := make(chan error, 1)
 	go func() {
 		_, err := p.Snapshot(context.Background(), testVolume, "nightly")
@@ -2142,13 +2141,10 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 	// off by the lock it cannot reach drbdadm at all; unserialized it gets
 	// there as soon as the goroutine is scheduled, which is far inside this
 	// window — that asymmetry is what makes removing the lock fail the test.
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if i := indexOfCommand(r.commands(), "drbdadm secondary vol1"); i >= 0 {
-			close(release)
-			t.Fatalf("the volume was demoted while a snapshot sat between its Primary check "+
-				"and its lvcreate:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(demoted, lockedOutWindow) {
+		close(release)
+		t.Fatalf("the volume was demoted while a snapshot sat between its Primary check "+
+			"and its lvcreate:\n  %s", strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2582,13 +2578,10 @@ func TestProvisionDoesNotPublishUntilComplete(t *testing.T) {
 				_, attachErr = p.Attach(context.Background(), testVolume, testNode)
 				close(attachDone)
 			}()
-			// Long enough for that goroutine to reach the lock. It must not get
-			// past it while this hook — and so the provision — is still running.
-			time.Sleep(50 * time.Millisecond)
-			select {
-			case <-attachDone:
+			// It must not get past the lock while this hook — and so the
+			// provision — is still running.
+			if firedWithin(attachDone, lockedOutWindow) {
 				t.Errorf("Attach completed with %v while the provision still held the lock", attachErr)
-			default:
 			}
 		})
 
@@ -3365,6 +3358,9 @@ func TestMountRejectsABadTargetBeforeFormatting(t *testing.T) {
 			if !errors.Is(err, common.ErrInvalidArgument) {
 				t.Fatalf("Mount = %v, want ErrInvalidArgument", err)
 			}
+			if n := strings.Count(err.Error(), common.ErrInvalidArgument.Error()); n != 1 {
+				t.Errorf("Mount = %q says %q %d times, want once", err, common.ErrInvalidArgument, n)
+			}
 			r.assertNotRan(t, "mkfs")
 			assertNoMount(t, m)
 
@@ -3634,6 +3630,7 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	r.scriptLVS(lvsJSON(lvEntry{Name: "vol1", VG: testVG, Size: strconv.FormatInt(testSize, 10)}))
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
 	r.scriptProvision("vol2", testSize)
+	removed := r.ranSignal(binLVRemove, "--force", "vg0/vol1")
 
 	mountErr := make(chan error, 1)
 	go func() {
@@ -3661,13 +3658,10 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	}()
 
 	// Nothing may recycle the minor while the mount is parked on it.
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "lvremove --force vg0/vol1") >= 0 {
-			close(release)
-			t.Fatalf("vol1 was torn down while a mount sat between its lookup and its probe:\n  %s",
-				strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(removed, lockedOutWindow) {
+		close(release)
+		t.Fatalf("vol1 was torn down while a mount sat between its lookup and its probe:\n  %s",
+			strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -3726,6 +3720,7 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	r.scriptStatus(emptyStatus)
 	r.scriptLVS(lvsJSON(lvEntry{Name: "vol1", VG: testVG, Size: strconv.FormatInt(testSize, 10)}))
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
+	removed := r.ranSignal(binLVRemove, "--force", "vg0/vol1")
 
 	unmountErr := make(chan error, 1)
 	go func() {
@@ -3736,13 +3731,10 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	deleted := make(chan error, 1)
 	go func() { deleted <- p.Delete(context.Background(), testVolume) }()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "lvremove --force vg0/vol1") >= 0 {
-			close(release)
-			t.Fatalf("vol1 was removed while an unmount was still resolving its target:\n  %s",
-				strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if firedWithin(removed, lockedOutWindow) {
+		close(release)
+		t.Fatalf("vol1 was removed while an unmount was still resolving its target:\n  %s",
+			strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -3844,6 +3836,106 @@ func TestMountUsesTheFilesystemActuallyOnTheDevice(t *testing.T) {
 	}
 	if meta.FSType != "xfs" {
 		t.Errorf("recorded FSType = %q, want the xfs that is on the device", meta.FSType)
+	}
+}
+
+// oweGrow marks the test volume's record as owing a filesystem grow.
+func oweGrow(t *testing.T, p *Provider) {
+	t.Helper()
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	meta.FSGrowPending = true
+	if err := p.writeMeta(&meta); err != nil {
+		t.Fatalf("writeMeta: %v", err)
+	}
+}
+
+// TestMountPaysADeferredGrowForTheFilesystemOnTheDevice: the grow uses the tool for the type on the device, not the one recorded before the mount.
+func TestMountPaysADeferredGrowForTheFilesystemOnTheDevice(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  common.MountOptions
+		probe func(r *fakeRunner)
+	}{
+		{"formatted by this mount", common.MountOptions{FSType: "xfs"}, func(r *fakeRunner) {
+			r.on(binBlkid, "-p", "-o", "export", devicePath(0)).fails(blkidNoSig, "")
+			r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+		}},
+		{"already on the device", common.MountOptions{}, func(r *fakeRunner) {
+			r.blkidReports(devicePath(0), "xfs")
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			// Recorded as ext4.
+			provision(t, p, r, defaultSpec())
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			tc.probe(r)
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binResize2fs, devicePath(0)).fails(1, "resize2fs: Bad magic number in super-block")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, tc.opts); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			r.assertRan(t, "xfs_growfs "+testMountPoint)
+			r.assertNotRan(t, "resize2fs")
+			assertNoUnmount(t, m)
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSGrowPending {
+				t.Error("Mount grew the filesystem and left the record owing a grow")
+			}
+			if meta.FSType != "xfs" {
+				t.Errorf("recorded FSType = %q, want the xfs that is on the device", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestMountReadOnlyLeavesTheDeferredGrowOwed: a filesystem mounted read-only cannot be grown, so the next writable mount pays.
+func TestMountReadOnlyLeavesTheDeferredGrowOwed(t *testing.T) {
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), fsType)
+			r.on(binResize2fs, devicePath(0)).fails(1, "resize2fs: Read-only file system")
+			r.on(binXFSGrowfs, testMountPoint).fails(1, "xfs_growfs: XFS_IOC_FSGROWFSDATA xfsctl failed: Read-only file system")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatalf("read-only Mount with a grow owed: %v", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoUnmount(t, m)
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if !meta.FSGrowPending {
+				t.Error("a read-only mount cleared the grow the record owes")
+			}
+		})
 	}
 }
 

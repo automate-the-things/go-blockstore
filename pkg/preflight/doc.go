@@ -17,7 +17,7 @@
 // It exists because the alternative is a paragraph in a README explaining that
 // volume attach will fail, which is a thing to code rather than a thing to
 // document. Every check here ATTEMPTS the operation and reports a typed,
-// actionable refusal naming the exact remedy.
+// actionable refusal that says what to do about it.
 //
 // # The deployment being guarded
 //
@@ -56,18 +56,24 @@
 //   - /dev/mapper/control, passed in as a device.
 //   - the specific block device, and nothing else under /dev.
 //
-// NEVER --privileged. It grants every capability, disables the seccomp profile
-// and the LSM confinement wholesale, and exposes every host device — so it
-// replaces a bounded grant with an unbounded one, and it is not the fix for any
-// failure this package reports.
+// NEVER --privileged, with one exception. It grants every capability, disables
+// the seccomp profile and the LSM confinement wholesale, and exposes every host
+// device — so it replaces a bounded grant with an unbounded one, and it is not
+// the fix for a missing capability, a blocked syscall or an LSM denial.
+//
+// The exception is mount propagation in Kubernetes: mountPropagation:
+// Bidirectional is accepted only on a container with privileged: true, so a
+// storage component that hands its mount over that way has to set it. It
+// applies to that container alone. The workload that consumes the mount needs
+// only HostToContainer, and Docker needs a shared bind mount instead.
 //
 // # The three mechanisms are independent, and that is the trap
 //
 // Capabilities, seccomp and LSM confinement are enforced by different
 // subsystems. Granting one does not lift another, and all three surface as a
-// bare "operation not permitted". Measured in a container with
-// --cap-add SYS_ADMIN and --device /dev/mapper/control under Docker's default
-// profiles:
+// bare EPERM or EACCES that does not name the mechanism behind it. Measured in
+// a container with --cap-add SYS_ADMIN and --device /dev/mapper/control under
+// Docker's default profiles:
 //
 //	device-mapper   works — DM_VERSION returns interface version 4.48.0
 //	kernel keyring  BLOCKED — seccomp denies add_key/keyctl/request_key
@@ -77,8 +83,8 @@
 // the container is correctly privileged. The keyring failure then arrives later,
 // under load, in a code path that looks like a storage fault rather than a
 // container-configuration fault. This package moves that failure to startup,
-// which is why each mechanism is probed separately and each refusal
-// names which one is missing.
+// which is why each capability is probed separately and each refusal names the
+// mechanism at fault, or says that it could not be told apart.
 //
 // # Probe, do not infer
 //
@@ -96,10 +102,11 @@
 // case above. So EPERM is resolved by asking the kernel to DEMONSTRATE the
 // capability: a device-mapper ioctl, which the kernel gates on CAP_SYS_ADMIN
 // before it looks at anything else. It succeeding proves the capability, so the
-// mount denial is seccomp; it being refused disproves it. Where that witness is
-// out of reach — no control node, or a node this uid cannot open — the
-// ambiguity is REPORTED (CausePrivilegeOrPolicy) and the remedy names both
-// mechanisms, rather than being guessed.
+// mount denial is seccomp; it answering EACCES, the kernel's own check,
+// disproves it. Where that witness settles nothing — no control node, a node
+// this uid cannot open, or an ioctl that fails any other way — the ambiguity is
+// REPORTED (CausePrivilegeOrPolicy) and the remedy names both mechanisms, rather
+// than being guessed.
 //
 // # Fail closed
 //
@@ -112,8 +119,10 @@
 //
 // # Probes clean up after themselves
 //
-// The device-mapper probe is read-only: DM_VERSION creates, loads and removes
-// nothing. The mount probe addresses a directory it creates and removes, and
+// The device-mapper probe changes no device-mapper state: DM_VERSION creates,
+// loads and removes nothing. Only when opening the control node answers EPERM
+// does it write a file of its own, in a temporary directory it then removes, to
+// see whether open(2) works at all. The mount probe addresses a directory it creates and removes, and
 // asks for a remount of something that is not a mount point, so it reaches the
 // permission checks without mounting anything. The keyring probe is go-luks2's
 // own, which adds a randomly-named throwaway key and VERIFIES its removal. A
@@ -170,7 +179,7 @@
 // Keys are scoped by uid and by session on the HOST, not by container. Two
 // storage components running as the same uid can reach the same user keyring.
 // go-luks2 narrows this by resolving the session keyring and holding an entry
-// only for the duration of one activation ioctl, but the residual is real: a
+// only for the duration of one activation, but the residual is real: a
 // multi-tenant deployment must not assume keyring isolation it does not have.
 // Separate uids, or separate nodes, are what actually separate tenants here.
 package preflight
