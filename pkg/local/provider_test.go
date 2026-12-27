@@ -2552,8 +2552,8 @@ func TestResizeRefusesUnrepresentableEncryptedSizes(t *testing.T) {
 // TestResizeGrowsAnEncryptedVolumeSizedWithoutHeader: a volume sized at the bare request grows a header's worth rather than reading as a shrink.
 func TestResizeGrowsAnEncryptedVolumeSizedWithoutHeader(t *testing.T) {
 	runner := newFakeRunner().
-		// Exactly a gibibyte of backing: what the old rule created for a
-		// gibibyte request, leaving only gib-16MiB usable.
+		// Exactly a gibibyte of backing: a gibibyte request sized without
+		// the header, leaving only gib-16MiB usable.
 		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
 		withBlkid(map[string]string{
 			"/dev/vg0/data":           fsTypeLUKS,
