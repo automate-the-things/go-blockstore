@@ -30,7 +30,8 @@ type Cause string
 
 const (
 	// CausePrivilegeMissing means the process lacks the capability the
-	// operation requires — CAP_SYS_ADMIN, in everything this package probes.
+	// operation requires: CAP_NET_ADMIN for the net-admin probe, CAP_SYS_ADMIN
+	// for every other probe that reports this cause.
 	CausePrivilegeMissing Cause = "privilege-missing"
 
 	// CauseSyscallBlocked means the syscall itself is refused by a seccomp
