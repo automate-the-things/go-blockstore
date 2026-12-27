@@ -82,6 +82,19 @@ func errText(err error) string {
 	return err.Error()
 }
 
+// setErr records err and changes nothing else.
+func (v *volume) setErr(err error) {
+	v.update(func(s *Status) { s.Err = err })
+}
+
+// withdraw drops the primary claim and records err; the phase is unchanged.
+func (v *volume) withdraw(err error) {
+	v.update(func(s *Status) {
+		s.Primary = false
+		s.Err = err
+	})
+}
+
 // campaigning records that the lease is not held and drops the announcement; an unresolved fence keeps its error.
 func (v *volume) campaigning(err error) {
 	v.update(func(s *Status) {
@@ -117,9 +130,7 @@ func (v *volume) acknowledged(deadline time.Time) {
 }
 
 // renewFailed records a renewal error without moving the deadline or fencing.
-func (v *volume) renewFailed(err error) {
-	v.update(func(s *Status) { s.Err = err })
-}
+func (v *volume) renewFailed(err error) { v.setErr(err) }
 
 // observed records the replication state read during a reconcile.
 func (v *volume) observed(repl common.ReplState) {
@@ -144,25 +155,13 @@ func (v *volume) demoted() {
 }
 
 // refused records a declined promotion or announcement and withdraws the announcement; the phase is unchanged.
-func (v *volume) refused(err error) {
-	v.update(func(s *Status) {
-		s.Primary = false
-		s.Err = err
-	})
-}
+func (v *volume) refused(err error) { v.withdraw(err) }
 
 // failed records a failed replication-state read without changing the announcement.
-func (v *volume) failed(err error) {
-	v.update(func(s *Status) { s.Err = err })
-}
+func (v *volume) failed(err error) { v.setErr(err) }
 
 // promotionFailed records a failed promotion and withdraws the announcement.
-func (v *volume) promotionFailed(err error) {
-	v.update(func(s *Status) {
-		s.Primary = false
-		s.Err = err
-	})
-}
+func (v *volume) promotionFailed(err error) { v.withdraw(err) }
 
 // fenced records the lease loss and drops the primary claim; an existing fence keeps its reason.
 func (v *volume) fenced(err error) {
@@ -186,9 +185,7 @@ func (v *volume) fencedWith(err error) {
 }
 
 // demoteFailed records that the demote after a fence did not take, so the copy may remain writable.
-func (v *volume) demoteFailed(err error) {
-	v.update(func(s *Status) { s.Err = err })
-}
+func (v *volume) demoteFailed(err error) { v.setErr(err) }
 
 // stopped records the manager's exit; the first stop reason wins, and a nil reason keeps only a fence.
 func (v *volume) stopped(err error) {
