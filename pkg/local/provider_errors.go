@@ -74,7 +74,8 @@ func (e *VolumeError) Error() string {
 	case e.Kind == nil:
 		msg = errPrefix + e.Reason
 	case e.Op == opDelete:
-		// The snapshots in the way come first, then the sentinel.
+		// Only a volume that still has snapshots gets here: they are named
+		// first, then the sentinel.
 		msg = e.Reason + ": " + e.Kind.Error()
 	default:
 		msg = e.Kind.Error() + ": " + e.Reason
