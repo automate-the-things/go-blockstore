@@ -142,6 +142,8 @@ func TestParseConfigRejections(t *testing.T) {
 		{"peer node id above the ceiling", func(s map[string]string) { s[SettingNodeID] = "0"; s[SettingPeerNodeID] = "99" }},
 		{"only the local node id is given", func(s map[string]string) { s[SettingNodeID] = "0" }},
 		{"only the peer node id is given", func(s map[string]string) { s[SettingPeerNodeID] = "1" }},
+		{"the local node id is empty and the peer's is given", func(s map[string]string) { s[SettingNodeID] = ""; s[SettingPeerNodeID] = "1" }},
+		{"the peer node id is empty and the local one is given", func(s map[string]string) { s[SettingNodeID] = "1"; s[SettingPeerNodeID] = "" }},
 		{"port base is zero", func(s map[string]string) { s[SettingPortBase] = "0" }},
 		{"port base above 65535", func(s map[string]string) { s[SettingPortBase] = "65536" }},
 		{"snapshot percent is zero", func(s map[string]string) { s[SettingSnapshotSizePercent] = "0" }},
@@ -266,6 +268,34 @@ func TestExplicitNodeIDsAreKept(t *testing.T) {
 	}
 	if cfg.NodeID != 7 || cfg.PeerNodeID != 3 {
 		t.Errorf("node ids = %d/%d, want 7/3", cfg.NodeID, cfg.PeerNodeID)
+	}
+}
+
+// TestEmptyNodeIDsAreDerived checks that two empty node ids count as not given,
+// on either side of the pair.
+func TestEmptyNodeIDsAreDerived(t *testing.T) {
+	tests := []struct {
+		local, peer          string
+		wantNode, wantPeerID int
+	}{
+		{"node-a", "node-b", 0, 1},
+		{"node-b", "node-a", 1, 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.local+"/"+tc.peer, func(t *testing.T) {
+			cfg, err := ParseConfig(map[string]string{
+				SettingVolumeGroup: testVG, SettingNodeName: tc.local, SettingNodeAddress: "10.10.0.1",
+				SettingPeerNode: tc.peer, SettingPeerAddress: "10.10.0.2",
+				SettingNodeID: "", SettingPeerNodeID: "",
+			})
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			if cfg.NodeID != tc.wantNode || cfg.PeerNodeID != tc.wantPeerID {
+				t.Errorf("node ids = %d/%d, want %d/%d", cfg.NodeID, cfg.PeerNodeID, tc.wantNode, tc.wantPeerID)
+			}
+		})
 	}
 }
 
