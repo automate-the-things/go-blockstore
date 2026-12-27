@@ -77,6 +77,12 @@ var plantedViolations = map[string][]Finding{
 		{File: "run.sh", Line: 12},    // || :
 		{File: "run.sh", Line: 14},    // ||:
 		{File: "run.sh", Line: 17},    // a trailing comment stating no reason
+		{File: "hash.sh", Line: 6},    // "#" in double quotes
+		{File: "hash.sh", Line: 8},    // $#
+		{File: "hash.sh", Line: 10},   // ${#list[@]}
+		{File: "hash.sh", Line: 12},   // ' # ' in single quotes
+		{File: "hash.sh", Line: 14},   // a "#" after an escaped quote
+		{File: "hash.sh", Line: 16},   // an escaped "#"
 	},
 	"privileged-is-never-a-remedy": {
 		{File: "DEPLOY.md", Line: 3},  // prose offering the flag
@@ -452,5 +458,30 @@ func TestFailOpenSkipsOnlyTheFleetManagedAutomerge(t *testing.T) {
 	}
 	if len(result.Findings) != 1 || result.Findings[0].File != ".github/workflows/ci.yml" {
 		t.Errorf("findings %v, want exactly one, in .github/workflows/ci.yml", result.Findings)
+	}
+}
+
+// TestFailOpenIgnoresOnlyComments pins where a "#" starts a comment: at the
+// start of a word outside quotes, and nowhere else.
+func TestFailOpenIgnoresOnlyComments(t *testing.T) {
+	for line, want := range map[string]bool{
+		`cmd || true`:               true,
+		`echo "#" || true`:          true,
+		`[ $# -eq 0 ] || true`:      true,
+		`n=${#a[@]} || true`:        true,
+		`echo a#b || true`:          true,
+		`cmd || true # why`:         true,
+		`# cmd || true`:             false,
+		`cmd # || true`:             false,
+		"cmd\t# || true":            false,
+		`cmd;# || true`:             false,
+		`echo "it's" # || true`:     false,
+		`echo 'a\' # || true`:       false,
+		`echo "a # b" # || true`:    false,
+		`cmd || die "no" # || true`: false,
+	} {
+		if got := isFailOpen(line); got != want {
+			t.Errorf("isFailOpen(%q) = %v, want %v", line, got, want)
+		}
 	}
 }
