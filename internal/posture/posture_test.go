@@ -102,3 +102,16 @@ func TestCapabilityGuards(t *testing.T) {
 		t.Errorf("CapabilityGuards() = %+v, want %+v", got, want)
 	}
 }
+
+// TestPropagationDetail: the off case names the setting that turns the guard on.
+func TestPropagationDetail(t *testing.T) {
+	const on = "each mount must be visible outside this namespace, or Mount refuses"
+	if got := PropagationDetail(true, "some_propagation"); got != on {
+		t.Errorf("PropagationDetail(true) = %q, want %q", got, on)
+	}
+	const off = "a mount invisible to another namespace will NOT be refused; set " +
+		"some_propagation=shared where a workload elsewhere consumes these mounts"
+	if got := PropagationDetail(false, "some_propagation"); got != off {
+		t.Errorf("PropagationDetail(false) = %q, want %q", got, off)
+	}
+}

@@ -65,7 +65,7 @@ func (p *Provider) Posture() Posture {
 		GuardStatus{
 			Name:   "mount propagation",
 			Active: p.cfg.MountPropagation == MountPropagationShared,
-			Detail: propagationDetail(p.cfg.MountPropagation),
+			Detail: posture.PropagationDetail(p.cfg.MountPropagation == MountPropagationShared, SettingMountPropagation),
 		},
 		GuardStatus{
 			Name:   "peer authentication",
@@ -80,17 +80,6 @@ func (p *Provider) Posture() Posture {
 		},
 	)
 	return report
-}
-
-// propagationDetail says what the propagation guard will do, or what turns it
-// on. The off case names the setting, because the operator who most needs to
-// read this line is the one who did not know it existed.
-func propagationDetail(policy MountPropagationPolicy) string {
-	if policy == MountPropagationShared {
-		return "each mount must be visible outside this namespace, or Mount refuses"
-	}
-	return "a mount invisible to another namespace will NOT be refused; set " +
-		SettingMountPropagation + "=shared where a workload elsewhere consumes these mounts"
 }
 
 // peerAuthDetail says whether the replication link authenticates its peer.
