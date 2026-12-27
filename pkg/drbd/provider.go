@@ -981,6 +981,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return err
 	}
 	fsType = onDisk
+	// ensureFilesystem updates the stored record only; the deferred grow below reads this one.
+	meta.FSType = onDisk
 
 	flags, data := mount.Arguments(opts.ReadOnly, opts.Flags)
 	if err := p.mounter.Mount(ctx, dev, target, fsType, flags, data); err != nil {
@@ -993,7 +995,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Pay a deferred grow after mounting, where ext4 and XFS both grow online; see FSGrowPending.
-	if meta.FSGrowPending {
+	// A read-only mount cannot be grown, so the grow stays owed to the next writable one.
+	if meta.FSGrowPending && !opts.ReadOnly {
 		if err := p.payDeferredGrow(ctx, &meta, target); err != nil {
 			return err
 		}
