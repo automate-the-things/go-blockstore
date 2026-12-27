@@ -25,9 +25,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
-	"github.com/jeremyhahn/go-luks2/pkg/loop"
 	"github.com/jeremyhahn/go-luks2/pkg/luks2"
 	"golang.org/x/sys/unix"
 )
@@ -47,10 +47,53 @@ type loopContainer struct {
 	mapping string // the name to open it under
 }
 
+// attachLoop attaches a free loop device to image and returns it open. The
+// kernel detaches it when the last descriptor on it closes, this one included,
+// however the test ends. One ioctl sets the file and that flag together, or a
+// kill in between would leave the device attached.
+func attachLoop(t *testing.T, image string) *os.File {
+	t.Helper()
+	control, err := os.OpenFile("/dev/loop-control", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("opening the loop driver's control device: %v", err)
+	}
+	defer func() { _ = control.Close() }()
+	backing, err := os.OpenFile(image, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("opening the backing file: %v", err)
+	}
+	defer func() { _ = backing.Close() }()
+
+	// A free device is anybody's until it is configured, and the node of a new
+	// one can take a moment to appear.
+	const patience = 10 * time.Second
+	for deadline := time.Now().Add(patience); ; time.Sleep(10 * time.Millisecond) {
+		number, err := unix.IoctlRetInt(int(control.Fd()), unix.LOOP_CTL_GET_FREE)
+		if err != nil {
+			t.Fatalf("finding a free loop device: %v", err)
+		}
+		device, err := os.OpenFile(fmt.Sprintf("/dev/loop%d", number), os.O_RDWR, 0)
+		if err == nil {
+			err = unix.IoctlLoopConfigure(int(device.Fd()), &unix.LoopConfig{
+				Fd:   uint32(backing.Fd()),
+				Info: unix.LoopInfo64{Flags: unix.LO_FLAGS_AUTOCLEAR},
+			})
+			if err == nil {
+				return device
+			}
+			err = errors.Join(err, device.Close())
+		}
+		retry := errors.Is(err, unix.EBUSY) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENXIO)
+		if !retry || time.Now().After(deadline) {
+			t.Fatalf("attaching /dev/loop%d to %s: %v", number, image, err)
+		}
+	}
+}
+
 // newLoopContainer builds a container the way pkg/local's testVG builds its
 // volume group, and takes it down with the test. The group's and the mapping's
-// names are the ones make integration-clean-local looks for, and it reaches the
-// loop device through the group, so it reclaims all three after a kill.
+// names are the ones make integration-clean-local looks for. After a kill the
+// loop device goes by itself, once nothing on it is active any more.
 func newLoopContainer(t *testing.T) loopContainer {
 	t.Helper()
 	if os.Getenv(envDestructive) != "1" {
@@ -65,22 +108,18 @@ func newLoopContainer(t *testing.T) loopContainer {
 	if err := errors.Join(os.WriteFile(image, nil, 0o600), os.Truncate(image, backingSizeMB<<20)); err != nil {
 		t.Fatalf("creating the backing file: %v", err)
 	}
-	loopDev, err := loop.Attach(context.Background(), image)
-	if err != nil {
-		t.Fatalf("attaching a loop device to %s: %v", image, err)
-	}
 	// Cleanups run last first: a mapping the test opened, the group, the device.
+	loopDev := attachLoop(t, image)
 	t.Cleanup(func() {
-		// The handle detaches only what is still backed by this test's image.
-		if state, err := loopDev.Detach(context.Background()); err != nil || state != loop.Released {
-			t.Errorf("detaching %s = %v, %v; want it released", loopDev.Path(), state, err)
+		if err := loopDev.Close(); err != nil {
+			t.Errorf("closing %s: %v", loopDev.Name(), err)
 		}
 	})
 
 	const volume = "lock"
 	vg := fmt.Sprintf("bsit%dx0", os.Getpid()) // pkg/local counts from 1
-	runLVM(t, "pvcreate", "--force", "--yes", loopDev.Path())
-	runLVM(t, "vgcreate", vg, loopDev.Path())
+	runLVM(t, "pvcreate", "--force", "--yes", loopDev.Name())
+	runLVM(t, "vgcreate", vg, loopDev.Name())
 	t.Cleanup(func() {
 		if out, err := exec.Command("vgremove", "--force", vg).CombinedOutput(); err != nil {
 			t.Errorf("removing the volume group %s: %v\n%s", vg, err, out)
