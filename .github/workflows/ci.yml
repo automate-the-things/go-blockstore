@@ -279,7 +279,9 @@ jobs:
       # fails is an error here, and not a reason for more CI.
       #
       # It leaves what the steps below need: the files and a .git directory, with a
-      # detached HEAD at the commit of the event and no branch, tag or remote.
+      # detached HEAD at the commit of the event and no branch or tag. The remote
+      # `origin` has the address of the repository and no credential: the host reads
+      # it to link a problem that a step reports to its line in the source.
       - name: Check out the commit
         env:
           SERVER: ${{ github.server_url }}
@@ -314,6 +316,7 @@ jobs:
             echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
+          git remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -581,6 +584,7 @@ jobs:
             echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
+          git remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -675,6 +679,7 @@ jobs:
             echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
+          git remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -907,6 +912,7 @@ jobs:
             echo "GIT_CONFIG_VALUE_0=$GIT_CONFIG_VALUE_0"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
+          git remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
