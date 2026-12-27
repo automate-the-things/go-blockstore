@@ -45,9 +45,20 @@ flowchart TB
 |---|---|
 | `internal/luks` | Formatting, opening, closing, key lifetime, mapping identity |
 | `pkg/local`, `pkg/drbd` | When to do each of those, and for which device |
+| [go-luks2](https://github.com/jeremyhahn/go-luks2) | The LUKS2 header format and the device-mapper calls, in process |
+| [go-enclave](https://github.com/jeremyhahn/go-enclave) | Locked memory for key material |
 | `internal/guards` | A static check that key material stays inside `internal/luks` |
 | The caller | Creating, storing and backing up the passphrase |
 | [mount-guards](../mount-guards/architecture.md) | Refusing a key file inside any mounted volume of the provider, or below a mount target. Local provider only |
+
+## Data flow
+
+1. The provider asks `internal/luks` to format or open a volume.
+2. `internal/luks` gets the passphrase from the key provider, in locked memory. It lends it to go-luks2 for one operation, then destroys it.
+3. To open a container, go-luks2 gives the volume key to the kernel as a keyring reference.
+4. The kernel creates the mapping. Reads and writes then pass through dm-crypt.
+
+Only the LUKS2 header and the ciphertext are stored on the device.
 
 ## Trust boundaries
 

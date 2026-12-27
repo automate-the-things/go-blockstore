@@ -79,6 +79,13 @@ Granting one lifts none of the others.
 | Providers | Choosing the capabilities their configuration needs |
 | [mount-guards](../mount-guards/architecture.md) | Checks on a single mount, which cannot run at startup |
 
+## Data flow
+
+1. The provider derives the needed capabilities from its configuration.
+2. The preflight runs one probe for each capability against the running kernel.
+3. Each failed probe gives a cause and a fix. All failures are returned together.
+4. If any probe fails, the provider is not built. Nothing is stored.
+
 ## Trust boundaries
 
 The preflight is a diagnosis, not a security boundary. It protects the operator from

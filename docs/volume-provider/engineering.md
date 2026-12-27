@@ -5,50 +5,7 @@
 
 ## Use from Go
 
-Build a provider by name, then drive one volume through its life:
-
-```go
-package main
-
-import (
-	"context"
-	"log"
-
-	"github.com/jeremyhahn/go-blockstore/pkg/common"
-	"github.com/jeremyhahn/go-blockstore/pkg/factory"
-)
-
-func main() {
-	if err := run(context.Background()); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func run(ctx context.Context) error {
-	p, err := factory.NewProvider("local", map[string]string{
-		"volume_group": "vg0",
-	})
-	if err != nil {
-		return err
-	}
-
-	vol, err := p.Provision(ctx, common.VolumeSpec{
-		Name:      "data",
-		SizeBytes: 10 << 30,
-		FSType:    "ext4",
-	})
-	if err != nil {
-		return err
-	}
-
-	// An empty NodeID means this node for the local provider.
-	if _, err := p.Attach(ctx, vol.ID, ""); err != nil {
-		return err
-	}
-	// The target directory must already exist.
-	return p.Mount(ctx, vol.ID, "/srv/data", common.MountOptions{})
-}
-```
+The [quick start](../../README.md#quick-start) builds a provider by name and drives one volume through its life.
 
 Check for replication with a type assertion:
 
@@ -110,6 +67,8 @@ Defined at `pkg/common/types.go:131`.
 | `AttachInfo` | `pkg/common/types.go:256` | `DevicePath`, `Node` |
 | `MountOptions` | `pkg/common/types.go:265` | `ReadOnly`, `FSType`, `Flags` |
 | `ReplState` | `pkg/common/types.go:281` | `Conn`, `Role`, `Peer` |
+| `EventType` | `pkg/common/types.go:116` | `put`, `delete` |
+| `Event` | `pkg/common/types.go:293` | `Type`, `Key`, `Value`. `Value` is nil for a delete |
 
 ### `Coordinator` and `Lease`
 

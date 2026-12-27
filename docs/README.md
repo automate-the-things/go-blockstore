@@ -6,7 +6,7 @@ Index of the documentation in this repository.
 
 | Document | Holds |
 |---|---|
-| [README.md](../README.md) | Overview, install, a first volume, the feature list and the licence |
+| [README.md](../README.md) | Overview, install, a first volume, the feature list and the license |
 | [ROADMAP.md](../ROADMAP.md) | Planned work |
 | [CHANGELOG.md](../CHANGELOG.md) | Release history |
 | [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md) | Commercial license terms |

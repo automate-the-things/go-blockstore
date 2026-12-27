@@ -127,6 +127,8 @@ There is no rotation. `FileKeyProvider` re-reads its file on every call, so a re
 3. A byte-slice parameter named `key` or `passphrase` may only be passed on as a call argument. It may not be stored or copied.
 4. No exported function or method has a parameter or named result that carries key material as a string or byte slice.
 
+If any code reads an enclave, `FileKeyProvider` must exist and read one exactly once. Otherwise the scan fails, so the check cannot pass without examining anything.
+
 It examines the Linux and Windows builds with the `drbd` tag. It does not examine test files. It cannot see a callee that copies the bytes it is lent, an exported struct field, or key material under an unrelated name. Review for those by hand.
 
 ## Persistence
