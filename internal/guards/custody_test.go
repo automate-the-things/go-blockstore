@@ -336,7 +336,7 @@ func TestCustodyFindsABorrowInAPackageUnrelatedToTheEnclave(t *testing.T) {
 	want := []string{
 		"pkg/caller.bound", "pkg/caller.unbound",
 		"pkg/helper.Read", "pkg/helper.ReadLabeled", "pkg/helper.ReadAny", "pkg/helper.ReadAs",
-		"pkg/helper.ReadBytes", "pkg/helper.ReadSlice", "pkg/helper.ReadSame",
+		"pkg/helper.ReadBytes", "pkg/helper.ReadSlice", "pkg/helper.ReadSame", "pkg/helper.ReadFailing",
 	}
 	if from := borrowers(result); !slices.Equal(from, want) {
 		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)

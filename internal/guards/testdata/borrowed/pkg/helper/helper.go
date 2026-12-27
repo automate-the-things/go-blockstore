@@ -36,6 +36,14 @@ type Same[T any] interface{ ~[]byte | ~[]T }
 
 func ReadSame[S Same[E], E any](c ContentsAs[S], fn func(S) error) error { return c.WithBytes(fn) }
 
+// Each of T's two places in the method asks for an error, so T can be one.
+
+type FailsAs[T any] interface {
+	WithBytes(fn func([]byte) T) T
+}
+
+func ReadFailing[T any](c FailsAs[T], fn func([]byte) T) T { return c.WithBytes(fn) }
+
 // Call selects no method: its caller did.
 
 func Call(borrow func(func([]byte) error) error) error { return borrow(nil) }
@@ -65,3 +73,11 @@ type SliceOf[E any] interface {
 }
 
 func ReadWords[E ~uint32](c SliceOf[E], fn func([]E) error) error { return c.WithBytes(fn) }
+
+// T is one type in both of its places, and []byte is not an error.
+
+type Echo[T any] interface {
+	WithBytes(fn func(T) T) error
+}
+
+func ReadEcho[T any](c Echo[T], fn func(T) T) error { return c.WithBytes(fn) }
