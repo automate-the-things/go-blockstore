@@ -100,13 +100,13 @@ jobs:
   # Two lists of files must both hold documentation only: what the branch
   # changed since it left the base, and what its merge changes on the base.
   # They differ when the base renamed a file the branch edits: a page there can
-  # be a fixture here. The merge is the commit GitHub checks out; Gitea checks
-  # out the head, and the job computes the merge.
+  # be a fixture here. The merge is the commit that GitHub starts the run for; Gitea
+  # starts it for the head, and the job computes the merge.
   #
   # Any doubt is `false`, which runs everything: another event, the label
   # `ci:full`, labels that are missing or that jq cannot read as a list in which
-  # each has a name, a checkout that failed or is neither this head nor its merge
-  # into the event's base, a merge with a conflict or that git cannot compute, a
+  # each has a name, a fetch that failed, a commit that is neither this head nor its
+  # merge into the event's base, a merge with a conflict or that git cannot compute, a
   # branch with no merge base or more than one, a diff that fails or is empty, a
   # list of files that cannot be written or read to its end. The label is read from
   # the event, so put it on before the push that should run in full; a re-run reads
@@ -121,19 +121,57 @@ jobs:
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
-      # Only a pull request without `ci:full` has a diff to read. No `ref:`: the
-      # step below knows both defaults, the merge commit and the head.
+      # Only a pull request without `ci:full` has a diff to read. That takes commits
+      # and no files, so this is not actions/checkout, which prints what git prints:
+      # the names of files that it removes or cannot write, and the title of the
+      # commit. The host would take a command in one of them for its own.
       #
-      # guard:fail-open a checkout that fails leads to more CI, not less: the
+      # guard:fail-open a fetch that fails leads to more CI, not less: the
       # step below reads its outcome and answers `false`. A job that failed here
       # would run build, security and test too, but turn CI Gate red.
-      - uses: actions/checkout@v6
-        id: checkout
+      - name: Fetch the commits
+        id: fetch
         continue-on-error: true
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
-        with:
-          fetch-depth: 0              # the merge base of BASE and HEAD
-          persist-credentials: false
+        env:
+          LC_ALL: C                   # see the step below
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          COMMIT: ${{ github.sha }}   # the merge on GitHub, the head on Gitea
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          set -euo pipefail
+          # The same as in the step below, which says why.
+          show() {
+            local text
+            printf -v text '%q' "$2"
+            echo "$1: ${text//'##['/'##\['}"
+          }
+          # git runs this when the server wants to know who asks. The token is in no
+          # argument and in no file. The empty helper comes first and drops those of
+          # the host, which could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # From here on, every git command of the job works in this repository. The
+          # runner empties RUNNER_TEMP for each job.
+          GIT_DIR=$(mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX")
+          export GIT_DIR
+          echo "git_dir=$GIT_DIR" >> "$GITHUB_OUTPUT"
+          # HEAD becomes the commit of the event, as a checkout would leave it.
+          status=0
+          said=$({
+            git init --quiet --bare &&
+            git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+              fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
+            git update-ref --no-deref HEAD "$COMMIT"
+          } 2>&1 < /dev/null) || status=$?
+          if [ -n "$said" ]; then
+            show "git said" "$said"
+          fi
+          exit "$status"
 
       - name: Is every changed file documentation?
         id: classify
@@ -147,7 +185,8 @@ jobs:
           # `false` for an event without labels too, so the step checks LABELS.
           CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
           LABELS: ${{ toJSON(github.event.pull_request.labels) }}
-          CHECKOUT: ${{ steps.checkout.outcome }}   # not `conclusion`, which hides a failure
+          FETCH: ${{ steps.fetch.outcome }}   # not `conclusion`, which hides a failure
+          GIT_DIR: ${{ steps.fetch.outputs.git_dir }}
         run: |
           set -euo pipefail
           docs_only=false
@@ -169,13 +208,13 @@ jobs:
           elif ! named=$(jq -n 'env.LABELS | fromjson | type == "array" and all(.[].name; type == "string" and . != "")' 2>&1) || [ "$named" != true ]; then
             echo "::warning::could not read the labels of the event: full CI"
             show "jq said" "$named"
-          elif [ "$CHECKOUT" != success ]; then
-            echo "::warning::the checkout ended in $CHECKOUT: full CI"
-          # The bare HEAD is git's, the commit that is checked out.
+          elif [ "$FETCH" != success ]; then
+            echo "::warning::the fetch ended in $FETCH: full CI"
+          # The bare HEAD is git's, the commit of the event.
           elif ! merge=$(git rev-parse HEAD) || ! parents=$(git show --no-patch --format=%P HEAD); then
-            echo "::warning::could not read the checked-out commit: full CI"
+            echo "::warning::could not read the commit of the event: full CI"
           elif [ "$merge" != "$HEAD" ] && [ "$parents" != "$BASE $HEAD" ]; then
-            echo "::warning::the checked-out commit is neither $HEAD nor its merge into $BASE: full CI"
+            echo "::warning::the commit of the event is neither $HEAD nor its merge into $BASE: full CI"
           # The runner empties RUNNER_TEMP for each job. If it is not set or empty,
           # `:?` fails, so nothing is made in the root directory.
           elif ! dir=$(mktemp -d "${RUNNER_TEMP:?}/classify.XXXXXX"); then
@@ -188,7 +227,7 @@ jobs:
           elif ! fork=$(git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr") || [[ ! "$fork" =~ ^[0-9a-f]+$ ]]; then
             echo "::warning::$BASE and $HEAD do not have exactly one merge base: full CI"
           # --no-renames: a Go file renamed to .md also lists the Go file.
-          # --ignore-submodules=none: .gitmodules can hide a submodule that moved.
+          # --ignore-submodules=none: a setting of git can hide a submodule that moved.
           # -z: the real names, each ended by a NUL. No variable can hold that.
           elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $fork with $HEAD: full CI"

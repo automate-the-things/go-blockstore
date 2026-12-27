@@ -19,7 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,6 +54,13 @@ const ciCanceled = "cancelled" //nolint:misspell // the host's word: with one l 
 // ciHalfName is the scenario that needs a UTF-8 locale on the host.
 const ciHalfName = "Go file after a page with half a character"
 
+// ciPrivateName is the scenario of a repository that only the token can read. A
+// host whose git has no HTTP server does not have it: see ciPrivate.
+const ciPrivateName = "the repository is private"
+
+// ciSecret stands for the token of the run.
+const ciSecret = "the-token-of-the-run"
+
 // ciScenario is one event, and what CI must do with it.
 type ciScenario struct {
 	name string
@@ -57,20 +68,22 @@ type ciScenario struct {
 	event      string
 	labels     string // the pull request's, in JSON; empty when the event has none
 	base, head string // the pull request's commits; empty for other events
-	repo       string // what the checkout step would provide
+	repo       string // the repository on the host
+	server     string // the address of the host; empty for the directory that repo is in
+	commit     string // the commit that the host starts the run for
 
-	checkoutFails bool     // the checkout step fails, and still leaves repo
-	canceled      bool     // the run is stopped when the jobs that need none are over
-	env           []string // more environment for the steps
-	unset         string   // a variable that the steps do not have
+	canceled bool     // the run is stopped when the jobs that need none are over
+	step     string   // the id of the one step that has env and unset; empty for every step
+	env      []string // more environment
+	unset    string   // a variable that is not there
 
-	given map[string]string // a variable of the classify step, instead of what its expression gives
+	given map[string]string // a variable of the changes job, instead of what its expression gives
 
 	results map[string]string // a job's result, instead of the simulated one
 	outputs map[string]string // an output of `changes`, instead of the real one
 
 	wantDocsOnly string
-	wantCheckout bool
+	wantFetch    bool
 	wantRan      []string
 	wantGate     string
 }
@@ -362,7 +375,21 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 	ignored := func(name, command, scenario string) mistake {
 		return mistake{"status of " + name, "changes", command, "{ " + command + " || :; }", scenario}
 	}
+	// inStep puts a mistake into the step of its job that begins with this name,
+	// where the text is also in a step before it.
+	inStep := func(step string, m mistake) mistake {
+		_, body, _ := cutCIJob(t, source, m.job)
+		_, body, found := strings.Cut(body, "- name: "+step+"\n")
+		before, _, holds := strings.Cut(body, m.old)
+		if !found || !holds {
+			t.Fatalf("step %q of job %s does not hold %q", step, m.job, m.old)
+		}
+		before = "- name: " + step + "\n" + before
+		m.old, m.broken = before+m.old, before+m.broken
+		return m
+	}
 	const (
+		classify = "Is every changed file documentation?"
 		scan     = "          go run ./internal/guards/cmd/guards\n"
 		prove    = "          go test -count=1 ./internal/guards/\n"
 		docsOnly = "docs only"
@@ -401,20 +428,40 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"status of reading the labels", "changes", "2>&1) || [", "2>&1 || :) || [", "jq fails after it answered"},
 		{"an answer about the labels that nobody reads", "changes", ` || [ "$named" != true ]`, "", "a label has no name"},
 		{"what jq says printed as it is", "changes", `show "jq said" "$named"`, `echo "$named"`, "jq complains with a command"},
-		{"label the checkout reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'", "docs only with the label ci:full"},
-		{"event the checkout reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'", docsOnly},
-		{"checkout id", "changes", "id: checkout", "id: checkoutX", docsOnly},
-		{"checkout fails the job", "changes", "        continue-on-error: true\n", "", "the checkout fails and leaves everything"},
-		{"checkout the step reads", "changes", "CHECKOUT: ${{", "CHECKOUTX: ${{", docsOnly},
-		{"step of the outcome", "changes", "steps.checkout.", "steps.checkoutX.", docsOnly},
-		{"conclusion for the outcome", "changes", "steps.checkout.outcome", "steps.checkout.conclusion", "the checkout fails and leaves everything"},
-		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head is checked out, git cannot compute a merge"),
+		{"label the fetch reads", "changes", "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')", "if: github.event_name == 'pull_request'", "docs only with the label ci:full"},
+		{"event the fetch reads", "changes", "if: github.event_name == 'pull_request'", "if: github.event_name == 'pull_requestX'", docsOnly},
+		{"fetch id", "changes", "id: fetch", "id: fetchX", docsOnly},
+		{"fetch fails the job", "changes", "        continue-on-error: true\n", "", "the fetch fails and leaves everything"},
+		{"fetch the step reads", "changes", " FETCH: ${{", " FETCHX: ${{", docsOnly},
+		{"step of the outcome", "changes", "steps.fetch.outcome", "steps.fetchX.outcome", docsOnly},
+		{"conclusion for the outcome", "changes", "steps.fetch.outcome", "steps.fetch.conclusion", "the fetch fails and leaves everything"},
+		{"repository the step reads", "changes", " GIT_DIR: ${{", " GIT_DIRX: ${{", docsOnly},
+		{"output of the repository", "changes", `echo "git_dir=`, `echo "git_dirX=`, docsOnly},
+		{"server the fetch reads", "changes", " SERVER: ${{", " SERVERX: ${{", docsOnly},
+		{"repository the fetch reads", "changes", " REPOSITORY: ${{", " REPOSITORYX: ${{", docsOnly},
+		{"commit the fetch reads", "changes", " COMMIT: ${{", " COMMITX: ${{", docsOnly},
+		{"commits without their history", "changes", "fetch --quiet ", "fetch --quiet --depth=1 ", docsOnly},
+		{"status of the fetch step", "changes", `exit "$status"`, "exit 0", "the fetch fails and leaves everything"},
+		ignored("making the repository", "git init --quiet --bare", "git makes the repository and fails"),
+		ignored("the fetch", `git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+              fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT"`, "git fetches everything and fails"),
+		ignored("setting HEAD", `git update-ref --no-deref HEAD "$COMMIT"`, "the fetch fails and leaves everything"),
+		ignored("the directory of the repository", `mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX"`, "the fetch step: mktemp fails"),
+		{"a repository that stays on the host", "changes", ` "${RUNNER_TEMP:?}/commits.XXXXXX"`, "", docsOnly},
+		{"a repository elsewhere for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}/commits", "${RUNNER_TEMP:-$TMPDIR}/commits", "the fetch step: RUNNER_TEMP is empty"},
+		{"what git says of the fetch printed as it is", "changes", `show "git said" "$said"`, `echo "$said"`, "the fetch fails with a command in a name"},
+		{"errors of the fetch printed as they are", "changes", "} 2>&1 < /dev/null", "} < /dev/null", "the fetch fails with a command in a name"},
+		inStep("Fetch the commits", mistake{"what git says of the fetch printed as text", "changes", `'%q' "$2"`, `'%s' "$2"`, "the fetch fails with a command in a name"}),
+		inStep("Fetch the commits", mistake{"what git says of the fetch printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "the fetch fails with a command in a name"}),
+		{"the token in the log", "changes", "status=0\n", "status=0; echo \"$TOKEN\"\n", docsOnly},
+		{"the token in a file", "changes", "git init --quiet --bare &&", `git init --quiet --bare && git config http.extraHeader "a: $TOKEN" &&`, docsOnly},
+		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head starts the run, git cannot compute a merge"),
 		ignored("the merge base", `git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`, "git cannot tell the merge base"),
 		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`, "the diff of the branch fails"),
 		ignored("the merge's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`, "the diff of the merge fails"),
 		ignored("the temporary directory", `mktemp -d "${RUNNER_TEMP:?}/classify.XXXXXX"`, "mktemp fails"),
 		{"a temporary directory that stays on the host", "changes", ` "${RUNNER_TEMP:?}/classify.XXXXXX"`, "", docsOnly},
-		{"another temporary directory for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}", "${RUNNER_TEMP:-$TMPDIR}", "RUNNER_TEMP is empty"},
+		{"another temporary directory for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}/classify", "${RUNNER_TEMP:-$TMPDIR}/classify", "RUNNER_TEMP is empty"},
 		{"a RUNNER_TEMP that is not set fails the job", "changes", "! dir=$(mktemp ", `: "$RUNNER_TEMP" && ! dir=$(mktemp `, "RUNNER_TEMP is not set"},
 		ignored("the two lists in one", `cat "$dir/branch" "$dir/merge"`, "the lists cannot be read"),
 		{"status of reading the list", "changes", `done < "$dir/all" ||`, `done < "$dir/all" || docs_only=true ||`, "the list in one cannot be opened"},
@@ -423,9 +470,9 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"submodules that .gitmodules hides, of the branch", "changes", ` --ignore-submodules=none "$fork" `, ` "$fork" `, "only the branch changes a hidden submodule"},
 		{"submodules that .gitmodules hides, of the merge", "changes", ` --ignore-submodules=none "$BASE" `, ` "$BASE" `, "only the merge changes a hidden submodule"},
 		{"one of several merge bases", "changes", "git merge-base --all ", "git merge-base ", oneBase},
-		{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`, "Go file with a command in its name"},
-		{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "Go file with an older command in its name"},
-		{"what git says of the merge printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`, "the head is checked out, git cannot compute a merge"},
+		inStep(classify, mistake{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`, "Go file with a command in its name"}),
+		inStep(classify, mistake{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "Go file with an older command in its name"}),
+		{"what git says of the merge printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`, "the head starts the run, git cannot compute a merge"},
 		{"what git says of the merge base printed as it is", "changes", `--all "$BASE" "$HEAD" 2>> "$dir/stderr"`, `--all "$BASE" "$HEAD"`, "git cannot tell the merge base"},
 		{"what git says of the branch printed as it is", "changes", ` > "$dir/branch" 2>> "$dir/stderr"`, ` > "$dir/branch"`, "the diff of the branch fails"},
 		{"what git says of the merge's diff printed as it is", "changes", ` > "$dir/merge" 2>> "$dir/stderr"`, ` > "$dir/merge"`, "the diff of the merge fails"},
@@ -446,8 +493,14 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 	}
 	// A bash that keeps every name is right without the setting, too, and must show
 	// it. For any other bash this is a mistake like the rest.
-	hostLocale := mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", ciHalfName}
+	hostLocale := inStep(classify, mistake{"names in the locale of the host", "changes", "          LC_ALL: C\n", "", ciHalfName})
 	mistakes = append(mistakes, hostLocale)
+	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciPrivateName }) {
+		mistakes = append(mistakes,
+			mistake{"token the fetch reads", "changes", " TOKEN: ${{", " TOKENX: ${{", ciPrivateName},
+			mistake{"helper of another server", "changes", `"credential.$SERVER.helper=`, `"credential.https://example.com.helper=`, ciPrivateName},
+			mistake{"the token for a helper of the host", "changes", "-c credential.helper= ", "", ciPrivateName})
+	}
 	keepsNames := !losesNames(t, scenario(t, ciHalfName).env)
 	const (
 		running = "!" + ciCanceled + "() && "
@@ -520,7 +573,8 @@ func ciScenarios(t *testing.T) []ciScenario {
 	pull := func(name string, p ciPull, docsOnly bool) ciScenario {
 		sc := ciScenario{
 			name: name, event: "pull_request", labels: "[]", base: p.base, head: p.head, repo: p.dir,
-			wantDocsOnly: "false", wantCheckout: true, wantRan: ciJobsAll, wantGate: "success",
+			commit:       (&ciRepo{t: t, dir: p.dir}).git("rev-parse", "HEAD"),
+			wantDocsOnly: "false", wantFetch: true, wantRan: ciJobsAll, wantGate: "success",
 		}
 		if docsOnly {
 			sc.wantDocsOnly, sc.wantRan = "true", ciJobsDocs
@@ -530,9 +584,9 @@ func ciScenarios(t *testing.T) []ciScenario {
 	changing := func(name string, docsOnly bool, files ...string) ciScenario {
 		return pull(name, newCIAdding(t, files...), docsOnly)
 	}
-	// checkedOut is the documentation-only pull request with another commit
-	// checked out than its merge into main.
-	checkedOut := func(name string, commit func(r *ciRepo, p ciPull) string) ciScenario {
+	// startedFor is the documentation-only pull request with a run for another
+	// commit than its merge into main.
+	startedFor := func(name string, commit func(r *ciRepo, p ciPull) string) ciScenario {
 		p := newCIPull(t, nil, editDocs)
 		r := &ciRepo{t: t, dir: p.dir}
 		// Not a checkout: the commit may name a parent that does not exist.
@@ -540,7 +594,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 		return pull(name, p, false)
 	}
 	// olderBase is the documentation-only pull request whose event names a base
-	// one commit after the one the merge on disk is onto.
+	// one commit after the one the merge is onto.
 	olderBase := func(name string, onMain func(r *ciRepo)) ciScenario {
 		p := newCIPull(t, nil, editDocs)
 		r := &ciRepo{t: t, dir: p.dir}
@@ -556,7 +610,14 @@ func ciScenarios(t *testing.T) []ciScenario {
 	// stands in for one command of the classify step.
 	replacing := func(name string, p ciPull, command, body string) ciScenario {
 		sc := pull(name, p, false)
-		sc.env = []string{"BASH_FUNC_" + command + "%%=() { " + body + "; }"}
+		sc.step, sc.env = "classify", []string{"BASH_FUNC_" + command + "%%=() { " + body + "; }"}
+		return sc
+	}
+	// fetching is the documentation-only pull request with such a function in the
+	// step that fetches the commits.
+	fetching := func(name, command, body string) ciScenario {
+		sc := replacing(name, docs, command, body)
+		sc.step = "fetch"
 		return sc
 	}
 	// gitFails is the same for a git command, matched by a bash pattern, that
@@ -574,7 +635,16 @@ func ciScenarios(t *testing.T) []ciScenario {
 		r.git("update-ref", "--no-deref", "HEAD", r.commitTree(r.git("write-tree"), p.base, p.head))
 		return pull(name, p, false)
 	}
-	// Main asks git not to show that a submodule moved.
+	// Main asks git not to show that a submodule moved, and so does the host: git
+	// reads .gitmodules only where it has a working tree.
+	hiding := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(hiding, []byte("[diff] ignoreSubmodules = all\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hidden := func(sc ciScenario) ciScenario {
+		sc.env = []string{"GIT_CONFIG_GLOBAL=" + hiding}
+		return sc
+	}
 	hideSubmodule := func(r *ciRepo) {
 		r.write(".gitmodules", "[submodule \"s\"]\n\tpath = pkg/s\n\turl = ../s\n\tignore = all\n")
 	}
@@ -606,12 +676,6 @@ func ciScenarios(t *testing.T) []ciScenario {
 		changing("page with half a character", true, "docs/a.md\xc3"),
 		changing("Go file with a command in its name", false, "docs/\n::error::b.go"),
 		changing("Go file with an older command in its name", false, "docs/\t##[error]b.go"),
-		pull("the head is checked out, git complains with a command", newCIHead(t, func(r *ciRepo) {
-			r.write("docs/x.md", strings.Replace(ciPage("first"), "# Page", "# Title", 1))
-		}, func(r *ciRepo) {
-			editDocs(r)
-			r.write("docs/.gitattributes", "*.md ::error::a\n*.md ##[error]b\n")
-		}), computesMerges(t, onHead)),
 		pull("Go file renamed to Markdown", newCIPull(t, nil, func(r *ciRepo) {
 			r.git("mv", "pkg/a.go", "pkg/a.md")
 		}), false),
@@ -632,31 +696,31 @@ func ciScenarios(t *testing.T) []ciScenario {
 		onlyInMerge("only the merge changes a page", nil, nil, editDocs),
 
 		// A page and a submodule that git does not show, in one list each.
-		onlyInMerge("only the merge changes a hidden submodule", hideSubmodule, editDocs, addSubmodule),
-		pull("only the branch changes a hidden submodule", newCIPull(t, func(r *ciRepo) {
+		hidden(onlyInMerge("only the merge changes a hidden submodule", hideSubmodule, editDocs, addSubmodule)),
+		hidden(pull("only the branch changes a hidden submodule", newCIPull(t, func(r *ciRepo) {
 			hideSubmodule(r)
 			addSubmodule(r)
 		}, func(r *ciRepo) {
 			editDocs(r)
 			addSubmodule(r)
-		}), false),
+		}), false)),
 
 		olderBase("the merge is onto the base before the page became a fixture", toFixture),
 		olderBase("the merge is onto the base before another page changed", func(r *ciRepo) {
 			r.write("docs/main.md", "main moved on again\n")
 		}),
 
-		// A host that checks out the head: the step computes the merge.
-		pull("the head is checked out", onHead, computesMerges(t, onHead)),
-		pull("the head is checked out, a Go file", newCIHead(t, nil, func(r *ciRepo) {
+		// A host that starts the run for the head: the step computes the merge.
+		pull("the head starts the run", onHead, computesMerges(t, onHead)),
+		pull("the head starts the run, a Go file", newCIHead(t, nil, func(r *ciRepo) {
 			r.write("pkg/b.go", "changed\n")
 		}), false),
-		pull("the head is checked out, page renamed to a fixture on the base",
+		pull("the head starts the run, page renamed to a fixture on the base",
 			newCIHead(t, toFixture, editDocs), false),
-		pull("the head is checked out, in conflict with the base", newCIHead(t, func(r *ciRepo) {
+		pull("the head starts the run, in conflict with the base", newCIHead(t, func(r *ciRepo) {
 			r.write("docs/x.md", ciPage("edited on main"))
 		}, editDocs), false),
-		gitFails("the head is checked out, git cannot compute a merge", onHead, `"merge-tree "*`, "$HEAD"),
+		gitFails("the head starts the run, git cannot compute a merge", onHead, `"merge-tree "*`, "$HEAD"),
 		gitFails("git cannot tell the merge base", docs, `"merge-base "*`, "$BASE"),
 		gitFails("the diff of the branch fails", docs, `"diff "*" $HEAD"`, `docs/x.md\0`),
 		gitFails("the diff of the merge fails", docs, `"diff "*" $BASE "*`, `docs/x.md\0`),
@@ -668,31 +732,40 @@ func ciScenarios(t *testing.T) []ciScenario {
 		replacing("the lists cannot be read", docs, "cat", `builtin printf 'docs/x.md\0'; return 1`),
 		replacing("the list in one cannot be opened", docs, "printf", `builtin printf "$@"; rm "${dir:?}/all"`),
 		replacing("the list in one cannot be read to its end", docs, "printf", `builtin printf "$@"; rm "${dir:?}/all"; mkdir "$dir/all"`),
-		checkedOut("a commit on the head is checked out", func(r *ciRepo, p ciPull) string {
+		startedFor("a commit on the head starts the run", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.head)
 		}),
-		checkedOut("a squash is checked out", func(r *ciRepo, p ciPull) string {
+		startedFor("a squash starts the run", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.base)
 		}),
-		checkedOut("a merge of another head is checked out", func(r *ciRepo, p ciPull) string {
+		startedFor("a merge of another head starts the run", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.base, r.commitTree(tree(r), p.head))
 		}),
-		checkedOut("a merge with its parents swapped is checked out", func(r *ciRepo, p ciPull) string {
+		startedFor("a merge with its parents swapped starts the run", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.head, p.base)
 		}),
-		checkedOut("a merge of three is checked out", func(r *ciRepo, p ciPull) string {
+		startedFor("a merge of three starts the run", func(r *ciRepo, p ciPull) string {
 			return r.commitTree(tree(r), p.base, p.head, r.commitTree(tree(r), p.head))
 		}),
-		checkedOut("the first parent of the merge is missing", func(r *ciRepo, p ciPull) string {
+		startedFor("the first parent of the merge is missing", func(r *ciRepo, p ciPull) string {
 			return r.hashCommit(tree(r), strings.Repeat("1", len(p.base)), p.head)
 		}),
 	}
+
+	// git computes the merge and complains all the same: what it says is printed,
+	// and the answer stands.
+	complains := replacing("the head starts the run, git complains with a command", onHead, "git",
+		`[[ "$1" != merge-tree ]] || builtin printf '*.md ::error::a\n::error::b ##[error]c\n' >&2; command git "$@"`)
+	if computesMerges(t, onHead) {
+		complains.wantDocsOnly, complains.wantRan = "true", ciJobsDocs
+	}
+	scenarios = append(scenarios, complains)
 
 	// git lists the page first. Its name ends in half a character, and in UTF-8
 	// bash loses the name after it: only pages would be left. So the locale of the
 	// host is a UTF-8 one here, and only here.
 	half := changing(ciHalfName, false, "docs/a.md\xc3", "docs/b.go")
-	half.env = []string{"LC_ALL=" + ciUTF8(t)}
+	half.step, half.env = "classify", []string{"LC_ALL=" + ciUTF8(t)}
 	scenarios = append(scenarios, half)
 
 	// A branch and a main that merged each other have two merge bases, and the Go
@@ -713,24 +786,56 @@ func ciScenarios(t *testing.T) []ciScenario {
 		pull("two merge bases, a Go file from the branch", fromBranch, false),
 		pull("no merge base", unrelated, false))
 
-	// Without a place for the lists the job still answers.
-	emptyTemp := pull("RUNNER_TEMP is empty", docs, false)
-	emptyTemp.env = []string{"RUNNER_TEMP="}
-	unsetTemp := pull("RUNNER_TEMP is not set", docs, false)
-	unsetTemp.unset = "RUNNER_TEMP"
-	noTemp := pull("RUNNER_TEMP does not exist", docs, false)
-	noTemp.env = []string{"RUNNER_TEMP=" + filepath.Join(t.TempDir(), "missing")}
-	scenarios = append(scenarios, emptyTemp, unsetTemp, noTemp)
+	// Without a place for the repository or for the lists the job still answers.
+	for step, prefix := range map[string]string{"fetch": "the fetch step: ", "classify": ""} {
+		emptyTemp := pull(prefix+"RUNNER_TEMP is empty", docs, false)
+		emptyTemp.step, emptyTemp.env = step, []string{"RUNNER_TEMP="}
+		unsetTemp := pull(prefix+"RUNNER_TEMP is not set", docs, false)
+		unsetTemp.step, unsetTemp.unset = step, "RUNNER_TEMP"
+		noTemp := pull(prefix+"RUNNER_TEMP does not exist", docs, false)
+		noTemp.step, noTemp.env = step, []string{"RUNNER_TEMP=" + filepath.Join(t.TempDir(), "missing")}
+		scenarios = append(scenarios, emptyTemp, unsetTemp, noTemp)
+	}
 
 	missing := pull("the base commit is missing", docs, false)
 	missing.base = strings.Repeat("1", len(docs.base))
 	unnamed := pull("the event names no head", docs, false)
 	unnamed.head = ""
-	failed := pull("the checkout fails and leaves everything", docs, false)
-	failed.checkoutFails = true
-	nothing := pull("the checkout fails and leaves nothing", docs, false)
-	nothing.checkoutFails, nothing.repo = true, t.TempDir()
-	scenarios = append(scenarios, missing, unnamed, failed, nothing)
+	nameless := pull("the event names no commit", docs, false)
+	nameless.commit = ""
+	nothing := pull("the fetch fails and leaves nothing", docs, false)
+	nothing.repo = t.TempDir()
+
+	// Each command of the fetch step does its work and fails. The last one leaves
+	// everything that the next step reads, so only the outcome tells.
+	scenarios = append(scenarios, missing, unnamed, nameless, nothing,
+		fetching("the fetch step: mktemp fails", "mktemp", `command mktemp "$@"; return 1`),
+		fetching("git makes the repository and fails", "git", `command git "$@" && [[ "$1" != init ]]`),
+		fetching("git fetches everything and fails", "git", `command git "$@" && [[ "$*" != *" fetch "* ]]`),
+		fetching("the fetch fails and leaves everything", "git", `command git "$@" && [[ "$1" != update-ref ]]`))
+
+	// What git says of a fetch can hold the name of a file or of a ref, on both
+	// streams, whether it fails or not.
+	const hostile = `builtin printf 'error: cannot write a ##[error]b\n'; builtin printf 'fatal: c\n::error::d\n\t##[error]e\n' >&2`
+	warned := fetching("the fetch succeeds with a command in a name", "git",
+		`[[ "$*" != *" fetch "* ]] || { `+hostile+`; }; command git "$@"`)
+	warned.wantDocsOnly, warned.wantRan = "true", ciJobsDocs
+	scenarios = append(scenarios, warned,
+		fetching("the fetch fails with a command in a name", "git",
+			`[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`))
+
+	if server := ciPrivate(t, docs.dir); server != "" {
+		// The host has a helper of its own that stores what it is given.
+		config := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(config, []byte(`[credential] helper = "!f() { cat >> \"$TMPDIR/stored\"; }; f"`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		private := pull(ciPrivateName, docs, true)
+		private.server, private.env = server, []string{"GIT_CONFIG_GLOBAL=" + config}
+		refused := pull("the repository is private, and the event has no token", docs, false)
+		refused.server, refused.given = server, map[string]string{"TOKEN": ""}
+		scenarios = append(scenarios, private, refused)
+	}
 
 	// The job fails before it answers, and after it answered `true`: it writes
 	// its answer to the log first, then to GITHUB_OUTPUT.
@@ -749,7 +854,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 	}
 	full := labeled("docs only with the label ci:full", `[{"name": "docs"}, {"name": "ci:full"}]`, false)
 	upper := labeled("docs only with the label CI:Full", `[{"name": "CI:Full"}]`, false)
-	full.wantCheckout, upper.wantCheckout = false, false
+	full.wantFetch, upper.wantFetch = false, false
 	scenarios = append(scenarios, full, upper,
 		labeled("docs only with another label", `[{"name": "docs"}, {"name": "ci:fullest"}]`, true),
 		labeled("docs only with a command in a label", `[{"name": "\n::error::a"}, {"name": "$(exit 1) ##[error]b"}]`, true),
@@ -774,10 +879,10 @@ func ciScenarios(t *testing.T) []ciScenario {
 
 	// Each value that the step reads, when the host hands over nothing for it.
 	noEvent := pull("the event has no name", docs, false)
-	noEvent.event, noEvent.wantCheckout = "", false
+	noEvent.event, noEvent.wantFetch = "", false
 	noBase := pull("the event names no base", docs, false)
 	noBase.base = ""
-	noBaseHead := pull("the head is checked out, the event names no base", onHead, false)
+	noBaseHead := pull("the head starts the run, the event names no base", onHead, false)
 	noBaseHead.base = ""
 	noCommits := pull("the event names no base and no head", docs, false)
 	noCommits.base, noCommits.head = "", ""
@@ -787,7 +892,8 @@ func ciScenarios(t *testing.T) []ciScenario {
 		{"the labels do not parse", "LABELS", `[{"name": "docs"}`},
 		{"the labels are two lists", "LABELS", "[] []"},
 		{"no answer whether the label is there", "CI_FULL_LABEL", ""},
-		{"no outcome of the checkout", "CHECKOUT", ""},
+		{"no outcome of the fetch", "FETCH", ""},
+		{"no repository of the fetch", "GIT_DIR", ""},
 	} {
 		sc := pull(given.name, docs, false)
 		sc.given = map[string]string{given.variable: given.value}
@@ -865,8 +971,8 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 	if run.docsOnly != sc.wantDocsOnly {
 		wrong = append(wrong, fmt.Errorf("docs_only=%q, want %q", run.docsOnly, sc.wantDocsOnly))
 	}
-	if run.checkout != sc.wantCheckout {
-		wrong = append(wrong, fmt.Errorf("checkout ran: %t, want %t", run.checkout, sc.wantCheckout))
+	if run.fetched != sc.wantFetch {
+		wrong = append(wrong, fmt.Errorf("the fetch ran: %t, want %t", run.fetched, sc.wantFetch))
 	}
 	if !slices.Equal(run.ran, sc.wantRan) {
 		wrong = append(wrong, fmt.Errorf("jobs that ran: %v, want %v", run.ran, sc.wantRan))
@@ -881,6 +987,12 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 	}
 	if len(run.left) > 0 {
 		wrong = append(wrong, fmt.Errorf("left in the temporary directory of the host: %q", run.left))
+	}
+	if strings.Contains(run.log, ciSecret) {
+		wrong = append(wrong, errors.New("the log holds the token"))
+	}
+	if held, err := ciHolding(work, ciSecret); err != nil || len(held) > 0 {
+		wrong = append(wrong, fmt.Errorf("files that hold the token: %q, %w", held, err))
 	}
 	if run.gate != sc.wantGate {
 		wrong = append(wrong, fmt.Errorf("CI Gate: %s, want %s", run.gate, sc.wantGate))
@@ -897,7 +1009,7 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 
 // ciRun is what CI did.
 type ciRun struct {
-	checkout bool     // the changes job checked out the repository
+	fetched  bool     // the changes job ran the step that fetches the commits
 	ran      []string // the jobs whose condition held, sorted
 	scanned  bool     // lint reached the step that runs ciGuards
 	docsOnly string   // the output of the changes job
@@ -1001,8 +1113,16 @@ func (sc *ciScenario) context() map[string]any {
 			breakf("labels %q: %v", sc.labels, err)
 		}
 	}
+	server := sc.server
+	if server == "" {
+		server = "file://" + filepath.Dir(sc.repo)
+	}
 	return map[string]any{
 		"github.event_name":                       sc.event,
+		"github.server_url":                       server,
+		"github.repository":                       filepath.Base(sc.repo),
+		"github.sha":                              sc.commit,
+		"github.token":                            ciSecret,
 		"github.event.pull_request.base.sha":      sc.base,
 		"github.event.pull_request.head.sha":      sc.head,
 		"github.event.pull_request.labels":        labels,
@@ -1029,8 +1149,8 @@ func ciNames(value any) []string {
 	return names
 }
 
-// runCISteps runs the steps of one job and returns its result. Until the
-// checkout step runs, the working directory is empty, as on a real runner.
+// runCISteps runs the steps of one job and returns its result. The working
+// directory is empty, as on a real runner before a checkout.
 func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string, run *ciRun) string {
 	dir := filepath.Join(work, job.name())
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -1041,34 +1161,18 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		if step.has("id") {
 			context["steps."+step.scalar("id")+".outcome"] = "skipped"
 			context["steps."+step.scalar("id")+".conclusion"] = "skipped"
+			// What the step would say, if it ran and came that far.
+			for _, output := range ciOutput.FindAllStringSubmatch(strings.Join(step.commands(), "\n"), -1) {
+				context["steps."+step.scalar("id")+".outputs."+output[1]] = ""
+			}
 		}
 		if !ciCondition(step, context, result == "success", false) {
 			continue
 		}
 		if step.has("uses") {
-			step.allow("name", "id", "uses", "with", "if", "continue-on-error")
-			if !strings.HasPrefix(step.scalar("uses"), "actions/checkout@") {
-				breakf("%s uses %s, which is not simulated", step.path, step.scalar("uses"))
-			}
-			run.checkout, dir = true, sc.repo
-			outcome, conclusion := "success", "success"
-			if sc.checkoutFails {
-				outcome, conclusion = "failure", "failure"
-				if step.has("continue-on-error") && step.scalar("continue-on-error") == "true" {
-					conclusion = "success"
-				}
-			}
-			if step.has("id") {
-				context["steps."+step.scalar("id")+".outcome"] = outcome
-				context["steps."+step.scalar("id")+".conclusion"] = conclusion
-			}
-			if conclusion == "failure" {
-				result = "failure"
-			}
-			continue
+			breakf("%s uses %s, which is not simulated", step.path, step.scalar("uses"))
 		}
-
-		step.allow("name", "id", "if", "env", "run")
+		step.allow("name", "id", "if", "env", "run", "continue-on-error")
 		body := step.literal("run")
 		if strings.Contains(body, "${{") {
 			breakf("%s puts an expression into its shell; pass it through env", step.path)
@@ -1086,8 +1190,16 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		cmd.Dir = dir
 		cmd.Env = append(ciCleanEnv(work), "GITHUB_OUTPUT="+output,
 			"TMPDIR="+filepath.Join(work, ciHostTemp), "RUNNER_TEMP="+filepath.Join(work, ciRunnerTemp))
-		cmd.Env = append(cmd.Env, sc.env...)
-		if sc.unset != "" {
+		id := ""
+		if step.has("id") {
+			id = step.scalar("id")
+		}
+		run.fetched = run.fetched || id == "fetch"
+		special := sc.step == "" || sc.step == id
+		if special {
+			cmd.Env = append(cmd.Env, sc.env...)
+		}
+		if special && sc.unset != "" {
 			cmd.Env = slices.DeleteFunc(cmd.Env, func(v string) bool { return strings.HasPrefix(v, sc.unset+"=") })
 		}
 		if step.has("env") {
@@ -1102,17 +1214,22 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		}
 		printed, err := cmd.CombinedOutput()
 		run.log += string(printed)
+		outcome, conclusion := "success", "success"
 		if err != nil {
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) {
 				breakf("%s: %v", step.path, err)
 			}
-			result = "failure"
+			outcome = "failure"
+			if !step.has("continue-on-error") || step.scalar("continue-on-error") != "true" {
+				conclusion, result = "failure", "failure"
+			}
 		}
 
-		if step.has("id") {
+		if id != "" {
+			context["steps."+id+".outcome"], context["steps."+id+".conclusion"] = outcome, conclusion
 			for name, value := range readCIOutput(output) {
-				context["steps."+step.scalar("id")+".outputs."+name] = value
+				context["steps."+id+".outputs."+name] = value
 			}
 		}
 	}
@@ -1155,6 +1272,9 @@ func ciLive(stream string) []string {
 	}
 	return live
 }
+
+// ciOutput finds the outputs that the shell of a step writes.
+var ciOutput = regexp.MustCompile(`(?m)echo "([a-z_]+)=[^"]*" >> "\$GITHUB_OUTPUT"$`)
 
 // readCIOutput reads the name=value lines a step wrote to GITHUB_OUTPUT.
 func readCIOutput(file string) map[string]string {
@@ -1394,8 +1514,8 @@ type ciRepo struct {
 	date string // of its commits; empty for now
 }
 
-// ciPull is a pull request whose merge into main is checked out in dir, as
-// actions/checkout leaves it.
+// ciPull is a pull request in the repository dir. HEAD there is the commit that the
+// host starts the run for: the merge into main, or the head.
 type ciPull struct{ dir, base, head string }
 
 // newCIPull makes a repository in which main and the pull request's branch each
@@ -1439,6 +1559,8 @@ func newCIHead(t *testing.T, onMain, onHead func(r *ciRepo)) ciPull {
 	// Not --initial-branch, which came with git 2.28.
 	r.git("init", "--quiet")
 	r.git("symbolic-ref", "HEAD", "refs/heads/main")
+	// As on both hosts. A git from before 2.26 cannot ask for a commit without it.
+	r.git("config", "uploadpack.allowAnySHA1InWant", "true")
 	r.write("docs/x.md", ciPage("first"))
 	r.write("testdata/keep.txt", "keep\n")
 	r.write("pkg/a.go", "package pkg\n\n// A is long enough for git to see a rename.\nconst A = 1\n")
@@ -1511,7 +1633,7 @@ func computesMerges(t *testing.T, p ciPull) bool {
 	if !usage && !strings.Contains(out, "unknown rev --write-tree") {
 		t.Fatalf("git merge-tree --write-tree: %v\n%s", err, out)
 	}
-	ciWeaker(t, "this git cannot compute a merge, so nothing shows that a checkout of the head can be documentation only", "install git 2.38 or later")
+	ciWeaker(t, "this git cannot compute a merge, so nothing shows that a run for the head can be documentation only", "install git 2.38 or later")
 	return false
 }
 
@@ -1519,6 +1641,48 @@ func computesMerges(t *testing.T, p ciPull) bool {
 // newer tool. The caller checks what there is to see here, and that is enough on a
 // desk. In CI it is a failure, or the full check could end there and nobody would
 // know. Both hosts of the workflow set CI.
+// ciPrivate serves the directory of a repository over HTTP to whoever has ciSecret,
+// and returns the address. It answers anybody else as both hosts do for a private
+// repository. The address is empty where git comes without its server.
+func ciPrivate(t *testing.T, repo string) string {
+	t.Helper()
+	programs := (&ciRepo{t: t, dir: repo}).git("--exec-path")
+	backend := filepath.Join(programs, "git-http-backend")
+	if _, err := os.Stat(backend); err != nil {
+		ciWeaker(t, "this git has no HTTP server, so nothing shows that the workflow can read a private repository", "install git with git-http-backend")
+		return ""
+	}
+	git := &cgi.Handler{Path: backend, Env: append(ciCleanEnv(t.TempDir()),
+		"GIT_PROJECT_ROOT="+filepath.Dir(repo), "GIT_HTTP_EXPORT_ALL=1")}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, password, _ := r.BasicAuth(); password != ciSecret {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "who asks?", http.StatusUnauthorized)
+			return
+		}
+		git.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// ciHolding lists the files under a directory that hold a text.
+func ciHolding(dir, text string) ([]string, error) {
+	var held []string
+	tree := os.DirFS(dir)
+	err := fs.WalkDir(tree, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.Type().IsRegular() {
+			return err
+		}
+		content, err := fs.ReadFile(tree, path)
+		if strings.Contains(string(content), text) {
+			held = append(held, path)
+		}
+		return err
+	})
+	return held, err
+}
+
 func ciWeaker(t *testing.T, what, remedy string) {
 	t.Helper()
 	if os.Getenv("CI") == "true" {

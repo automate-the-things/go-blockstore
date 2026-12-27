@@ -74,7 +74,8 @@ var ciOwn = regexp.MustCompile("^(?:fi|exit (?:[0-9]+|\"\\$rc\")|echo \"[^\"$`]*
 // Every step of every job is in one of these. ciPrints are the steps, by job,
 // that run a tool over the tree, each with the tool: what it prints can hold any
 // name of the tree. ciSilent are the other steps with a shell, and ciActions the
-// actions, each with the reason why it does not begin with ciStop.
+// actions, each with the reason why it does not begin with ciStop. For an action
+// that is no promise of silence: it has no shell here to begin with anything.
 var (
 	ciPrints = map[string]map[string]string{
 		"lint": {
@@ -99,6 +100,7 @@ var (
 	}
 	ciSilent = map[string]map[string]string{
 		"changes": {
+			"Fetch the commits":                    "quotes what git says, see `show`; the scenarios read its log",
 			"Is every changed file documentation?": "quotes each name and what git says, see `show`; the scenarios read its log",
 		},
 		"lint": {
@@ -115,7 +117,7 @@ var (
 		},
 	}
 	ciActions = map[string]string{
-		"actions/checkout":                  "no shell of this file; it fetches the tree and lists no file of it",
+		"actions/checkout":                  "no shell of this file, but not silent: git names a file that it removes or cannot write, and the title of the commit",
 		"actions/setup-go":                  "no shell of this file; it installs Go and prints its version",
 		"github/codeql-action/upload-sarif": "no shell of this file; it sends the one report that it is given",
 	}
@@ -161,8 +163,12 @@ func TestCIWorkflowStructure(t *testing.T) {
 		uploads  = "      security-events: write\n"
 		guards   = "      - name: Guards\n"
 		checkout = "uses: actions/checkout@"
-		depth    = "          fetch-depth: 0\n"
 		noToken  = "          persist-credentials: false\n"
+		fetch    = "name: Fetch the commits\n"
+		classify = "name: Is every changed file documentation?\n"
+		commit   = "          COMMIT: ${{ github.sha }}\n"
+		repo     = "          REPOSITORY: ${{ github.repository }}\n"
+		token    = "          TOKEN: ${{ github.token }}\n"
 	)
 	type change struct {
 		name         string
@@ -238,22 +244,29 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "security keeps the token", job: "security", step: checkout, old: "        with:\n" + noToken},
 		{name: "test keeps the token", job: "test", step: checkout, old: "        with:\n" + noToken},
 		{name: "build keeps the token", job: "build", step: checkout, old: "        with:\n" + noToken},
-		{name: "changes keeps the token", job: "changes", step: checkout, old: noToken},
+		{name: "changes hands the token to another step", job: "changes", step: classify, old: "          LC_ALL: C\n", changed: "          LC_ALL: C\n" + token, says: "has the token"},
+		{name: "a secret for the tests", job: "test", old: tests, changed: tests + "        env:\n          KEY: ${{ secrets.KEY }}\n", says: "has the token"},
+		{name: "changes with a checkout", job: "changes", old: "      - " + fetch, changed: "      - uses: actions/checkout@v6\n        with:\n" + noToken + "      - " + fetch, says: "changes uses an action"},
 		{name: "lint keeps the token, and says so", job: "lint", step: checkout, old: noToken, changed: "          persist-credentials: true\n"},
 		{name: "lint of another ref", job: "lint", step: checkout, old: noToken, changed: "          ref: main\n" + noToken},
 		{name: "a check on some events only", old: tests, changed: tests + "        if: github.event_name == 'push'\n"},
 		{name: "a check in another directory", old: tests, changed: tests + "        working-directory: docs\n"},
 
-		{name: "a checkout of another ref", job: "changes", step: checkout, old: depth, changed: "          ref: main\n" + depth},
-		{name: "a checkout of another repository", job: "changes", step: checkout, old: depth, changed: "          repository: a/b\n" + depth},
-		{name: "names in the locale of the host", old: "          LC_ALL: C\n"},
-		{name: "names in UTF-8", old: "          LC_ALL: C\n", changed: "          LC_ALL: C.UTF-8\n"},
-		{name: "a locale that the host can overrule", old: "          LC_ALL: C\n", changed: "          LANG: C\n"},
+		{name: "a fetch of another commit", job: "changes", step: fetch, old: commit, changed: "          COMMIT: ${{ github.ref }}\n"},
+		{name: "a fetch from another repository", job: "changes", step: fetch, old: repo, changed: "          REPOSITORY: a/b\n"},
+		{name: "a fetch without the token", job: "changes", step: fetch, old: token},
 	}
 	changes = append(changes, change{
 		name: "a job that needs the gate", job: "changes",
 		old: "    name: Changes\n", changed: "    name: Changes\n    needs: ci-gate\n",
 	})
+	for _, step := range []string{fetch, classify} {
+		const locale = "          LC_ALL: C\n"
+		changes = append(changes,
+			change{name: "names in the locale of the host, " + step, job: "changes", step: step, old: locale},
+			change{name: "names in UTF-8, " + step, job: "changes", step: step, old: locale, changed: "          LC_ALL: C.UTF-8\n"},
+			change{name: "a locale that the host can overrule, " + step, job: "changes", step: step, old: locale, changed: "          LANG: C\n"})
+	}
 	for _, job := range []string{"build", "security", "test"} {
 		changes = append(changes, change{
 			name: job + " needs", job: job,
@@ -386,12 +399,21 @@ func checkCIStructure(source string) error {
 					step.child("with").scalar("persist-credentials") != "false") {
 					wrongf("%s keeps the token, want persist-credentials: false", step.path)
 				}
+				fetches := name == "changes" && step.has("id") && step.scalar("id") == "fetch"
+				if step.has("env") && !fetches {
+					env := step.child("env")
+					for _, key := range env.keys {
+						if value := env.scalar(key); strings.Contains(value, "github.token") || strings.Contains(value, "secrets.") {
+							wrongf("%s has the token or a secret in %s, and only the fetch of changes needs one", step.path, key)
+						}
+					}
+				}
 				if err := checkCICommands(name, step); err != nil {
 					wrong = append(wrong, err)
 				}
 			}
 			if name == "changes" {
-				continue // its checkout may fail; the scenarios run its steps
+				continue // its fetch may fail; the scenarios run its steps
 			}
 			for _, step := range job.items("steps") {
 				// A step that is skipped, or runs elsewhere, leaves its job green.
@@ -445,17 +467,25 @@ func checkCIStructure(source string) error {
 			}
 		}
 
-		// Without `ref:` the checkout is the merge commit or the head, which
-		// the classify step knows; it needs the history back to the merge base.
-		checkout := jobs.child("changes").items("steps")[0].child("with")
-		checkout.allow("fetch-depth", "persist-credentials")
-		if got := checkout.scalar("fetch-depth"); got != "0" {
-			wrongf("the changes job fetches depth %q, want 0", got)
+		// actions/checkout prints what git says as it is, and nothing here needs a
+		// file. The commit is the merge or the head, which the classify step knows.
+		steps = jobs.child("changes").items("steps")
+		if slices.ContainsFunc(steps, func(step *ciMap) bool { return step.has("uses") }) {
+			breakf("changes uses an action, and what it prints passes no `show`")
+		}
+		fetched := steps[0].child("env")
+		for key, want := range map[string]string{
+			"SERVER": "${{ github.server_url }}", "REPOSITORY": "${{ github.repository }}",
+			"COMMIT": "${{ github.sha }}", "TOKEN": "${{ github.token }}",
+		} {
+			if got := fetched.scalar(key); got != want {
+				wrongf("%s has the %s %q, want %q", steps[0].path, key, got, want)
+			}
 		}
 
 		// The scenarios show what this is for, but not on Windows, and not with a
 		// bash that keeps every name. LC_ALL, because it wins over what the host sets.
-		for _, step := range jobs.child("changes").items("steps") {
+		for _, step := range steps {
 			if step.has("run") && (!step.has("env") || !step.child("env").has("LC_ALL") || step.child("env").scalar("LC_ALL") != "C") {
 				wrongf("%s reads file names in the locale of the host, want LC_ALL: C", step.path)
 			}
