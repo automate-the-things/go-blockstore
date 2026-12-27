@@ -209,8 +209,9 @@ type Options struct {
 	// It is reachable only through Options and has no settings key. Settings are
 	// a map of strings and an oracle is an implementation; a key that named one
 	// would have to select from a fixed list this package shipped, which is the
-	// deployment coupling the seam exists to avoid. KeyProvider is configured
-	// the same way and for the same reason.
+	// deployment coupling the seam exists to avoid. A KeyProvider of the caller's
+	// own is reachable only here for the same reason; settings can name no more
+	// than a key file.
 	LivenessOracle LivenessOracle
 
 	// Encrypted provisions new volumes as LUKS2 containers. It requires
@@ -302,11 +303,12 @@ type Options struct {
 	// ONE LIMIT WORTH KNOWING BEFORE RELYING ON THIS: a volume that has been
 	// snapshotted keeps some of its history in the volume group even after a
 	// wiping delete. A snapshot's copy-on-write area holds the pre-snapshot
-	// copies of everything the origin has overwritten since, Delete frees those
-	// extents when it removes the snapshot, and there is no way to clear them
-	// first — writing through the snapshot device overflows the CoW area rather
-	// than clearing it, and the underlying <vg>-<snap>-cow device refuses to
-	// open for writing while the snapshot exists. Encrypted is the only complete
+	// copies of everything the origin has overwritten since, DeleteSnapshot frees
+	// those extents when it removes the snapshot, and there is no way to clear
+	// them first — writing through the snapshot device overflows the CoW area
+	// rather than clearing it, and zeroes written to the underlying
+	// <vg>-<snap>-cow device leave the data readable. See the package
+	// documentation for the measurements. Encrypted is the only complete
 	// answer for a volume with snapshots.
 	//
 	// It defaults to false, matching LVM's own behavior rather than imposing a
@@ -392,17 +394,17 @@ func New(opts Options) (*Provider, error) {
 		bootID = readBootID
 	}
 
+	if !opts.MountPropagation.Valid() {
+		return nil, fmt.Errorf("%w: MountPropagation is %s, not one of %s",
+			common.ErrInvalidArgument, opts.MountPropagation, strings.Join(mountPropagationSpellings(), ", "))
+	}
+
 	// Requiring propagation over a table that cannot report it is refused at startup.
 	if opts.MountPropagation == MountPropagationShared {
 		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
 			return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
 				common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
 		}
-	}
-
-	if !opts.MountPropagation.Valid() {
-		return nil, fmt.Errorf("%w: MountPropagation is %s, not one of %s",
-			common.ErrInvalidArgument, opts.MountPropagation, strings.Join(mountPropagationSpellings(), ", "))
 	}
 
 	checked := requiredCapabilities(opts, opts.Preflight)
@@ -984,9 +986,11 @@ func (p *Provider) reconcileHeaderTag(ctx context.Context, volID string, lv lvIn
 // which the tag is the ONLY source of its capacity, and the last moment the
 // container is readable — so a wrong tag surviving here is not latent, it is
 // load-bearing on the very next Status with no probe left to contradict it. The
-// reconcile therefore happens BEFORE the deactivation, and its failure fails
-// the Detach: leaving the volume active is a better outcome than putting it
-// away misdescribed.
+// reconcile therefore happens BEFORE the deactivation, and failing to correct a
+// wrong tag fails the Detach: leaving the volume active is a better outcome than
+// putting it away misdescribed. Failing to add a tag to a container that has
+// none does not: that volume reports its backing size until a later call
+// records one.
 func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID) error {
 	if err := validateName("volume", volID); err != nil {
 		return err
@@ -1195,8 +1199,7 @@ func (p *Provider) umount(ctx context.Context, target string) error {
 // the overhead and rounded up the same way, so repeating a request LVM has
 // already rounded is a no-op rather than a rejected shrink.
 //
-// Resize is written to converge on repetition. It grows the mapping and the
-// filesystem even when the block device is already large enough, because that
+// Resize is written to converge on repetition. It grows the filesystem even when the block device is already large enough, because that
 // is the state a previous call leaves behind when lvextend succeeded and the
 // filesystem growth after it did not; returning early there would report
 // success over a filesystem still at its old size.

@@ -21,10 +21,10 @@
 // A volume is a logical volume in one configured volume group, and its ID is
 // that logical volume's name. There is no sidecar metadata store and no
 // in-memory volume table — everything the provider needs to answer a question
-// it reads back from LVM, blkid and findmnt at the time it is asked. A provider
+// it reads back from LVM, blkid and the mount table at the time it is asked. A provider
 // restarted mid-flight therefore sees exactly what its predecessor saw, and two
 // processes pointed at the same volume group do not have to agree on anything
-// beyond the group's name. The cost is that most calls run a few commands
+// beyond the group's name and the lock directory. The cost is that most calls run a few commands
 // instead of consulting a cache, which is not the expensive part of creating a
 // filesystem.
 //
@@ -34,8 +34,8 @@
 //	           the volume is left deactivated and reports as available
 //	Attach     lvchange -ay, and a LUKS unlock when the volume is a container;
 //	           reports the plaintext device either way
-//	Mount      mount(8) against the attached device
-//	Unmount    umount(8), converging when the volume is not mounted there
+//	Mount      mount(2) of the attached device
+//	Unmount    umount2(2), converging when the volume is not mounted there
 //	Detach     LUKS close, lvchange -an
 //	Delete     unmount, lock, lvremove
 //
@@ -49,8 +49,8 @@
 // Encryption is DISCOVERED, and remembered only where it cannot be discovered.
 // Attach probes the logical volume with blkid and reaches for LUKS only on a
 // crypto_LUKS signature, so a provider configured without Options.Encrypted
-// still handles volumes that are encrypted, and a host that has no encrypted
-// volumes never touches device-mapper at all. Discovery is the authority
+// still handles volumes that are encrypted, and on a host that has no encrypted
+// volumes it never opens or closes a dm-crypt mapping. Discovery is the authority
 // wherever it can run, and no cached answer overrides it.
 //
 // It cannot run on a DETACHED volume: an inactive logical volume has no device
@@ -191,7 +191,7 @@
 // Locks are taken once at the operation boundary and never nested, and a
 // snapshot has no lock of its own: operations touching an origin and its
 // snapshot take the ORIGIN's, since a snapshot is created under its origin,
-// shares its activation and dies with it. The one operation needing two is a
+// shares its activation and cannot outlive it. The one operation needing two is a
 // restore, which reads one volume's snapshot while creating another; it takes
 // both in sorted order, so two such operations cannot each hold one and wait for
 // the other.
@@ -291,8 +291,8 @@
 // letters, digits and non-leading hyphens; filesystem types are looked up in a
 // table that also decides which mkfs binary runs; mount flags are matched whole
 // against a fixed set; mount targets must be clean absolute paths. Everything
-// that passes goes to the CommandRunner as individual argv elements, and
-// nothing anywhere is escaped and passed on — a value that fails validation is
+// that passes goes to the CommandRunner as individual argv elements or to the
+// Mounter as system call arguments, and nothing anywhere is escaped and passed on — a value that fails validation is
 // rejected with common.ErrInvalidArgument.
 //
 // # Testing
@@ -302,6 +302,7 @@
 // fake and need no root, no LVM and no block device. The LUKS backend is also
 // exercised for real without root, by formatting containers onto sparse files
 // and reading the headers back — which is where the FIPS parameters and the
-// 16 MiB data offset are pinned. Tests that need a real volume group or a real
-// plaintext mapping live behind the local_integration build tag.
+// 16 MiB data offset are pinned. Tests that need a real volume group live behind
+// the local_integration build tag, and the LUKS backend's own tests of a real
+// plaintext mapping behind kernel_dm.
 package local
