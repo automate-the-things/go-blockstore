@@ -1359,10 +1359,18 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newSize int64) error {
 	meta := *metaPtr
 	if newSize <= 0 {
-		return fmt.Errorf("%w: size must be positive, got %d", common.ErrInvalidArgument, newSize)
+		return &common.ArgumentError{
+			Name:   "newSize",
+			Reason: fmt.Sprintf("size must be positive, got %d", newSize),
+		}
 	}
 	if newSize < meta.SizeBytes {
-		return fmt.Errorf("%w: volume %q is %d bytes and this provider does not shrink", common.ErrUnsupported, meta.Name, meta.SizeBytes)
+		return &VolumeError{
+			Op:     opResize,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q is %d bytes and this provider does not shrink", meta.Name, meta.SizeBytes),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 	// An equal size is not a no-op: every step is idempotent and the repeat finishes a partial resize.
 
@@ -1370,8 +1378,12 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	if _, up, roleErr := p.localRole(ctx, meta.Name); roleErr != nil {
 		return roleErr
 	} else if !up {
-		return fmt.Errorf("volume %q: the resource is not up, so its backing device cannot be extended safely: %w",
-			meta.Name, common.ErrNotAttached)
+		return &VolumeError{
+			Op:     opResize,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: the resource is not up, so its backing device cannot be extended safely", meta.Name),
+			Err:    common.ErrNotAttached,
+		}
 	}
 
 	// Recompute the backing target and skip steps already done, so a retried resize converges.
@@ -1381,12 +1393,19 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	}
 	entry, ok := findLV(lvs, meta.LV)
 	if !ok {
-		return fmt.Errorf("volume %q: backing logical volume %q is missing", meta.Name, p.lvRef(meta.LV))
+		return &VolumeError{
+			Op:     opResize,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: backing logical volume %q is missing", meta.Name, p.lvRef(meta.LV)),
+		}
 	}
 	// Refuse sizes whose extent-rounded backing would overflow int64.
 	if limit := maxDataBytes(entry.extentSizeBytes(), p.cfg.Encrypted); newSize > limit {
-		return fmt.Errorf("%w: newSize %d exceeds the largest usable capacity representable on this volume, %d (this volume group's extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
-			common.ErrInvalidArgument, newSize, limit, entry.extentSizeBytes())
+		return &common.ArgumentError{
+			Name: "newSize",
+			Reason: fmt.Sprintf("newSize %d exceeds the largest usable capacity representable on this volume, %d (this volume group's extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
+				newSize, limit, entry.extentSizeBytes()),
+		}
 	}
 	if target := roundUpTo(backingBytes(newSize, p.cfg.Encrypted), entry.extentSizeBytes()); entry.sizeBytes() < target {
 		if err := p.lvExtend(ctx, meta.LV, backingBytes(newSize, p.cfg.Encrypted)); err != nil {
@@ -1396,7 +1415,7 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	// drbdadm resize is idempotent: it takes the backing device's size as it
 	// finds it.
 	if err := p.drbdadm(ctx, "resize", meta.Name); err != nil {
-		return fmt.Errorf("resizing drbd resource %q: %w", meta.Name, err)
+		return &VolumeError{Op: opResizeResource, Volume: meta.Name, Err: err}
 	}
 
 	grown, growErr := p.growFilesystem(ctx, &meta)
