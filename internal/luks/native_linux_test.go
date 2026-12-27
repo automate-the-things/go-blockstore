@@ -672,6 +672,116 @@ func TestNativeErrorsNameTheCallersDevice(t *testing.T) {
 	})
 }
 
+// What errors.As gives a caller is to name the caller's device as well, in the error's
+// own text and in every field, whichever of the types that carry a path or a cause it is.
+func TestNativeErrorsFoundByTypeNameTheCallersDevice(t *testing.T) {
+	device := newFastContainerFile(t)
+	cause := func(path string) error { return &os.PathError{Op: "read", Path: path, Err: unix.EIO} }
+	for name, tc := range map[string]struct {
+		build func(path string) error
+		find  func(err error) (error, bool)
+	}{
+		"luks2.Error": {
+			build: func(path string) error {
+				return &luks2.Error{Op: "Unlock", Path: path, Kind: luks2.ErrIO, Detail: "read " + path, Err: cause(path)}
+			},
+			find: findByType[*luks2.Error],
+		},
+		"luks2.FIPSImportRequiredError": {
+			build: func(path string) error { return &luks2.FIPSImportRequiredError{Device: path} },
+			find:  findByType[*luks2.FIPSImportRequiredError],
+		},
+		"luks2.FIPSMigrationError": {
+			build: func(path string) error {
+				return &luks2.FIPSMigrationError{Device: path, Stage: "sync", State: path + " is unchanged", Err: cause(path)}
+			},
+			find: findByType[*luks2.FIPSMigrationError],
+		},
+		"luks2.LockTimeoutError": {
+			build: func(path string) error { return &luks2.LockTimeoutError{Path: path, Err: cause(path)} },
+			find:  findByType[*luks2.LockTimeoutError],
+		},
+		"luks2.KDFCalibrationError": {
+			build: func(path string) error { return &luks2.KDFCalibrationError{Hash: "sha512", Err: cause(path)} },
+			find:  findByType[*luks2.KDFCalibrationError],
+		},
+		"luks2.OrphanedKeyslotError": {
+			build: func(path string) error {
+				return &luks2.OrphanedKeyslotError{Keyslot: 1, Err: cause(path), Cause: cause(path)}
+			},
+			find: findByType[*luks2.OrphanedKeyslotError],
+		},
+		"dmcrypt.KeyringError": {
+			build: func(path string) error {
+				return &dmcrypt.KeyringError{Op: "add the key", Kind: dmcrypt.ErrKeyringFailed, Err: cause(path)}
+			},
+			find: findByType[*dmcrypt.KeyringError],
+		},
+		"os.PathError": {build: cause, find: findByType[*os.PathError]},
+		"os.LinkError": {
+			build: func(path string) error { return &os.LinkError{Op: "link", Old: path, New: path, Err: cause(path)} },
+			find:  findByType[*os.LinkError],
+		},
+		"os.SyscallError": {
+			build: func(path string) error { return &os.SyscallError{Syscall: "ioctl", Err: cause(path)} },
+			find:  findByType[*os.SyscallError],
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var descriptor string
+			var original error
+			err := withCheckedVolume(context.Background(), device, readOnly, func(v *luks2.Volume) error {
+				descriptor = v.Path()
+				original = tc.build(descriptor)
+				return original
+			})
+
+			got, ok := tc.find(err)
+			if !ok {
+				t.Fatalf("errors.As finds none in %v", err)
+			}
+			want := tc.build(device)
+			if got.Error() != want.Error() {
+				t.Errorf("errors.As gives an error that reads\n%v\nwant\n%v", got, want)
+			}
+			if got, want := fieldTexts(got), fieldTexts(want); !slices.Equal(got, want) {
+				t.Errorf("errors.As gives an error with the fields\n%q\nwant\n%q", got, want)
+			}
+			if !errors.Is(err, original) {
+				t.Errorf("errors.Is does not find the original in %v", err)
+			}
+			if !reflect.DeepEqual(original, tc.build(descriptor)) {
+				t.Errorf("the original was written: %v", original)
+			}
+		})
+	}
+}
+
+// findByType is errors.As for one type.
+func findByType[E error](err error) (error, bool) {
+	var found E
+	ok := errors.As(err, &found)
+	return found, ok
+}
+
+// fieldTexts returns the strings and the errors in the exported fields of the struct
+// err points to, as text.
+func fieldTexts(err error) []string {
+	var texts []string
+	for field, value := range reflect.ValueOf(err).Elem().Fields() {
+		if !field.IsExported() {
+			continue
+		}
+		switch v := value.Interface().(type) {
+		case string:
+			texts = append(texts, field.Name+": "+v)
+		case error:
+			texts = append(texts, field.Name+": "+v.Error())
+		}
+	}
+	return texts
+}
+
 // pathsIn lists the type of every error under err that has a field for a path,
 // with that field, in the order errors.As visits them.
 func pathsIn(err error) []string {
