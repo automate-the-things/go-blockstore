@@ -1745,7 +1745,6 @@ func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
 
 	type world struct {
 		blocks []fakeBlock                     // before the close
-		lookup error                           // of the target
 		before func(t *testing.T, root string) // a change to the blocks written
 		remove func(t *testing.T, root string) // what the close does; nil removes target
 		err    error                           // what it returns
@@ -1821,7 +1820,6 @@ func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
 		"not in sysfs before":               {plain(starts(disk, lv)), false},
 		"another number in sysfs":           {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.dev = "252:9" }))), false},
 		"another UUID in sysfs":             {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.uuid += "x" }))), false},
-		"the target's lookup fails":         {plain(func(w *world) { w.lookup = unix.EPERM }), false},
 		"no sysfs before": {plain(func(w *world) {
 			w.blocks = nil
 			w.remove = func(t *testing.T, root string) { disk.write(t, root) }
@@ -1893,7 +1891,7 @@ func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
 					if calls > 0 {
 						t.Error("the target was looked up by its name after its removal")
 					}
-					return &dmcrypt.Mapping{Name: name, UUID: target.uuid, Major: 252, Minor: 1}, tc.lookup
+					return &dmcrypt.Mapping{Name: name, UUID: target.uuid, Major: 252, Minor: 1}, nil
 				},
 				deactivate: func(_ context.Context, name string) error {
 					calls++
@@ -2005,6 +2003,34 @@ func TestCloseReportsATargetThatIsStillThere(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// What could not be looked up is not removed: the removal would be of something that nobody
+// has seen, and nothing would tell afterwards whether it is gone. Nor is a mapping that was
+// not there, though one can have taken its name since.
+func TestCloseRemovesNothingItCouldNotLookUp(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lookup error
+		want   error
+	}{
+		"the lookup fails":         {&dmcrypt.Error{Op: "Lookup", Kind: luks2.ErrIO, Err: unix.EIO}, unix.EIO},
+		"there is no such mapping": {&dmcrypt.Error{Op: "Lookup", Kind: dmcrypt.ErrNotActive}, dmcrypt.ErrNotActive},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := closeMapping(context.Background(), "bs-vg_vol", closeSteps{
+				sysfs:  newSysfs(t),
+				status: hostMapper{root: t.TempDir()}.status,
+				lookup: func(context.Context, string) (*dmcrypt.Mapping, error) { return nil, tc.lookup },
+				deactivate: func(context.Context, string) error {
+					t.Error("the mapping was removed")
+					return nil
+				},
+			})
+			if err != tc.lookup || !errors.Is(err, tc.want) { //nolint:errorlint // the error is to be the same one
+				t.Errorf("closeMapping = %v, want the lookup's error %v", err, tc.lookup)
+			}
+		})
 	}
 }
 
