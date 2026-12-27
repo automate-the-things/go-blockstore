@@ -388,14 +388,21 @@ test-container:
 	@echo "$(GREEN)✓ Container suite complete$(RESET)"
 
 .PHONY: integration-test-cryptsetup
-## integration-test-cryptsetup: The one suite needing the cryptsetup binary (DESTRUCTIVE, needs root + loopback + cryptsetup)
+## integration-test-cryptsetup: The tests needing the cryptsetup binary (DESTRUCTIVE, needs root + loopback + cryptsetup)
 # Separate from integration-test-local because that suite's documented tooling
-# is lvm2, e2fsprogs and util-linux and deliberately NOT cryptsetup — nothing
-# else in it shells out to one. This is the pre-go-luks2 migration gate: it
-# reproduces a container the OLD implementation wrote, which only cryptsetup can
-# produce, and then proves this package still opens it.
+# is lvm2, e2fsprogs and util-linux and deliberately NOT cryptsetup — nothing in
+# it shells out to one. This tag adds the two tests that do, to that suite:
 #
-# It used to live in the local suite behind a RUNTIME SKIP, so on any host
+#   pkg/local      the pre-go-luks2 migration gate: it reproduces a container the
+#                  OLD implementation wrote, which only cryptsetup can produce,
+#                  and then proves this package still opens it.
+#   internal/luks  cryptsetup waits for the header lock an operation holds, and
+#                  writes the header once the operation releases it.
+#
+# -p 1 for the reason integration-test-local has it: both packages attach this
+# host's loop devices.
+#
+# The gate used to live in the local suite behind a RUNTIME SKIP, so on any host
 # without cryptsetup — including CI — the migration gate for every encrypted
 # volume in the fleet reported success without running. Selecting this tag is an
 # operator declaring cryptsetup is present, so its absence is now a hard failure
@@ -405,7 +412,7 @@ integration-test-cryptsetup:
 	@echo "$(CYAN)$(BOLD)→ Running the cryptsetup compatibility gate...$(RESET)"
 	@echo "$(YELLOW)  DESTRUCTIVE: creates and destroys loop devices, VGs and LUKS volumes on this host$(RESET)"
 	@echo "$(YELLOW)  REQUIRES: root, loop devices, lvm2 AND the cryptsetup binary$(RESET)"
-	$(GO) test $(call with_ci_tags,local_integration cryptsetup_compat) -count=1 -timeout=$(TEST_TIMEOUT) -run Integration ./pkg/local/
+	$(GO) test $(call with_ci_tags,local_integration cryptsetup_compat) -count=1 -p 1 -timeout=$(TEST_TIMEOUT) -run Integration ./pkg/local/ ./internal/luks/
 	@echo "$(GREEN)✓ cryptsetup compatibility gate complete$(RESET)"
 
 .PHONY: guards

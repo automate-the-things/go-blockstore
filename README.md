@@ -499,7 +499,7 @@ devices, volume groups and LUKS volumes on the host:
 ```
 sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-local
 # or, directly:
-sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 go test -tags local_integration -race ./pkg/local/
+sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 go test -tags local_integration -race -p 1 ./pkg/local/ ./internal/luks/
 ```
 
 They build their own volume group on a loopback file and tear it down again.
@@ -510,16 +510,21 @@ with the loop ioctls rather than by forking `losetup`. Neither are `findmnt`,
 `dd`, `blkdiscard` or `mount`/`umount`: those operations are syscalls and ioctls
 made in-process.
 
-The **one** test that does need `cryptsetup` — the migration gate proving a
-container written by the pre-go-luks2 implementation still opens — lives behind
-its own tag, because the suite above advertises that it needs no such binary:
+`-p 1` runs the two packages one after the other, because both attach the host's
+loop devices.
+
+Two tests do need `cryptsetup`: the migration gate in `pkg/local`, proving a
+container written by the pre-go-luks2 implementation still opens, and the lock
+test in `internal/luks`, proving `cryptsetup` waits for an operation that holds
+the header lock. They live behind their own tag, because the suite above
+advertises that it needs no such binary:
 
 ```
 sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-cryptsetup
 ```
 
-It previously sat in the local suite behind a **runtime skip**, so on any host
-without `cryptsetup` — CI included — the migration gate for every encrypted
+The migration gate previously sat in the local suite behind a **runtime skip**,
+so on any host without `cryptsetup` — CI included — the gate for every encrypted
 volume in the fleet reported success without running. Selecting the tag is an
 operator declaring the binary is present, so its absence is now a hard failure
 rather than a quiet pass. `make guards` is what found it.
