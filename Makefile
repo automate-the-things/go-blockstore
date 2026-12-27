@@ -297,11 +297,12 @@ integration-test-drbd:
 # internal/luks adds the header lock on a real loop device. -p 1 runs the two
 # packages one after the other, because both attach this host's loop devices.
 #
-# The host must also remove what a target leaves in /dev: /dev on devtmpfs, and
-# udev running, answering on /run/udev/control, with device-mapper's rules: the
-# 10-dm.rules it uses, the first in its order of rule directories, a regular
-# file with content, not masked by a link to /dev/null. The tests check this
-# before they create anything and fail, saying what is missing, where it is not.
+# The host must also make and remove what a target has in /dev: the node
+# /dev/dm-<minor>, and the link /dev/mapper/<name> that udev with device-mapper's
+# rules makes on the target's activation. Before they create anything, the tests
+# make a small target of their own the way go-luks2 does, wait for both files,
+# remove the target and wait for both to go; where that does not happen they fail,
+# saying which, and remove the target.
 #
 # NOT wired into `make ci` or the CI unit lane, same as the drbd suite: it needs
 # root, loop devices and device-mapper, which the shared runner does not grant.
