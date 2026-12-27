@@ -322,8 +322,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		cfg.StateDir = v
 	}
 	for key, dir := range map[string]string{SettingConfigDir: cfg.ConfigDir, SettingStateDir: cfg.StateDir} {
-		if err := validateCleanAbsPath(key, dir); err != nil {
-			return Config{}, err
+		if pathErr := validateCleanAbsPath(key, dir); pathErr != nil {
+			return Config{}, pathErr
 		}
 	}
 
@@ -376,8 +376,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 
 	if v := settings[SettingReplicationSecretFile]; v != "" {
-		if err := validateCleanAbsPath(SettingReplicationSecretFile, v); err != nil {
-			return Config{}, err
+		if pathErr := validateCleanAbsPath(SettingReplicationSecretFile, v); pathErr != nil {
+			return Config{}, pathErr
 		}
 		cfg.ReplicationSecretFile = v
 	}
@@ -408,8 +408,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if v := settings[SettingLUKSKeyFile]; v != "" {
-		if err := validateCleanAbsPath(SettingLUKSKeyFile, v); err != nil {
-			return Config{}, err
+		if pathErr := validateCleanAbsPath(SettingLUKSKeyFile, v); pathErr != nil {
+			return Config{}, pathErr
 		}
 		cfg.LUKSKeyFile = v
 	}
