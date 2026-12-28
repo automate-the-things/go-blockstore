@@ -75,10 +75,18 @@ const (
 	ciEchoName      = "echo reads escapes, Go file with a command in its name"
 	ciEchoFetchName = "echo reads escapes, the fetch fails with a command in a name"
 	ciEchoPathName  = "echo reads escapes, RUNNER_TEMP holds a backslash"
+	ciEchoSpaceName = "echo reads escapes, the workspace holds a backslash"
 )
 
 // ciEchoOption makes the echo of bash read the escapes in what it prints.
 const ciEchoOption = "BASHOPTS=xpg_echo"
+
+// ciCaseOption makes the patterns of bash match without regard to case. A bash that
+// takes ciEchoOption from the environment takes this one too.
+const ciCaseOption = "BASHOPTS=nocasematch"
+
+// ciCaseName is the scenario that has ciCaseOption.
+const ciCaseName = "patterns ignore case, a script under DOCS"
 
 // ciSecret stands for the token of the run.
 const ciSecret = "the-token-of-the-run"
@@ -551,7 +559,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		mountsFail = `if ! mounts=$(cut -d ' ' -f 5 ` + ciMountTable + `) || [ -z "$mounts" ]; then` + "\n"
 		mountBelow = `if [[ $mounts == *"$below"* ]]; then` + "\n"
 
-		onePath  = `echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"` + "\n" + ciStepIndent + `  echo "$workspace"` + "\n" + ciStepIndent + `  echo "$delimiter"` + "\n"
+		onePath  = `echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"` + "\n" + ciStepIndent + `  printf '%s\n' "$workspace"` + "\n" + ciStepIndent + `  echo "$delimiter"` + "\n"
 		slot     = "slot=$((10#$count))"
 		badCount = `echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"` + "\n" + ciStepIndent + "  exit 1\n"
 	)
@@ -598,6 +606,10 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	if slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == ciSettingsName && !c.unread }) {
 		mistakes = append(mistakes,
 			mistake{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`})
+	}
+	if has(ciEchoSpaceName) {
+		mistakes = append(mistakes,
+			mistake{"the path for later steps written with echo", `printf '%s\n' "$workspace"`, `echo "$workspace"`, ciEchoSpaceName, "later steps trust"})
 	}
 	if has(ciPrivateName) {
 		mistakes = append(mistakes,
@@ -714,6 +726,10 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		ciCheckoutCase{name: ciPaddedName, repo: p.dir, server: server, commit: commit, env: distrust, settings: eight, count: "08"},
 		ciCheckoutCase{name: ciEmptyName, repo: p.dir, commit: commit, env: []string{"GIT_CONFIG_COUNT="}},
 		ciCheckoutCase{name: ciCountName, repo: p.dir, commit: commit, settings: settings, count: "two", fails: "GIT_CONFIG_COUNT is not a number of settings for git: two"})
+	if echoesEscapes(t) {
+		cases = append(cases, ciCheckoutCase{name: ciEchoSpaceName, repo: p.dir, server: server, commit: commit,
+			env: append(slices.Clone(distrust), ciEchoOption), dir: `a\tb`})
+	}
 	for i := range cases {
 		cases[i].unread = !reads
 	}
@@ -790,8 +806,9 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 
 	var stdout, stderr string
 	var status int
-	var later []string // the environment of a step after this one
-	var address string // of the repository
+	var later []string   // the environment of a step after this one
+	var trusted []string // the directories that git trusts in such a step
+	var address string   // of the repository
 	if err := catchWiring(func() {
 		server := c.server
 		if server == "" {
@@ -830,6 +847,9 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 		}
 		for name, value := range readCIOutput(environment) {
 			later = append(later, name+"="+value)
+			if strings.HasPrefix(name, "GIT_CONFIG_VALUE_") {
+				trusted = append(trusted, value)
+			}
 		}
 	}); err != nil {
 		return err
@@ -837,6 +857,13 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 
 	var wrong []error
 	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
+	if status == 0 && c.fails == "" {
+		// Also where no git here refuses the workspace of another user.
+		real, err := filepath.EvalSymlinks(workspace.dir)
+		if err != nil || !slices.Equal(trusted, []string{real}) {
+			wrongf("later steps trust %q, %w, want %q alone", trusted, err, real)
+		}
+	}
 	if live := slices.Concat(ciLive(stdout), ciLive(stderr)); len(live) > 0 {
 		wrongf("the host obeys %q", live)
 	}
@@ -1152,6 +1179,10 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{", docsOnly},
 		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
 		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs", docsOnly},
+	}
+	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciCaseName }) {
+		mistakes = append(mistakes,
+			mistake{"patterns as the host sets them", "changes", "          shopt -u nocasematch\n", "", ciCaseName})
 	}
 	// Only a shell that reads the escapes in what it echoes shows these.
 	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciEchoName }) {
@@ -1518,7 +1549,9 @@ func ciScenarios(t *testing.T) []ciScenario {
 			t.Fatal(err)
 		}
 		path.env = []string{ciEchoOption, "RUNNER_TEMP=" + temp}
-		scenarios = append(scenarios, name, said, path)
+		anyCase := changing(ciCaseName, false, "DOCS/tool.sh")
+		anyCase.env = []string{ciCaseOption}
+		scenarios = append(scenarios, name, said, path, anyCase)
 	}
 
 	if server := ciPrivate(t, docs.dir); server != "" {
@@ -2545,7 +2578,7 @@ func echoesEscapes(t *testing.T) bool {
 		t.Fatal(err)
 	}
 	if string(out) != "a\nb\n" {
-		ciWeaker(t, "this bash does not take an option from the environment, so nothing shows that no step prints a name with echo", "install bash 4.1 or newer")
+		ciWeaker(t, "this bash does not take an option from the environment, so nothing shows that no step prints a name with echo, or that the case of a name counts", "install bash 4.1 or newer")
 		return false
 	}
 	return true
