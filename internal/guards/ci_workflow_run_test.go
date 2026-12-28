@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -486,6 +487,30 @@ type ciCheckoutCase struct {
 	fails string // the step must fail, and its log hold this; empty for a step that must pass
 }
 
+// A host without the mount table of Linux takes a prepared one. That is less than the
+// host can show on Linux, and all there is on any other system.
+func TestCIMountTables(t *testing.T) {
+	t.Parallel()
+	there := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(there, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := there + "-not"
+	for _, c := range []struct {
+		system, table    string
+		prepared, weaker bool
+	}{
+		{"linux", there, false, false},
+		{"linux", missing, true, true},
+		{"darwin", missing, true, false},
+		{"freebsd", missing, true, false},
+	} {
+		if prepared, weaker := lacksMounts(c.system, c.table); prepared != c.prepared || weaker != c.weaker {
+			t.Errorf("%s with the table %s: %t, %t, want %t, %t", c.system, filepath.Base(c.table), prepared, weaker, c.prepared, c.weaker)
+		}
+	}
+}
+
 // The step that lint, build, security and test begin with, against repositories on
 // this machine. TestCIWorkflowStructure compares its four copies, so the one of
 // lint stands for all.
@@ -679,8 +704,11 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		ciCheckoutCase{name: ciPaddedName, repo: p.dir, server: server, commit: commit, env: distrust, settings: eight, count: "08"},
 		ciCheckoutCase{name: ciEmptyName, repo: p.dir, commit: commit, env: []string{"GIT_CONFIG_COUNT="}},
 		ciCheckoutCase{name: ciCountName, repo: p.dir, commit: commit, settings: settings, count: "two", fails: "GIT_CONFIG_COUNT is not a number of settings for git: two"})
-	if _, err := os.Stat(ciMountTable); err != nil {
-		ciWeaker(t, "this host has no "+ciMountTable+", so nothing shows that the step can read a real one", "run on Linux")
+	prepared, weaker := lacksMounts(runtime.GOOS, ciMountTable)
+	if weaker {
+		ciWeaker(t, "this host has no "+ciMountTable+", so nothing shows that the step can read a real one", "mount /proc")
+	}
+	if prepared {
 		for i := range cases {
 			if cases[i].mounts == nil {
 				cases[i].mounts = []string{"."}
@@ -688,6 +716,14 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		}
 	}
 	return cases
+}
+
+// lacksMounts reports whether the cases need a prepared mount table, because a host of
+// this system has none in this file, and whether they show less for that than this
+// system can: only Linux has such a table.
+func lacksMounts(system, table string) (prepared, weaker bool) {
+	_, err := os.Stat(table)
+	return err != nil, err != nil && system == "linux"
 }
 
 // checkCICheckout runs the step of lint in a workspace of its own, and compares what
@@ -2435,7 +2471,6 @@ func refusesOthers(t *testing.T, r *ciRepo) bool {
 	return true
 }
 
-// ciHolding lists the files under a directory that hold a text.
 // echoesEscapes reports whether bash takes ciEchoOption from the environment, for
 // a script that it runs as it runs a step. One from before 4.1 does not.
 func echoesEscapes(t *testing.T) bool {
@@ -2458,6 +2493,7 @@ func echoesEscapes(t *testing.T) bool {
 	return true
 }
 
+// ciHolding lists the files under a directory that hold a text.
 func ciHolding(dir, text string) ([]string, error) {
 	var held []string
 	tree := os.DirFS(dir)
