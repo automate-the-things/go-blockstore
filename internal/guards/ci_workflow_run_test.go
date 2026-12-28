@@ -104,6 +104,21 @@ const ciCaseName = "patterns ignore case, a script under DOCS"
 // ciSecret stands for the token of the run.
 const ciSecret = "the-token-of-the-run"
 
+// ciNoFiles and ciFiles are what the job `changes` has of the files of a commit.
+const (
+	ciNoFiles = "the names alone"
+	ciFiles   = "the contents too"
+)
+
+// The scenarios of a server that leaves out the contents of files when it is asked to.
+// In the last two the job computes a merge without them.
+const (
+	ciNamesName   = "docs only, the server leaves the contents out"
+	ciMergesName  = "the head starts the run, both sides edit a page, the server could leave the contents out"
+	ciMissingName = "the head starts the run, the contents are missing"
+	ciLazyName    = "the head starts the run, the contents are missing, git would fetch them"
+)
+
 // ciScenario is one event, and what CI must do with it.
 type ciScenario struct {
 	name string
@@ -135,6 +150,7 @@ type ciScenario struct {
 	wantRan      []string
 	wantGate     string
 	wantLog      string // a line of the log, or empty
+	wantFiles    string // whether the job has the contents of files: ciNoFiles, ciFiles, or empty where nobody looks
 }
 
 func TestCIWorkflowJobs(t *testing.T) {
@@ -1278,7 +1294,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"status of the fetch step", "changes", `exit "$status"`, "exit 0", "the fetch fails and leaves everything"},
 		ignored("making the repository", "hookless init --quiet --bare", "git makes the repository and fails"),
 		ignored("the fetch", `limited hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
-              fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT"`, "git fetches everything and fails"),
+              fetch --quiet --no-tags ${filter:+"$filter"} "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT"`, "git fetches everything and fails"),
 		ignored("setting HEAD", `hookless update-ref --no-deref HEAD "$COMMIT"`, "the fetch fails and leaves everything"),
 		ignored("the directory of the repository", `mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX"`, "the fetch step: mktemp fails"),
 		{"a repository that stays on the host", "changes", ` "${RUNNER_TEMP:?}/commits.XXXXXX"`, "", docsOnly},
@@ -1293,6 +1309,8 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"a deadline that git can ignore", "changes", `kill -KILL -- "-$pid"`, ":", ciStubbornName},
 		{"a deadline that nobody hears of", "changes", `"$status" = 124`, `"$status" = 125`, ciStallName},
 		{"the token in the log", "changes", "status=0\n", "status=0; echo \"$TOKEN\"\n", docsOnly},
+		{"the contents of every file", "changes", `[ "$COMMIT" != "$HEAD" ]`, "false", ciNamesName},
+		{"a merge without the contents", "changes", `[ "$COMMIT" != "$HEAD" ]`, "true", ciMergesName},
 		{"the token in a file", "changes", "hookless init --quiet --bare &&", `hookless init --quiet --bare && git config http.extraHeader "a: $TOKEN" &&`, docsOnly},
 		ignored("the merge", `hookless merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head starts the run, git cannot compute a merge"),
 		ignored("the merge base", `hookless merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`, "git cannot tell the merge base"),
@@ -1333,6 +1351,11 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciCaseName }) {
 		mistakes = append(mistakes,
 			mistake{"patterns as the host sets them", "changes", "          shopt -u nocasematch\n", "", ciCaseName})
+	}
+	// Only a git that computes the merge wants the contents.
+	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciLazyName }) {
+		mistakes = append(mistakes,
+			mistake{"git may fetch what is missing", "changes", "          GIT_ALLOW_PROTOCOL: none\n", "", ciLazyName})
 	}
 	// Only a shell that reads the escapes in what it echoes shows these.
 	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciEchoName }) {
@@ -1425,7 +1448,13 @@ func ciScenarios(t *testing.T) []ciScenario {
 
 	editDocs := func(r *ciRepo) { r.write("docs/x.md", ciPage("edited")) }
 	toFixture := func(r *ciRepo) { r.git("mv", "docs/x.md", "testdata/x.md") }
-	docs := newCIPull(t, nil, editDocs)
+	// filtering lets the server of a pull request leave out what the job does not ask for,
+	// as both hosts do.
+	filtering := func(p ciPull) ciPull {
+		(&ciRepo{t: t, dir: p.dir}).git("config", "uploadpack.allowFilter", "true")
+		return p
+	}
+	docs := filtering(newCIPull(t, nil, editDocs))
 
 	// pull is a pull request, without the label, that needs these jobs.
 	pull := func(name string, p ciPull, docsOnly bool) ciScenario {
@@ -1507,8 +1536,32 @@ func ciScenarios(t *testing.T) []ciScenario {
 	onHead := newCIHead(t, nil, editDocs)
 	tree := func(r *ciRepo) string { return r.git("rev-parse", "HEAD^{tree}") }
 
+	// The .gitattributes of main are there to be read, if git wants to.
+	attributes := func(r *ciRepo) { r.write(".gitattributes", "*.md diff=page\n") }
+	holding := func(sc ciScenario, files string) ciScenario {
+		sc.wantFiles = files
+		return sc
+	}
+	// Both sides edit one page, each at its own end: to merge that, git reads it.
+	bothEdit := filtering(newCIHead(t,
+		func(r *ciRepo) { r.write("docs/x.md", ciPage("first")+"the end\n") },
+		func(r *ciRepo) { r.write("docs/x.md", "the beginning\n"+ciPage("first")) }))
+	// without is that pull request with a fetch that leaves the contents out, and with a
+	// git that does this first.
+	without := func(name, first string) ciScenario {
+		sc := pull(name, bothEdit, false)
+		sc.env = []string{`BASH_FUNC_git%%=() { local a; local -a all=(); for a; do all+=("$a"); [ "$a" != fetch ] || all+=(--filter=blob:none); done; ` +
+			first + `command git "${all[@]}"; }`}
+		return holding(sc, ciNoFiles)
+	}
+
 	scenarios := []ciScenario{
 		pull("docs only", docs, true),
+		holding(pull(ciNamesName, filtering(newCIPull(t, attributes, editDocs)), true), ciNoFiles),
+		holding(pull("Go file, the server leaves the contents out", filtering(newCIAdding(t, "docs/y.md", "pkg/b.go")), false), ciNoFiles),
+		holding(pull("docs only, the server gives the contents all the same", newCIPull(t, nil, editDocs), true), ciFiles),
+		holding(pull(ciMergesName, bothEdit, computesMerges(t, bothEdit)), ciFiles),
+		without(ciMissingName, ""),
 		changing("docs only, a picture and a README", true, "docs/a.png", "README.md", "pkg/README.md"),
 		changing("Go file", false, "pkg/b.go"),
 		changing("Go file under docs", false, "docs/b.go"),
@@ -1605,6 +1658,11 @@ func ciScenarios(t *testing.T) []ciScenario {
 		startedFor("the first parent of the merge is missing", func(r *ciRepo, p ciPull) string {
 			return r.hashCommit(tree(r), strings.Repeat("1", len(p.base)), p.head)
 		}),
+	}
+
+	if computesMerges(t, bothEdit) {
+		// As a git that does not know the variable.
+		scenarios = append(scenarios, without(ciLazyName, "unset GIT_NO_LAZY_FETCH; "))
 	}
 
 	// git computes the merge and complains all the same: what it says is printed,
@@ -1895,6 +1953,13 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 	if len(run.left) > 0 {
 		wrong = append(wrong, fmt.Errorf("left in the temporary directory of the host: %q", run.left))
 	}
+	if sc.wantFiles != "" {
+		if files, err := ciFetchedFiles(work); err != nil {
+			wrong = append(wrong, fmt.Errorf("what the job has of the files: %w", err))
+		} else if files != sc.wantFiles {
+			wrong = append(wrong, fmt.Errorf("of the files the job has %s, want %s", files, sc.wantFiles))
+		}
+	}
 	if strings.Contains(run.log, ciSecret) {
 		wrong = append(wrong, errors.New("the log holds the token"))
 	}
@@ -1932,6 +1997,31 @@ const (
 	ciHostTemp   = "tmp"
 	ciRunnerTemp = "runner-temp"
 )
+
+// ciFetchedFiles looks into the repository that the job `changes` made below this
+// directory: ciFiles or ciNoFiles.
+func ciFetchedFiles(work string) (string, error) {
+	made, err := filepath.Glob(filepath.Join(work, ciRunnerTemp, "commits.*"))
+	if err != nil {
+		return "", err
+	}
+	if len(made) != 1 {
+		return "", fmt.Errorf("the job made the repositories %q, want one", made)
+	}
+	cmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch-check")
+	// It must look, and fetch nothing.
+	cmd.Env = append(ciCleanEnv(work), "GIT_DIR="+made[0], "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none")
+	out, err := cmd.Output()
+	switch {
+	case err != nil:
+		return "", err
+	case !strings.Contains(string(out), " commit "):
+		return "", fmt.Errorf("no commit in %s", made[0])
+	case strings.Contains(string(out), " blob "):
+		return ciFiles, nil
+	}
+	return ciNoFiles, nil
+}
 
 // simulateCI walks the jobs in file order. It runs the steps of `changes` and
 // `ci-gate`; any other job succeeds when its condition holds. Of lint it also

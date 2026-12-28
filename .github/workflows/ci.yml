@@ -149,6 +149,7 @@ jobs:
           COMMIT: ${{ github.sha }}   # the merge on GitHub, the head on Gitea
           TOKEN: ${{ github.token }}  # for a private repository
           GIT_TERMINAL_PROMPT: 0
+          GIT_NO_LAZY_FETCH: 1        # see the step below
           FETCH_SECONDS: 60
         run: |
           set -euo pipefail
@@ -201,6 +202,13 @@ jobs:
           # No hook of the host runs, which would have the token. A setting on the command
           # line wins over a file and over the environment.
           hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          # Of the merge and its parents the step below reads the names of files, and no file:
+          # a server that can leave the contents out does so. To compute a merge git reads
+          # them, so for the head everything comes.
+          filter=
+          if [ "$COMMIT" != "$HEAD" ]; then
+            filter=--filter=blob:none
+          fi
           # HEAD becomes the commit of the event, as a checkout would leave it.
           # The output goes to a file: a process that git started in a session of its own
           # is out of reach of the deadline, and could hold a pipe open after it.
@@ -208,7 +216,7 @@ jobs:
           (
             hookless init --quiet --bare &&
             limited hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
-              fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
+              fetch --quiet --no-tags ${filter:+"$filter"} "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
             hookless update-ref --no-deref HEAD "$COMMIT"
           ) > "$GIT_DIR/said" 2>&1 < /dev/null || status=$?
           said=$(< "$GIT_DIR/said")
@@ -234,6 +242,12 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels) }}
           FETCH: ${{ steps.fetch.outcome }}   # not `conclusion`, which hides a failure
           GIT_DIR: ${{ steps.fetch.outputs.git_dir }}
+          # git would fetch a file that is not there when it wants to read one, without
+          # the token and without a deadline. It must fail instead, which leads to full
+          # CI. A git before 2.45 may not know the first variable; the second one lets
+          # it use no protocol.
+          GIT_NO_LAZY_FETCH: 1
+          GIT_ALLOW_PROTOCOL: none
         run: |
           set -euo pipefail
           # The host can set this option of bash, and then DOCS/tool.sh is under docs/.
