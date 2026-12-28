@@ -47,8 +47,13 @@ type fakeLUKS struct {
 	// which no mapping made by Open is.
 	noUUID map[string]bool
 
+	// uuid names the open mappings that device-mapper reports under a UUID
+	// other than the one a mapping of the volume's own header has: one made
+	// over another header, or by hand.
+	uuid map[string]string
+
 	// fail is keyed by operation — "format", "open", "close", "mapping",
-	// "identity" — so a test can script exactly one of them into failing.
+	// "identity", "header-uuid" — so a test can script exactly one of them into failing.
 	fail map[string]error
 
 	// deviceSize is each device's current size; mappingSize is fixed when Open ran, as the kernel does.
@@ -61,6 +66,7 @@ func newFakeLUKS(r *fakeRunner) *fakeLUKS {
 		r:           r,
 		open:        map[string]string{},
 		noUUID:      map[string]bool{},
+		uuid:        map[string]string{},
 		fail:        map[string]error{},
 		deviceSize:  map[string]int64{},
 		mappingSize: map[string]int64{},
@@ -98,6 +104,14 @@ func (f *fakeLUKS) unlockedWithoutUUID(name, device string) *fakeLUKS {
 	return f
 }
 
+// unlockedWithUUID is unlocked for a mapping that device-mapper reports under
+// uuid, which is one made over another header or by hand.
+func (f *fakeLUKS) unlockedWithUUID(name, device, uuid string) *fakeLUKS {
+	f.unlocked(name, device)
+	f.uuid[name] = uuid
+	return f
+}
+
 func (f *fakeLUKS) record(op string, args ...string) error {
 	f.r.record(luksBinary, append([]string{op}, args...)...)
 	return f.fail[op]
@@ -119,6 +133,7 @@ func (f *fakeLUKS) Open(_ context.Context, device, name string, key enclave.Byte
 	}
 	f.open[name] = device
 	delete(f.noUUID, name)
+	delete(f.uuid, name)
 	// Sized once from the device, as go-luks2's Unlock does.
 	f.mappingSize[name] = f.deviceSize[device] - luks.HeaderBytes
 	return nil
@@ -130,6 +145,7 @@ func (f *fakeLUKS) Close(_ context.Context, name string) error {
 	}
 	delete(f.open, name)
 	delete(f.noUUID, name)
+	delete(f.uuid, name)
 	return nil
 }
 
@@ -159,6 +175,16 @@ func (f *fakeLUKS) DataOffset(_ context.Context, device string) (int64, error) {
 	return luks.HeaderBytes, nil
 }
 
+// fakeHeaderUUID is the UUID in the header of every container the fake formats.
+const fakeHeaderUUID = "00000000-0000-0000-0000-000000000000"
+
+func (f *fakeLUKS) HeaderUUID(_ context.Context, device string) (string, error) {
+	if err := f.record("header-uuid", device); err != nil {
+		return "", err
+	}
+	return fakeHeaderUUID, nil
+}
+
 func (f *fakeLUKS) Mapping(_ context.Context, name string) (luks.MappingInfo, bool, error) {
 	if err := f.record("mapping", name); err != nil {
 		return luks.MappingInfo{}, false, err
@@ -168,8 +194,14 @@ func (f *fakeLUKS) Mapping(_ context.Context, name string) (luks.MappingInfo, bo
 		return luks.MappingInfo{}, false, nil
 	}
 	uuid := "CRYPT-LUKS2-00000000000000000000000000000000-" + name
+	if len(uuid) > 128 {
+		uuid = uuid[:128]
+	}
 	if f.noUUID[name] {
 		uuid = ""
+	}
+	if foreign, ok := f.uuid[name]; ok {
+		uuid = foreign
 	}
 	return luks.MappingInfo{
 		Backing:          backing,

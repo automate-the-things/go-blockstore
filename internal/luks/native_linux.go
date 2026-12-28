@@ -779,23 +779,13 @@ func deviceNumber(dev uint64) string {
 	return fmt.Sprintf("%d:%d", unix.Major(dev), unix.Minor(dev))
 }
 
-// The device-mapper UUIDs of cryptsetup's targets, which go-luks2 gives its own, and
-// the suffix of the name of an integrity layer.
+// The device-mapper UUID and the suffix of the name of an integrity layer, and how the
+// kernel names a device-mapper device. manager.go has the UUID of a mapping.
 const (
-	cryptUUIDPrefix  = "CRYPT-"
-	luks2UUIDPrefix  = cryptUUIDPrefix + "LUKS2-"
 	layerUUIDPrefix  = cryptUUIDPrefix + "SUBDEV-"
 	layerNameSuffix  = "_dif"
-	longestDMUUID    = 128 // the kernel's DM_UUID_LEN without its NUL
 	dmKernelNameHead = "dm-"
 )
-
-// mappingUUID returns the UUID go-luks2, like cryptsetup, gives the mapping called name of
-// the container whose header has the UUID header, cut to what the kernel stores.
-func mappingUUID(header, name string) string {
-	uuid := luks2UUIDPrefix + strings.ReplaceAll(header, "-", "") + "-" + name
-	return uuid[:min(len(uuid), longestDMUUID)]
-}
 
 // onlyLayerUnknown reports whether err is what go-luks2 returns when it has removed the
 // mapping and then failed to look for, or to remove, its integrity layer. It returns
@@ -991,6 +981,21 @@ func (Native) DataOffset(ctx context.Context, device string) (int64, error) {
 		return 0, err
 	}
 	return offset, nil
+}
+
+// HeaderUUID reports the UUID in a container's header. Like DataOffset it needs
+// no passphrase, and the device has to exist.
+func (Native) HeaderUUID(ctx context.Context, device string) (string, error) {
+	var uuid string
+	err := withVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
+		header, err := v.Header(ctx)
+		if err != nil {
+			return err
+		}
+		uuid = header.UUID()
+		return nil
+	})
+	return uuid, err
 }
 
 // Mapping reports whether a plaintext mapping exists under name, what it is

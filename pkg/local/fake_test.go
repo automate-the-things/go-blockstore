@@ -101,6 +101,11 @@ type fakeRunner struct {
 	// mapping made by Open is.
 	luksNoUUID map[string]bool
 
+	// The open mappings that device-mapper reports under a UUID other than the
+	// one a mapping of the volume's own header has: a mapping somebody else
+	// made under this provider's name, over this provider's device.
+	luksUUID map[string]string
+
 	// Data offsets for containers whose header is NOT the one this provider
 	// formats — a volume restored from somebody else's snapshot. A container
 	// absent from here reports luksHeaderBytes.
@@ -146,6 +151,7 @@ func newFakeRunner() *fakeRunner {
 		blkidTypes:    map[string]string{},
 		luksBacking:   map[string]string{},
 		luksNoUUID:    map[string]bool{},
+		luksUUID:      map[string]string{},
 		luksOffsets:   map[string]int64{},
 		luksWrongKey:  map[string]bool{},
 		luksDumpFails: map[string]bool{},
@@ -293,6 +299,7 @@ func (f *fakeRunner) withMappingsBackedBy(backing map[string]string) *fakeRunner
 	defer f.mu.Unlock()
 	f.luksBacking = map[string]string{}
 	f.luksNoUUID = map[string]bool{}
+	f.luksUUID = map[string]string{}
 	for name, device := range backing {
 		f.luksBacking[name] = device
 	}
@@ -307,6 +314,15 @@ func (f *fakeRunner) withoutUUID(names ...string) *fakeRunner {
 	for _, name := range names {
 		f.luksNoUUID[name] = true
 	}
+	return f
+}
+
+// withMappingUUID makes an open mapping report the given UUID, which is what
+// one that was made over another header, or made by hand, does.
+func (f *fakeRunner) withMappingUUID(name, uuid string) *fakeRunner {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.luksUUID[name] = uuid
 	return f
 }
 
@@ -410,6 +426,27 @@ func (f *fakeRunner) DataOffset(ctx context.Context, device string) (int64, erro
 	return strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
 }
 
+// fakeHeaderUUID is the UUID in the header of every container the fake formats.
+const fakeHeaderUUID = "00000000-0000-0000-0000-000000000000"
+
+// fakeMappingUUID is the UUID device-mapper reports for a mapping Open made of
+// a container with fakeHeaderUUID, cut as the kernel cuts it.
+func fakeMappingUUID(name string) string {
+	uuid := "CRYPT-LUKS2-00000000000000000000000000000000-" + name
+	if len(uuid) > 128 {
+		uuid = uuid[:128]
+	}
+	return uuid
+}
+
+func (f *fakeRunner) HeaderUUID(ctx context.Context, device string) (string, error) {
+	out, err := f.Run(ctx, nil, luksBinary, "header-uuid", device)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func (f *fakeRunner) Mapping(ctx context.Context, name string) (mappingInfo, bool, error) {
 	out, err := f.Run(ctx, nil, luksBinary, "mapping", name)
 	if err != nil {
@@ -419,10 +456,13 @@ func (f *fakeRunner) Mapping(ctx context.Context, name string) (mappingInfo, boo
 	if backing == "" {
 		return mappingInfo{}, false, nil
 	}
-	uuid := "CRYPT-LUKS2-00000000000000000000000000000000-" + name
+	uuid := fakeMappingUUID(name)
 	f.mu.Lock()
 	if f.luksNoUUID[name] {
 		uuid = ""
+	}
+	if foreign, ok := f.luksUUID[name]; ok {
+		uuid = foreign
 	}
 	f.mu.Unlock()
 	return mappingInfo{Backing: backing, BackingID: fakeDeviceIdentity(backing), UUID: uuid}, true, nil
@@ -459,6 +499,7 @@ func (f *fakeRunner) luks(args []string, _ []byte) ([]byte, error) {
 			f.mu.Lock()
 			f.luksBacking[args[2]] = defaultBackingFor(args[2])
 			delete(f.luksNoUUID, args[2])
+			delete(f.luksUUID, args[2])
 			f.mu.Unlock()
 		}
 		return nil, nil
@@ -467,6 +508,7 @@ func (f *fakeRunner) luks(args []string, _ []byte) ([]byte, error) {
 		f.mu.Lock()
 		delete(f.luksBacking, target)
 		delete(f.luksNoUUID, target)
+		delete(f.luksUUID, target)
 		f.mu.Unlock()
 		return nil, nil
 
@@ -485,6 +527,18 @@ func (f *fakeRunner) luks(args []string, _ []byte) ([]byte, error) {
 			return nil, fmt.Errorf("device %s is not a valid LUKS device", target)
 		}
 		return []byte(strconv.FormatInt(offset, 10)), nil
+
+	case "header-uuid":
+		f.mu.Lock()
+		gone := f.luksDumpFails[target]
+		f.mu.Unlock()
+		if gone {
+			return nil, fmt.Errorf("device %s does not exist or access denied", target)
+		}
+		if _, ok := f.luksHeaderOf(target); !ok {
+			return nil, fmt.Errorf("device %s is not a valid LUKS device", target)
+		}
+		return []byte(fakeHeaderUUID), nil
 
 	case "test-key":
 		if _, ok := f.luksHeaderOf(target); !ok {
