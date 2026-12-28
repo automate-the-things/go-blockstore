@@ -16,6 +16,7 @@
 package guards
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -23,7 +24,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -39,7 +39,7 @@ func TestContainerSuiteSetsCI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, env := range [][]string{nil, {"CI=false"}, {"CI=true"}} {
-		if err := checkContainerCI(t, root, string(source), env...); err != nil {
+		if err := checkContainerCI(t, containerRun{root: root, makefile: string(source), env: env}); err != nil {
 			t.Errorf("a caller with %q: %v", env, err)
 		}
 	}
@@ -61,54 +61,161 @@ func TestContainerSuiteSetsCI(t *testing.T) {
 				t.Fatalf("the Makefile holds %q %d times, want once", m.old, n)
 			}
 			broken := strings.Replace(string(source), m.old, m.broken, 1)
-			if err := checkContainerCI(t, root, broken, "CI=true"); !errors.Is(err, errContainerCI) {
+			if err := checkContainerCI(t, containerRun{root: root, makefile: broken, env: []string{"CI=true"}}); !errors.Is(err, errContainerCI) {
 				t.Errorf("%q in place of %q: %v, want %v", m.broken, m.old, err, errContainerCI)
 			}
 		})
 	}
 }
 
-var errContainerCI = errors.New("the container suite does not run with CI=true")
+// Where the directory of the stand-ins is mounted without the right to run a program,
+// the shell passes over them. The docker of the host is then the next one in PATH, and
+// it would build an image and start a container.
+func TestContainerSuiteReachesNoDocker(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	source, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const run = "\tdocker run --rm \\\n"
+	for _, c := range []struct {
+		name, old, broken string
+		open, reached     bool
+	}{
+		{name: "a stand-in that cannot run"},
+		// What the check is there for: this caller has its whole PATH behind the stand-ins.
+		{name: "the PATH of the caller behind it", open: true, reached: true},
+		{name: "a docker by its path in the recipe", old: run, broken: strings.Replace(run, "docker", "/usr/bin/docker", 1)},
+		{name: "a docker by its path when the Makefile is read", old: "GO_VERSION := ", broken: "SEEN := $(shell /usr/bin/docker info)\nGO_VERSION := "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			makefile := string(source)
+			if c.old != "" {
+				if makefile = strings.Replace(makefile, c.old, c.broken, 1); makefile == string(source) {
+					t.Fatalf("the Makefile does not hold %q", c.old)
+				}
+			}
+			host := t.TempDir()
+			called := filepath.Join(host, "called")
+			ciProgram(t, filepath.Join(host, "docker"), "#!/bin/sh\necho \"$*\" >> '"+called+"'\n")
+			err := checkContainerCI(t, containerRun{
+				root: root, makefile: makefile, env: []string{"CI=true"}, disabled: c.old == "", open: c.open,
+				path: host + string(os.PathListSeparator) + os.Getenv("PATH"),
+			})
+			if err == nil || errors.Is(err, errContainerCI) {
+				t.Errorf("the target ended with %v, want an error of its own", err)
+			}
+			if c.old != "" && !errors.Is(err, errContainerPath) {
+				t.Errorf("%v, want %v", err, errContainerPath)
+			}
+			if _, err := os.Lstat(called); (err == nil) != c.reached {
+				t.Errorf("the docker of the host was called: %t, want %t", err == nil, c.reached)
+			}
+		})
+	}
+}
 
-// checkContainerCI runs test-container of this Makefile, for a caller with these
-// variables, and reads the command line of its `docker run`.
-func checkContainerCI(t *testing.T, root, makefile string, env ...string) error {
+var (
+	errContainerCI   = errors.New("the container suite does not run with CI=true")
+	errContainerPath = errors.New("the Makefile names a program by its path, and no stand-in can take its place")
+)
+
+// containerTools are the programs of the host that the target runs, and make when it
+// reads the Makefile. A shell is not in PATH for make, which knows where it is.
+var containerTools = []string{"awk", "cat", "mktemp", "rm"}
+
+// containerRun is a Makefile, and who runs its test-container.
+type containerRun struct {
+	root, makefile string
+	env            []string // more variables of the caller
+	path           string   // the PATH of the caller; empty for the one of this process
+	disabled       bool     // the docker of the test cannot run
+	open           bool     // the PATH of the caller comes behind the stand-ins
+}
+
+// containerByPath returns the first line that names a program by its path: of the recipe
+// of the target, or of what make runs or sets when it reads the Makefile.
+func containerByPath(makefile string) string {
+	inside := false
+	for line := range strings.Lines(makefile) {
+		if !strings.HasPrefix(line, "\t") {
+			inside = strings.HasPrefix(line, "test-container:")
+		}
+		read := !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "#") || strings.Contains(line, "$(shell")
+		if (inside || read) && strings.Contains(line, "bin/") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+// lookIn returns every program of this name in the directories of a PATH, in their order.
+func lookIn(path, name string) []string {
+	var found []string
+	for _, dir := range filepath.SplitList(path) {
+		file := filepath.Join(dir, name)
+		if info, err := os.Stat(file); err == nil && filepath.IsAbs(file) && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			found = append(found, file)
+		}
+	}
+	return found
+}
+
+// checkContainerCI runs test-container of a Makefile, and reads the command line of its
+// `docker run`. The recipe finds the stand-ins and containerTools, and nothing else of
+// the host: a stand-in that cannot run is an error, and not a call of the real program.
+func checkContainerCI(t *testing.T, run containerRun) error {
 	t.Helper()
+	if line := containerByPath(run.makefile); line != "" {
+		return fmt.Errorf("%w: %s", errContainerPath, line)
+	}
 	const image = "sha256:the-image-of-this-build"
 	home, bin := t.TempDir(), t.TempDir()
 	asked, file := filepath.Join(home, "asked"), filepath.Join(home, "Makefile")
-	for path, content := range map[string]string{
-		file: makefile,
-		filepath.Join(bin, "docker"): `#!/bin/sh
+	if err := os.WriteFile(file, []byte(run.makefile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ciProgram(t, filepath.Join(bin, "docker"), `#!/bin/sh
 case "$1" in
 run) printf '%s\n' "$@" > "$ASKED" ;;
 build)
 	while [ "$#" -gt 0 ]; do
-		if [ "$1" = --iidfile ]; then printf '%s' '` + image + `' > "$2"; fi
+		if [ "$1" = --iidfile ]; then printf '%s' '`+image+`' > "$2"; fi
 		shift
 	done ;;
 esac
-`,
-		filepath.Join(bin, "go"): "#!/bin/sh\necho /gomod\n", // the module cache
-	} {
-		// A process that another test starts just now would have the file open for
-		// writing until it runs its program, and Linux runs no file like that.
-		syscall.ForkLock.RLock()
-		err := os.WriteFile(path, []byte(content), 0o700)
-		syscall.ForkLock.RUnlock()
-		if err != nil {
+`)
+	ciProgram(t, filepath.Join(bin, "go"), "#!/bin/sh\necho /gomod\n") // the module cache
+	if run.disabled {
+		if err := os.Chmod(filepath.Join(bin, "docker"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("make", "-C", root, "-f", file, "test-container")
-	cmd.Env = append(ciCleanEnv(home), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "ASKED="+asked)
-	cmd.Env = append(cmd.Env, env...)
+	caller := cmp.Or(run.path, os.Getenv("PATH"))
+	for _, tool := range containerTools {
+		found := lookIn(caller, tool)
+		if len(found) == 0 {
+			t.Fatalf("this host has no %s", tool)
+		}
+		if err := os.Symlink(found[0], filepath.Join(bin, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := bin
+	if run.open {
+		path += string(os.PathListSeparator) + caller
+	}
+	cmd := exec.Command("make", "-C", run.root, "-f", file, "test-container")
+	cmd.Env = append(ciCleanEnv(home), "PATH="+path, "ASKED="+asked)
+	cmd.Env = append(cmd.Env, run.env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("make test-container: %v\n%s", err, out)
+		return fmt.Errorf("make test-container: %w\n%s", err, out)
 	}
 	content, err := os.ReadFile(asked)
 	if err != nil {
-		t.Fatal(err)
+		return fmt.Errorf("nobody asked the stand-in to run a container: %w", err)
 	}
 	args := strings.Split(string(content), "\n")
 	at := slices.Index(args, image)
