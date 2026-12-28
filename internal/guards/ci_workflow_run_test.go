@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -249,7 +250,7 @@ func checkCINames(t *testing.T, source, job, name string) error {
 	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
 	err := catchWiring(func() {
 		body := ciInterpolate(ciStepShell(source, job, name), map[string]any{"env.COVERAGE_THRESHOLD": "90"})
-		if name == ciCheckout {
+		if name == ciFetch {
 			// Every host has this table. It is not in the workspace, which the step empties.
 			body = ciPrepareMounts(t, body, t.TempDir(), work, &ciCheckoutCase{mounts: []string{"."}})
 		}
@@ -481,7 +482,35 @@ const (
 // do that.
 const ciMountTable = "/proc/self/mountinfo"
 
-// ciCheckoutCase is a repository for the step ciCheckout, and what the step must do.
+// ciHooksName is the scenario of a host that looks for the hooks of git in a directory
+// of the workspace, where the commit has some, and ciHostHooksName the one of a host with
+// a directory of its own for them, given by the environment. ciLookName is the scenario
+// of a filter of the host, which git starts for each file that it writes: it looks at the
+// environment of every process above it.
+const (
+	ciHooksName     = "the host looks for hooks in the workspace"
+	ciHostHooksName = "the host has hooks of its own"
+	ciLookName      = "a filter of the host looks for the token"
+)
+
+// ciHook is a hook that writes down its environment, and answers as the monitor of the
+// file system does. ciLook is the filter of ciLookName: without /proc it sees its own
+// environment alone.
+const (
+	ciHook = "#!/bin/sh\n{ echo \"hook $0\"; env; } >> \"$HOME/hooked\"\nprintf 'x\\0/\\0'\n"
+	ciLook = `#!/bin/sh
+env >> "$HOME/looked"
+pid=$PPID
+while [ "$pid" -gt 1 ] && [ "$pid" != "$LOOKER" ] && [ -r "/proc/$pid/environ" ]; do
+	tr '\0' '\n' < "/proc/$pid/environ" >> "$HOME/looked"
+	pid=$(while read -r name value; do [ "$name" != PPid: ] || echo "$value"; done < "/proc/$pid/status")
+done
+exec cat
+`
+)
+
+// ciCheckoutCase is a repository for the steps ciFetch and ciCheckout, and what they
+// must do.
 type ciCheckoutCase struct {
 	name   string
 	repo   string // the repository on the host
@@ -503,6 +532,8 @@ type ciCheckoutCase struct {
 	settings [][2]string // settings for git that the host gives by the environment: name and value
 	unread   bool        // the git of this machine does not read them: see readsSettings
 	count    string      // their count as the host writes it; empty for the plain number
+
+	looks bool // the host has the filter ciLook
 
 	fetches int // how many the step must make, and all but the last fail; 0 where nobody counts them
 
@@ -561,7 +592,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	const (
 		fetch    = `"${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null`
 		checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
-		origin   = ciStepIndent + `git remote add origin "${SERVER%/}/$REPOSITORY"` + "\n"
+		origin   = ciStepIndent + `hookless remote add origin "${SERVER%/}/$REPOSITORY"` + "\n"
 		linked   = `if [ -L "${GITHUB_WORKSPACE%/}" ]; then` + "\n"
 
 		failedFetch = `echo "error: could not fetch the commit, try $try of 3"`
@@ -574,6 +605,10 @@ func TestCIWorkflowCheckout(t *testing.T) {
 
 		onePath  = `echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"` + "\n" + ciStepIndent + `  printf '%s\n' "$workspace"` + "\n" + ciStepIndent + `  echo "$delimiter"` + "\n"
 		slot     = "slot=$((10#$count))"
+		unhooked = "-c core.hooksPath=/dev/null -c core.fsmonitor=false "
+		retried  = "    sleep 10\n" + ciStepIndent + "done\n"
+		lfs      = "          GIT_LFS_SKIP_SMUDGE: 1\n"
+		given    = lfs + "          TOKEN: ${{ github.token }}\n"
 		badCount = `echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"` + "\n" + ciStepIndent + "  exit 1\n"
 	)
 	// Each mistake names the scenario that must fail for it, and what that one must
@@ -599,7 +634,6 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"a path without the newline at its end", mountsRead, "here=$(pwd -P)\n", ciLinesName, "the step passed"},
 		{"no stop, and a file that stays", ciStepIndent + ciStop[2] + "\n", "", ciStuckName, "the host obeys"},
 		{"a file that stays is no failure", " -delete\n", " -delete || :\n", ciStuckName, "the step passed"},
-		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
 		{"a fetch that fails is no failure", fetch, fetch + " || :", ciHalfFetch, "the step passed"},
 		{"one fetch only", `"$try" -ge 3`, `"$try" -ge 1`, ciRetryName, "the step made 1 fetches"},
 		{"a fetch too many", `"$try" -ge 3`, `"$try" -ge 4`, ciHalfFetch, "the step made 4 fetches"},
@@ -607,9 +641,11 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"no pause between two fetches", ciStepIndent + "  sleep 10\n", "", ciRetryName, "the step made 0 pauses"},
 		{"a fetch that fails without a word", failedFetch, ":", ciRetryName, "the log has no line"},
 		{"a fetch that fails prints the token", failedFetch, failedFetch + `; echo "$TOKEN"`, ciRetryName, "the log holds the token"},
-		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
 		{"a count that is no number is a zero", badCount, "count=0\n", ciCountName, "the step passed"},
 		{"the path for later steps on one line", onePath, `echo "GIT_CONFIG_VALUE_$slot=$workspace"` + "\n", ciBrokenName, `GITHUB_ENV: unexpected line "b\n"`},
+		{"the token reaches a hook of the host", unhooked, "", ciHostHooksName, "git ran a hook"},
+		{"the files written with the token", retried, retried + ciStepIndent + "hookless " + checkout + "\n", ciGoodName, "the step that has the token leaves"},
+		{"no hooks for later steps either", `"${GITHUB_ENV:?}"` + "\n", `"${GITHUB_ENV:?}"` + "\n" + ciStepIndent + `echo "GIT_CONFIG_VALUE_0=/dev/null" >> "$GITHUB_ENV"` + "\n", ciHostHooksName, `the setting "core.hooksPath" of the host in a later step`},
 		{"an empty count is no number", "${GIT_CONFIG_COUNT:-0}", "${GIT_CONFIG_COUNT-0}", ciEmptyName, "the step ended with 1"},
 		{"a count with a zero before it is octal", slot, "slot=$((count))", ciPaddedName, "the step ended with 1"},
 	}
@@ -632,8 +668,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	if has(ciOthersName) {
 		mistakes = append(mistakes,
 			// An empty value takes back what was trusted before it.
-			mistake{"a fetch in the workspace of another user", "git -c credential.helper=", "git -c safe.directory= -c credential.helper=", ciOthersName, "dubious ownership"},
-			mistake{"a checkout in the workspace of another user", "git checkout", "git -c safe.directory= checkout", ciOthersName, "dubious ownership"},
+			mistake{"a fetch in the workspace of another user", "until hookless -c ", "until hookless -c safe.directory= -c ", ciOthersName, "dubious ownership"},
 			mistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=", "GIT_CONFIG_COUNT=", ciOthersName, "dubious ownership"},
 			mistake{"a workspace that later steps do not trust", `"${GITHUB_ENV:?}"`, "/dev/null", ciOthersName, "git status in a later step"},
 			mistake{"every directory is trusted", "workspace=$here\n", "workspace='*'\n", ciOthersName, "a later step trusts a repository elsewhere"},
@@ -641,14 +676,34 @@ func TestCIWorkflowCheckout(t *testing.T) {
 			mistake{"later steps do not get the count", ciStepIndent + `  echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"` + "\n", "", ciSettingsName, "git status in a later step"},
 			mistake{"trust in a path without the newline at its end", "workspace=$here\n", "workspace=$(pwd -P)\n", ciBrokenName, "dubious ownership"})
 	}
-	for _, m := range mistakes {
+	inFetch := len(mistakes)
+	mistakes = append(mistakes, []mistake{
+		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
+		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
+		{"a hook out of the commit", "-c core.hooksPath=/dev/null ", "", ciHooksName, "git ran a hook"},
+		{"a monitor of the host", "-c core.fsmonitor=false ", "", ciHostHooksName, "git ran a hook"},
+		{"the token where the files are written", lfs, given, ciLookName, "files that hold \"" + ciSecret},
+	}...)
+	if _, err := os.Stat("/proc/self/environ"); err == nil {
+		mistakes = append(mistakes,
+			mistake{"the token given and taken back", lfs + "        run: |\n", given + "        run: |\n" + ciStepIndent + "unset TOKEN\n", ciLookName, "files that hold \"" + ciSecret})
+	}
+	if has(ciOthersName) {
+		mistakes = append(mistakes,
+			mistake{"a checkout in the workspace of another user", "hookless checkout", "hookless -c safe.directory= checkout", ciOthersName, "dubious ownership"})
+	}
+	for n, m := range mistakes {
+		step := ciFetch
+		if n >= inFetch {
+			step = ciCheckout
+		}
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			i := slices.IndexFunc(cases, func(c ciCheckoutCase) bool { return c.name == m.scenario })
 			if i < 0 {
 				t.Fatalf("no scenario %q", m.scenario)
 			}
-			broken := replaceInCIStep(t, bare, "lint", "name: "+ciCheckout+"\n", m.old, m.broken)
+			broken := replaceInCIStep(t, bare, "lint", "name: "+step+"\n", m.old, m.broken)
 			if err := checkCICheckout(t, broken, &cases[i]); err == nil || !strings.Contains(err.Error(), m.says) {
 				t.Errorf("%q with %q in place of %q: %v, want an error with %q", m.scenario, m.broken, m.old, err, m.says)
 			}
@@ -702,6 +757,29 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	if !reads {
 		ciWeaker(t, "this git reads no settings from the environment, so nothing shows that those of the host stay, or that git works for them in the workspace of another user", "install git 2.31 or newer")
 	}
+	hooks := t.TempDir()
+	hooked := &ciRepo{t: t, dir: filepath.Join(t.TempDir(), "hooked")}
+	if err := os.Mkdir(hooked.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hooked.git("init", "--quiet")
+	for _, dir := range []string{hooks, filepath.Join(hooked.dir, "hooks")} {
+		for _, name := range []string{"post-checkout", "reference-transaction", "fsmonitor"} {
+			ciProgram(t, filepath.Join(dir, name), ciHook)
+		}
+	}
+	look := filepath.Join(t.TempDir(), "look")
+	ciProgram(t, look, ciLook)
+	hooked.write(".gitattributes", "* filter=look\n")
+	hooked.commit("hooks")
+	hooking := hooked.git("rev-parse", "HEAD")
+	cases = append(cases,
+		ciCheckoutCase{name: ciHooksName, repo: hooked.dir, commit: hooking,
+			env: ciGlobal(t, "[core]\n\thooksPath = hooks\n\tfsmonitor = hooks/fsmonitor\n")},
+		ciCheckoutCase{name: ciHostHooksName, repo: hooked.dir, commit: hooking,
+			settings: [][2]string{{"core.hooksPath", hooks}, {"core.fsmonitor", filepath.Join(hooks, "fsmonitor")}}},
+		ciCheckoutCase{name: ciLookName, repo: hooked.dir, commit: hooking, looks: true,
+			env: append(ciGlobal(t, "[filter \"look\"]\n\tsmudge = '"+look+"'\n"), "LOOKER="+strconv.Itoa(os.Getpid()))})
 	server := ciPrivate(t, p.dir)
 	var distrust []string // the environment of a workspace of another user
 	// From the private repository where there is one: each try asks for the token.
@@ -799,8 +877,10 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body string
-	if err := catchWiring(func() { body = ciStepShell(source, "lint", ciCheckout) }); err != nil {
+	var body, writes string
+	if err := catchWiring(func() {
+		body, writes = ciStepShell(source, "lint", ciFetch), ciStepShell(source, "lint", ciCheckout)
+	}); err != nil {
 		return err
 	}
 	if c.mounts != nil || c.noTable {
@@ -822,6 +902,9 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	var later []string   // the environment of a step after this one
 	var trusted []string // the directories that git trusts in such a step
 	var address string   // of the repository
+	var early []string   // what is in the workspace before the step without the token
+	var fetched bool     // the step with the token passed
+	var live []string    // the commands that the host obeys, of each step by itself
 	if err := catchWiring(func() {
 		server := c.server
 		if server == "" {
@@ -851,12 +934,19 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, setting[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, setting[1]))
 		}
 		later = slices.Clone(env)
-		for name, value := range ciCheckoutEnv {
-			env = append(env, name+"="+ciInterpolate(value, context))
-		}
+		env = append(env, ciStepEnv(source, "lint", ciFetch, context)...)
 		stdout, stderr, status = runCIBody(body, workspace.dir, env)
-		if status != 0 || c.fails != "" {
+		live = slices.Concat(ciLive(stdout), ciLive(stderr))
+		if status != 0 {
 			return // no step comes after it
+		}
+		fetched = true
+		entries, err := os.ReadDir(workspace.dir)
+		if err != nil {
+			breakf("%v", err)
+		}
+		for _, entry := range entries {
+			early = append(early, entry.Name())
 		}
 		for name, value := range readCIOutput(environment) {
 			later = append(later, name+"="+value)
@@ -864,24 +954,37 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 				trusted = append(trusted, value)
 			}
 		}
+		out, complaints, ended := runCIBody(writes, workspace.dir, append(slices.Clone(later), ciStepEnv(source, "lint", ciCheckout, context)...))
+		live = slices.Concat(live, ciLive(out), ciLive(complaints))
+		stdout, stderr, status = stdout+out, stderr+complaints, ended
 	}); err != nil {
 		return err
 	}
 
 	var wrong []error
 	wrongf := func(format string, args ...any) { wrong = append(wrong, fmt.Errorf(format, args...)) }
-	if status == 0 && c.fails == "" {
+	if fetched && c.fails == "" {
 		// Also where no git here refuses the workspace of another user.
 		real, err := filepath.EvalSymlinks(workspace.dir)
 		if err != nil || !slices.Equal(trusted, []string{real}) {
 			wrongf("later steps trust %q, %w, want %q alone", trusted, err, real)
 		}
 	}
-	if live := slices.Concat(ciLive(stdout), ciLive(stderr)); len(live) > 0 {
+	if len(live) > 0 {
 		wrongf("the host obeys %q", live)
 	}
 	if strings.Contains(stdout+stderr, ciSecret) {
 		wrongf("the log holds the token")
+	}
+	if c.fails == "" && !slices.Equal(early, []string{".git"}) {
+		wrongf("the step that has the token leaves %q, want the repository alone", early)
+	}
+	if record, err := os.ReadFile(filepath.Join(home, "hooked")); !errors.Is(err, fs.ErrNotExist) {
+		first, _, _ := strings.Cut(string(record), "\n")
+		wrongf("git ran a hook: %q, %w", first, err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, "looked")); c.looks && err != nil {
+		wrongf("the filter of the host did not run, so nobody looked for the token: %w", err)
 	}
 	// Neither the token nor the helper that hands it over is written down, in the
 	// workspace or in the home directory.
@@ -907,6 +1010,9 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	switch {
 	case c.fails == "" && status != 0:
 		wrongf("the step ended with %d, want 0", status)
+		if fetched {
+			wrong = append(wrong, checkCILater(workspace.dir, c, later)...)
+		}
 	case c.fails == "":
 		wrong = append(wrong, checkCIWorkspace(workspace, c.commit, address)...)
 		wrong = append(wrong, checkCILater(workspace.dir, c, later)...)
@@ -1006,6 +1112,36 @@ func checkCIWorkspace(workspace *ciRepo, commit, address string) []error {
 		}
 	}
 	return wrong
+}
+
+// ciProgram writes a program. A process that another test starts just now would have
+// the file open for writing until it runs its own, and Linux runs no file like that.
+func ciProgram(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(path, []byte(content), 0o700)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ciStepEnv is the environment that a step of a job is given by the workflow.
+func ciStepEnv(source, job, name string, context map[string]any) []string {
+	for _, step := range parseCIMap("ci.yml", strings.Split(source, "\n")).child("jobs").child(job).items("steps") {
+		if step.has("name") && step.scalar("name") == name {
+			var env []string
+			for _, key := range step.child("env").keys {
+				env = append(env, key+"="+ciInterpolate(step.child("env").scalar(key), context))
+			}
+			return env
+		}
+	}
+	breakf("%s has no step %q", job, name)
+	return nil
 }
 
 // checkCILater says whether git works in the workspace for a step with this
@@ -1140,10 +1276,10 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"commit the fetch reads", "changes", " COMMIT: ${{", " COMMITX: ${{", docsOnly},
 		{"commits without their history", "changes", "fetch --quiet ", "fetch --quiet --depth=1 ", docsOnly},
 		{"status of the fetch step", "changes", `exit "$status"`, "exit 0", "the fetch fails and leaves everything"},
-		ignored("making the repository", "git init --quiet --bare", "git makes the repository and fails"),
-		ignored("the fetch", `limited git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+		ignored("making the repository", "hookless init --quiet --bare", "git makes the repository and fails"),
+		ignored("the fetch", `limited hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
               fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT"`, "git fetches everything and fails"),
-		ignored("setting HEAD", `git update-ref --no-deref HEAD "$COMMIT"`, "the fetch fails and leaves everything"),
+		ignored("setting HEAD", `hookless update-ref --no-deref HEAD "$COMMIT"`, "the fetch fails and leaves everything"),
 		ignored("the directory of the repository", `mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX"`, "the fetch step: mktemp fails"),
 		{"a repository that stays on the host", "changes", ` "${RUNNER_TEMP:?}/commits.XXXXXX"`, "", docsOnly},
 		{"a repository elsewhere for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}/commits", "${RUNNER_TEMP:-$TMPDIR}/commits", "the fetch step: RUNNER_TEMP is empty"},
@@ -1151,17 +1287,17 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"errors of the fetch printed as they are", "changes", `> "$GIT_DIR/said" 2>&1 <`, `2>&1 > "$GIT_DIR/said" <`, "the fetch fails with a command in a name"},
 		inStep("Fetch the commits", mistake{"what git says of the fetch printed as text", "changes", `'%q' "$2"`, `'%s' "$2"`, "the fetch fails with a command in a name"}),
 		inStep("Fetch the commits", mistake{"what git says of the fetch printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "the fetch fails with a command in a name"}),
-		{"a fetch without a deadline", "changes", "limited git -c ", "git -c ", ciStallName},
+		{"a fetch without a deadline", "changes", "limited hookless -c ", "hookless -c ", ciStallName},
 		{"what git leaves is not ended", "changes", `"-$watch" "-$pid"`, `"-$watch"`, ciStaysName},
 		{"what git leaves is not ended after an error", "changes", `"-$watch" "-$pid"`, `"-$watch"`, ciStaysFailName},
 		{"a deadline that git can ignore", "changes", `kill -KILL -- "-$pid"`, ":", ciStubbornName},
 		{"a deadline that nobody hears of", "changes", `"$status" = 124`, `"$status" = 125`, ciStallName},
 		{"the token in the log", "changes", "status=0\n", "status=0; echo \"$TOKEN\"\n", docsOnly},
-		{"the token in a file", "changes", "git init --quiet --bare &&", `git init --quiet --bare && git config http.extraHeader "a: $TOKEN" &&`, docsOnly},
-		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head starts the run, git cannot compute a merge"),
-		ignored("the merge base", `git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`, "git cannot tell the merge base"),
-		ignored("the branch's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`, "the diff of the branch fails"),
-		ignored("the merge's diff", `git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`, "the diff of the merge fails"),
+		{"the token in a file", "changes", "hookless init --quiet --bare &&", `hookless init --quiet --bare && git config http.extraHeader "a: $TOKEN" &&`, docsOnly},
+		ignored("the merge", `hookless merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head starts the run, git cannot compute a merge"),
+		ignored("the merge base", `hookless merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr"`, "git cannot tell the merge base"),
+		ignored("the branch's diff", `hookless diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"`, "the diff of the branch fails"),
+		ignored("the merge's diff", `hookless diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"`, "the diff of the merge fails"),
 		ignored("the temporary directory", `mktemp -d "${RUNNER_TEMP:?}/classify.XXXXXX"`, "mktemp fails"),
 		{"a temporary directory that stays on the host", "changes", ` "${RUNNER_TEMP:?}/classify.XXXXXX"`, "", docsOnly},
 		{"another temporary directory for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}/classify", "${RUNNER_TEMP:-$TMPDIR}/classify", "RUNNER_TEMP is empty"},
@@ -1172,7 +1308,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"names as git quotes them, of the merge", "changes", `-z --no-renames --ignore-submodules=none "$BASE" `, `--no-renames --ignore-submodules=none "$BASE" `, docsOnly},
 		{"submodules that .gitmodules hides, of the branch", "changes", ` --ignore-submodules=none "$fork" `, ` "$fork" `, "only the branch changes a hidden submodule"},
 		{"submodules that .gitmodules hides, of the merge", "changes", ` --ignore-submodules=none "$BASE" `, ` "$BASE" `, "only the merge changes a hidden submodule"},
-		{"one of several merge bases", "changes", "git merge-base --all ", "git merge-base ", oneBase},
+		{"one of several merge bases", "changes", "hookless merge-base --all ", "hookless merge-base ", oneBase},
 		inStep(classify, mistake{"a name printed as it is", "changes", `'%q' "$2"`, `'%s' "$2"`, "Go file with a command in its name"}),
 		inStep(classify, mistake{"a name printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "Go file with an older command in its name"}),
 		{"what git says of the merge printed as it is", "changes", ` "$HEAD" 2>> "$dir/stderr"`, ` "$HEAD"`, "the head starts the run, git cannot compute a merge"},
@@ -1439,10 +1575,10 @@ func ciScenarios(t *testing.T) []ciScenario {
 		pull("the head starts the run, in conflict with the base", newCIHead(t, func(r *ciRepo) {
 			r.write("docs/x.md", ciPage("edited on main"))
 		}, editDocs), false),
-		gitFails("the head starts the run, git cannot compute a merge", onHead, `"merge-tree "*`, "$HEAD"),
-		gitFails("git cannot tell the merge base", docs, `"merge-base "*`, "$BASE"),
-		gitFails("the diff of the branch fails", docs, `"diff "*" $HEAD"`, `docs/x.md\0`),
-		gitFails("the diff of the merge fails", docs, `"diff "*" $BASE "*`, `docs/x.md\0`),
+		gitFails("the head starts the run, git cannot compute a merge", onHead, `*" merge-tree "*`, "$HEAD"),
+		gitFails("git cannot tell the merge base", docs, `*" merge-base "*`, "$BASE"),
+		gitFails("the diff of the branch fails", docs, `*" diff "*" $HEAD"`, `docs/x.md\0`),
+		gitFails("the diff of the merge fails", docs, `*" diff "*" $BASE "*`, `docs/x.md\0`),
 
 		// The lists of files: `dir` is the step's own variable.
 		replacing("mktemp fails", docs, "mktemp", `command mktemp "$@"; return 1`),
@@ -1474,7 +1610,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 	// git computes the merge and complains all the same: what it says is printed,
 	// and the answer stands.
 	complains := replacing("the head starts the run, git complains with a command", onHead, "git",
-		`[[ "$1" != merge-tree ]] || builtin printf '*.md ::error::a\n::error::b ##[error]c\n' >&2; command git "$@"`)
+		`[[ "$*" != *" merge-tree "* ]] || builtin printf '*.md ::error::a\n::error::b ##[error]c\n' >&2; command git "$@"`)
 	if computesMerges(t, onHead) {
 		complains.wantDocsOnly, complains.wantRan = "true", ciJobsDocs
 	}
@@ -1529,9 +1665,9 @@ func ciScenarios(t *testing.T) []ciScenario {
 	// everything that the next step reads, so only the outcome tells.
 	scenarios = append(scenarios, missing, unnamed, nameless, nothing,
 		fetching("the fetch step: mktemp fails", "mktemp", `command mktemp "$@"; return 1`),
-		fetching("git makes the repository and fails", "git", `command git "$@" && [[ "$1" != init ]]`),
+		fetching("git makes the repository and fails", "git", `command git "$@" && [[ "$*" != *" init "* ]]`),
 		fetching("git fetches everything and fails", "git", `command git "$@" && [[ "$*" != *" fetch "* ]]`),
-		fetching("the fetch fails and leaves everything", "git", `command git "$@" && [[ "$1" != update-ref ]]`))
+		fetching("the fetch fails and leaves everything", "git", `command git "$@" && [[ "$*" != *" update-ref "* ]]`))
 
 	// What git says of a fetch can hold the name of a file or of a ref, on both
 	// streams, whether it fails or not.

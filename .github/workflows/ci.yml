@@ -23,7 +23,7 @@
 #
 # 3. NO actions/checkout (#107): it prints the names of files as git does, and the
 # host can take a command in one for its own. Lint, build, security and test begin
-# with the step `Check out the commit` instead, and `changes` fetches commits only.
+# with the steps `Fetch the commit` and `Check out the commit` instead, and `changes` fetches commits only.
 # A re-copy of the template would bring the action back, and the guards would fail.
 #
 # v1.14/v1.15 (automatethethings#207, #209, #211): lint and changes start at
@@ -198,15 +198,18 @@ jobs:
           GIT_DIR=$(mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX")
           export GIT_DIR
           printf 'git_dir=%s\n' "$GIT_DIR" >> "$GITHUB_OUTPUT"
+          # No hook of the host runs, which would have the token. A setting on the command
+          # line wins over a file and over the environment.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # HEAD becomes the commit of the event, as a checkout would leave it.
           # The output goes to a file: a process that git started in a session of its own
           # is out of reach of the deadline, and could hold a pipe open after it.
           status=0
           (
-            git init --quiet --bare &&
-            limited git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            hookless init --quiet --bare &&
+            limited hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
               fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
-            git update-ref --no-deref HEAD "$COMMIT"
+            hookless update-ref --no-deref HEAD "$COMMIT"
           ) > "$GIT_DIR/said" 2>&1 < /dev/null || status=$?
           said=$(< "$GIT_DIR/said")
           if [ -n "$said" ]; then
@@ -246,6 +249,8 @@ jobs:
             printf -v text '%q' "$2"
             printf '%s: %s\n' "$1" "${text//'##['/'##\['}"
           }
+          # No hook, as in the step before.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           if [ "$EVENT" != pull_request ]; then
             echo "event $EVENT: full CI"
           elif [ "$CI_FULL_LABEL" != false ]; then
@@ -258,7 +263,7 @@ jobs:
           elif [ "$FETCH" != success ]; then
             echo "::warning::the fetch ended in $FETCH: full CI"
           # The bare HEAD is git's, the commit of the event.
-          elif ! merge=$(git rev-parse HEAD) || ! parents=$(git show --no-patch --format=%P HEAD); then
+          elif ! merge=$(hookless rev-parse HEAD) || ! parents=$(hookless show --no-patch --format=%P HEAD); then
             echo "::warning::could not read the commit of the event: full CI"
           elif [ "$merge" != "$HEAD" ] && [ "$parents" != "$BASE $HEAD" ]; then
             echo "::warning::the commit of the event is neither $HEAD nor its merge into $BASE: full CI"
@@ -268,17 +273,17 @@ jobs:
             echo "::warning::could not make a temporary directory: full CI"
           # The head is no merge: compute it. Fails on a conflict, and before git 2.38.
           # What git complains about can be text of the pull request: see `show`.
-          elif [ "$merge" = "$HEAD" ] && ! merge=$(git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"); then
+          elif [ "$merge" = "$HEAD" ] && ! merge=$(hookless merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"); then
             echo "::warning::could not merge $HEAD into $BASE: full CI"
           # Of two merge bases git would take one, and only the other may show a Go file.
-          elif ! fork=$(git merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr") || [[ ! "$fork" =~ ^[0-9a-f]+$ ]]; then
+          elif ! fork=$(hookless merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr") || [[ ! "$fork" =~ ^[0-9a-f]+$ ]]; then
             echo "::warning::$BASE and $HEAD do not have exactly one merge base: full CI"
           # --no-renames: a Go file renamed to .md also lists the Go file.
           # --ignore-submodules=none: a setting of git can hide a submodule that moved.
           # -z: the real names, each ended by a NUL. No variable can hold that.
-          elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
+          elif ! hookless diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $fork with $HEAD: full CI"
-          elif ! git diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
+          elif ! hookless diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
             echo "::warning::could not diff $BASE with the merge: full CI"
           elif [ ! -s "$dir/branch" ] || [ ! -s "$dir/merge" ]; then
             echo "empty diff: full CI"
@@ -316,22 +321,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # In place of actions/checkout, which prints what git prints: see the first
-      # step of `changes`. Four jobs begin with this step, with the same text;
+      # step of `changes`. Four jobs begin with these two steps, with the same text;
       # internal/guards/ci_workflow_test.go compares them. A fetch or a checkout that
       # fails is an error here, and not a reason for more CI.
       #
-      # It leaves what the steps below need: the files and a .git directory, with a
+      # They leave what the steps below need: the files and a .git directory, with a
       # detached HEAD at the commit of the event and no branch or tag. The remote
       # `origin` has the address of the repository and no credential: the host reads
       # it to link a problem that a step reports to its line in the source.
-      - name: Check out the commit
+      - name: Fetch the commit
         env:
           SERVER: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
           TOKEN: ${{ github.token }}  # for a private repository
           GIT_TERMINAL_PROMPT: 0
-          GIT_LFS_SKIP_SMUDGE: 1
         run: |
           exec 2>&1
           token=$(od -An -N16 -tx1 /dev/urandom)
@@ -393,8 +397,12 @@ jobs:
             printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
-          git init --quiet
-          git remote add origin "${SERVER%/}/$REPOSITORY"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -404,7 +412,7 @@ jobs:
           # A connection can break, and that says nothing of the commit: three tries, as
           # actions/checkout makes. Nothing but the fetch gets another one.
           try=1
-          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
             echo "error: could not fetch the commit, try $try of 3"
             if [ "$try" -ge 3 ]; then
@@ -413,7 +421,24 @@ jobs:
             try=$((try + 1))
             sleep 10
           done
-          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -638,14 +663,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # The same step as in lint, which says why.
-      - name: Check out the commit
+      - name: Fetch the commit
         env:
           SERVER: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
           TOKEN: ${{ github.token }}  # for a private repository
           GIT_TERMINAL_PROMPT: 0
-          GIT_LFS_SKIP_SMUDGE: 1
         run: |
           exec 2>&1
           token=$(od -An -N16 -tx1 /dev/urandom)
@@ -707,8 +731,12 @@ jobs:
             printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
-          git init --quiet
-          git remote add origin "${SERVER%/}/$REPOSITORY"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -718,7 +746,7 @@ jobs:
           # A connection can break, and that says nothing of the commit: three tries, as
           # actions/checkout makes. Nothing but the fetch gets another one.
           try=1
-          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
             echo "error: could not fetch the commit, try $try of 3"
             if [ "$try" -ge 3 ]; then
@@ -727,7 +755,24 @@ jobs:
             try=$((try + 1))
             sleep 10
           done
-          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -779,14 +824,13 @@ jobs:
       GOMAXPROCS: 8
     steps:
       # The same step as in lint, which says why. This token can write findings.
-      - name: Check out the commit
+      - name: Fetch the commit
         env:
           SERVER: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
           TOKEN: ${{ github.token }}  # for a private repository
           GIT_TERMINAL_PROMPT: 0
-          GIT_LFS_SKIP_SMUDGE: 1
         run: |
           exec 2>&1
           token=$(od -An -N16 -tx1 /dev/urandom)
@@ -848,8 +892,12 @@ jobs:
             printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
-          git init --quiet
-          git remote add origin "${SERVER%/}/$REPOSITORY"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -859,7 +907,7 @@ jobs:
           # A connection can break, and that says nothing of the commit: three tries, as
           # actions/checkout makes. Nothing but the fetch gets another one.
           try=1
-          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
             echo "error: could not fetch the commit, try $try of 3"
             if [ "$try" -ge 3 ]; then
@@ -868,7 +916,24 @@ jobs:
             try=$((try + 1))
             sleep 10
           done
-          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -1058,14 +1123,13 @@ jobs:
                               # 900s go-test bound below fires first on a hang
     steps:
       # The same step as in lint, which says why. The tests could read a token.
-      - name: Check out the commit
+      - name: Fetch the commit
         env:
           SERVER: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
           TOKEN: ${{ github.token }}  # for a private repository
           GIT_TERMINAL_PROMPT: 0
-          GIT_LFS_SKIP_SMUDGE: 1
         run: |
           exec 2>&1
           token=$(od -An -N16 -tx1 /dev/urandom)
@@ -1127,8 +1191,12 @@ jobs:
             printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
-          git init --quiet
-          git remote add origin "${SERVER%/}/$REPOSITORY"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
           # The steps after this one run the code of a pull request, so the token
           # stays in the environment of this one: git asks the helper for it, and
           # neither is written down. The empty helper drops those of the host, which
@@ -1138,7 +1206,7 @@ jobs:
           # A connection can break, and that says nothing of the commit: three tries, as
           # actions/checkout makes. Nothing but the fetch gets another one.
           try=1
-          until git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
             fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
             echo "error: could not fetch the commit, try $try of 3"
             if [ "$try" -ge 3 ]; then
@@ -1147,7 +1215,24 @@ jobs:
             try=$((try + 1))
             sleep 10
           done
-          git checkout --quiet --detach "${COMMIT:?}" < /dev/null
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
