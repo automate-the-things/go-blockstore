@@ -42,9 +42,11 @@ func TestContainerSuiteSetsCI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, env := range [][]string{nil, {"CI=false"}, {"CI=true"}} {
-		if err := checkContainerCI(t, containerRun{make: gnu, root: root, makefile: string(source), env: env}); err != nil {
-			t.Errorf("a caller with %q: %v", env, err)
+	for _, buildx := range []bool{false, true} {
+		for _, env := range [][]string{nil, {"CI=false"}, {"CI=true"}} {
+			if err := checkContainerCI(t, containerRun{make: gnu, root: root, makefile: string(source), env: env, buildx: buildx}); err != nil {
+				t.Errorf("a caller with %q, buildx %t: %v", env, buildx, err)
+			}
 		}
 	}
 
@@ -65,8 +67,50 @@ func TestContainerSuiteSetsCI(t *testing.T) {
 				t.Fatalf("the Makefile holds %q %d times, want once", m.old, n)
 			}
 			broken := strings.Replace(string(source), m.old, m.broken, 1)
-			if err := checkContainerCI(t, containerRun{make: gnu, root: root, makefile: broken, env: []string{"CI=true"}}); !errors.Is(err, errContainerCI) {
-				t.Errorf("%q in place of %q: %v, want %v", m.broken, m.old, err, errContainerCI)
+			for _, buildx := range []bool{false, true} {
+				if err := checkContainerCI(t, containerRun{make: gnu, root: root, makefile: broken, env: []string{"CI=true"}, buildx: buildx}); !errors.Is(err, errContainerCI) {
+					t.Errorf("%q in place of %q, buildx %t: %v, want %v", m.broken, m.old, buildx, err, errContainerCI)
+				}
+			}
+		})
+	}
+}
+
+// A builder of buildx can keep the image to itself, and only --load puts it where
+// `docker run` looks. A docker without buildx refuses the option. So each of these
+// mistakes passes with one of the two, and only the other one shows it.
+func TestContainerSuiteLoadsTheImage(t *testing.T) {
+	t.Parallel()
+	gnu := hostMake(t)
+	if gnu == "" {
+		return
+	}
+	root := repoRoot(t)
+	source, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const with, without = "load=--load ;;", "load= ;;"
+	for _, m := range []struct {
+		name, old, broken string
+		buildx            bool   // the docker that shows it
+		says              string // what that docker says
+	}{
+		{"--load never given", with, without, true, containerNoImage},
+		{"--load always given", without, with, false, containerNoOption},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			if n := strings.Count(string(source), m.old); n != 1 {
+				t.Fatalf("the Makefile holds %q %d times, want once", m.old, n)
+			}
+			target := containerRun{make: gnu, root: root, makefile: strings.Replace(string(source), m.old, m.broken, 1), buildx: m.buildx}
+			if err := checkContainerCI(t, target); err == nil || !strings.Contains(err.Error(), m.says) {
+				t.Errorf("buildx %t: %v, want %q", target.buildx, err, m.says)
+			}
+			target.buildx = !m.buildx
+			if err := checkContainerCI(t, target); err != nil {
+				t.Errorf("buildx %t: %v", target.buildx, err)
 			}
 		})
 	}
@@ -158,6 +202,63 @@ type containerRun struct {
 	path           string   // the PATH of the caller, for containerTools; empty for the one of this process
 	disabled       bool     // the docker of the test cannot run
 	behind         string   // one directory that comes behind the stand-ins, or empty
+	buildx         bool     // the docker of the test builds with buildx: see containerDocker
+}
+
+// What the docker of the test says when it has no image to run, and when it does not
+// know --load.
+const (
+	containerNoImage  = "Unable to find image"
+	containerNoOption = "unknown flag: --load"
+)
+
+// containerDocker is a docker that builds nothing, and writes down what it is asked to
+// run. With buildx its builder keeps the image to itself unless the build has --load,
+// and then `docker run` does not find it. Without buildx the image is always there, and
+// --load is an option that the build does not know. The help of each is as the real one
+// prints it, cut down to a few options.
+func containerDocker(image string, buildx bool) string {
+	has, help := "", `Usage:  docker build [OPTIONS] PATH | URL | -
+
+Build an image from a Dockerfile
+
+Options:
+      --build-arg list          Set build-time variables
+      --iidfile string          Write the image ID to the file
+      --label list              Set metadata for an image`
+	if buildx {
+		has, help = "yes", `Usage:  docker buildx build [OPTIONS] PATH | URL | -
+
+Start a build
+
+Options:
+      --build-arg stringArray         Set build-time variables
+      --iidfile string                Write the image ID to a file
+      --label stringArray             Set metadata for an image
+      --load                          Shorthand for "--output=type=docker"`
+	}
+	return `#!/bin/sh
+image='` + image + `' buildx='` + has + `' help='` + help + `'
+case "$1" in
+run)
+	if ! [ -e "$ASKED.image" ]; then echo "` + containerNoImage + ` '$image' locally" >&2; exit 125; fi
+	printf '%s\n' "$@" > "$ASKED" ;;
+build)
+	load= file=
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--help) printf '%s\n' "$help"; exit 0 ;;
+		--iidfile) file=$2 ;;
+		--load)
+			if [ -z "$buildx" ]; then echo '` + containerNoOption + `' >&2; exit 125; fi
+			load=yes ;;
+		esac
+		shift
+	done
+	if [ -z "$buildx" ] || [ -n "$load" ]; then : > "$ASKED.image"; fi
+	if [ -n "$file" ]; then printf '%s' "$image" > "$file"; fi ;;
+esac
+`
 }
 
 // containerByPath returns the first line that names a program by its path: of the recipe
@@ -268,16 +369,7 @@ func checkContainerCI(t *testing.T, run containerRun) error {
 	if err := os.WriteFile(file, []byte(run.makefile), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ciProgram(t, filepath.Join(bin, "docker"), `#!/bin/sh
-case "$1" in
-run) printf '%s\n' "$@" > "$ASKED" ;;
-build)
-	while [ "$#" -gt 0 ]; do
-		if [ "$1" = --iidfile ]; then printf '%s' '`+image+`' > "$2"; fi
-		shift
-	done ;;
-esac
-`)
+	ciProgram(t, filepath.Join(bin, "docker"), containerDocker(image, run.buildx))
 	ciProgram(t, filepath.Join(bin, "go"), "#!/bin/sh\necho /gomod\n") // the module cache
 	if run.disabled {
 		if err := os.Chmod(filepath.Join(bin, "docker"), 0o600); err != nil {
