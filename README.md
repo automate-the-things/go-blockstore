@@ -481,17 +481,22 @@ separate nodes, are what separate tenants here.
 
 `go test ./...` runs the whole suite against fakes — no root, no LVM, no block
 devices. On a Unix host the tests in `internal/guards` also run shell steps of
-`.github/workflows/ci.yml`: they need `bash`, `git`, `jq` and a UTF-8 locale such
-as `C.UTF-8`, beside `go` and the host's own `awk`, `cat`, `cut`, `env`, `find`,
-`grep`, `mkdir`, `mkfifo`, `mktemp`, `od`, `rm`, `sed`, `sh`, `sleep`, `tr` and `wc`.
+`.github/workflows/ci.yml`. Beside `go` and a UTF-8 locale such as `C.UTF-8` they
+need these programs, of which the second line is the host's own:
+
+<!-- The tests in internal/guards read the names in this block. -->
+```text
+bash git jq
+awk cat cut env find grep mkdir mkfifo mktemp od rm sed sh sleep tr wc
+```
+
 They fail where one is missing. They call `locale` where there is one, to find a
-UTF-8 locale of another name. The tests of `make test-container` need GNU make, as `gmake` or `make`, and
-check nothing without it. With a `git` before 2.38 the tests check less, with one
-before 2.35.2 or 2.31 less again, and also with a `bash` before 4.1, a `git`
-without its HTTP server or a host without `setsid`.
-In CI each of these is a failure, and so is a Linux host without
-`/proc/self/mountinfo`. Other systems have no such file, and the tests use a
-prepared one there.
+UTF-8 locale of another name. The tests of `make test-container` need GNU make, as
+`gmake` or `make`, and check nothing without it. With a `git` before 2.38 the tests
+check less, with one before 2.35.2 or 2.31 less again, and also with a `bash` before
+4.1, a `git` without its HTTP server or a host without `setsid`. In CI each of these
+is a failure, and so is a Linux host without `/proc/self/mountinfo`. Other systems
+have no such file, and the tests use a prepared one there.
 
 The tests that drive real LVM, LUKS and filesystems are selected by a build tag
 rather than skipped at run time, so a suite that cannot run fails instead of

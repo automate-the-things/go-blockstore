@@ -2911,14 +2911,12 @@ func ciPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, list, _ := strings.Cut(string(readme), "ci.yml`: they need ")
-	list, _, found := strings.Cut(list, "They fail where one is")
-	if !found {
-		t.Fatal("README.md does not say which programs the tests need")
+	names, err := ciNeeds(string(readme))
+	if err != nil {
+		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	for _, name := range regexp.MustCompile("`[a-z]+`").FindAllString(list, -1) {
-		name = strings.Trim(name, "`")
+	for _, name := range names {
 		file, err := exec.LookPath(name)
 		if err != nil {
 			t.Fatalf("README.md says that the tests need %s: %v", name, err)
@@ -2934,6 +2932,90 @@ func ciPath(t *testing.T) string {
 		}
 	}
 	return dir
+}
+
+// ciNeedsMark is the line of README.md, which its page does not show, before the block of
+// the programs that the tests need.
+const ciNeedsMark = "<!-- The tests in internal/guards read the names in this block. -->"
+
+// ciNeeds reads the programs that the tests need out of the text of README.md: the words
+// in the fenced block after ciNeedsMark, each of them once.
+func ciNeeds(readme string) ([]string, error) {
+	lines := strings.Split(strings.ReplaceAll(readme, "\r\n", "\n"), "\n")
+	mark := slices.Index(lines, ciNeedsMark)
+	if mark < 0 {
+		return nil, fmt.Errorf("README.md has no line %q, so it does not say which programs the tests need", ciNeedsMark)
+	}
+	lines = lines[mark+1:]
+	if slices.Contains(lines, ciNeedsMark) {
+		return nil, fmt.Errorf("README.md has more than one line %q", ciNeedsMark)
+	}
+	const fence = "```"
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], fence) {
+		return nil, fmt.Errorf("README.md has no block directly after the line %q", ciNeedsMark)
+	}
+	end := slices.Index(lines[1:], fence)
+	if end < 0 {
+		return nil, fmt.Errorf("the block after the line %q of README.md has no end", ciNeedsMark)
+	}
+	var names []string
+	for _, name := range strings.Fields(strings.Join(lines[1:1+end], "\n")) {
+		if !regexp.MustCompile(`^[a-z]+$`).MatchString(name) {
+			return nil, fmt.Errorf("the block after the line %q of README.md has %q, which is no name of a program", ciNeedsMark, name)
+		}
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("the block after the line %q of README.md names no program", ciNeedsMark)
+	}
+	return names, nil
+}
+
+// TestCINeeds holds ciNeeds to the block alone: the prose around it is free.
+func TestCINeeds(t *testing.T) {
+	t.Parallel()
+	const (
+		prose = "They need `bash` and\n`git`:\n\n"
+		block = ciNeedsMark + "\n```text\nbash git\njq\n```\n"
+		after = "\nThey fail where one is missing, and call `locale`.\n\n```\nsudo make\n```\n"
+	)
+	for name, c := range map[string]struct {
+		readme, fails string // fails is empty for a text that has the three names
+	}{
+		"the block":                   {readme: prose + block + after},
+		"the prose reflowed":          {readme: "They need\n`bash` and `git`:\n" + block + "They fail\nwhere one is missing.\n"},
+		"no prose":                    {readme: block},
+		"a name twice":                {readme: prose + strings.Replace(block, "jq", "bash jq git", 1) + after},
+		"lines that end as elsewhere": {readme: strings.ReplaceAll(prose+block+after, "\n", "\r\n")},
+		"no marker":                   {readme: prose + strings.TrimPrefix(block, ciNeedsMark+"\n") + after, fails: "has no line"},
+		"two markers":                 {readme: block + after + block, fails: "more than one line"},
+		"an empty block":              {readme: prose + ciNeedsMark + "\n```text\n\n```\n" + after, fails: "names no program"},
+		"no block after the marker":   {readme: prose + ciNeedsMark + "\n" + after, fails: "no block"},
+		"a block without an end":      {readme: prose + ciNeedsMark + "\n```text\nbash git\njq\n", fails: "no end"},
+		"a word that is no name":      {readme: prose + strings.Replace(block, "jq", "../jq", 1) + after, fails: `"../jq"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			names, err := ciNeeds(c.readme)
+			switch {
+			case c.fails != "":
+				if err == nil || !strings.Contains(err.Error(), c.fails) {
+					t.Errorf("%q, %v, want an error with %q", names, err, c.fails)
+				}
+			case err != nil || !slices.Equal(names, []string{"bash", "git", "jq"}):
+				t.Errorf("%q, %v, want bash, git and jq", names, err)
+			}
+		})
+	}
+	readme, err := os.ReadFile(filepath.Join(repoRoot(t), "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ciNeeds(string(readme)); err != nil {
+		t.Error(err)
+	}
 }
 
 // ciUTF8 is a UTF-8 locale that bash takes on this host without a warning. The
