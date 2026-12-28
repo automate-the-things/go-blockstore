@@ -429,6 +429,52 @@ func TestAMappingWithoutAUUIDIsNotAdopted(t *testing.T) {
 	}
 }
 
+// A mapping under the volume's name over the volume's device that is not a
+// LUKS2 mapping of the volume's own header is somebody else's: an unlock does
+// not hand it out as the decrypted device and a detach does not remove it.
+func TestAMappingOfAnotherHeaderIsNotAdopted(t *testing.T) {
+	calls := map[string]func(*Provider) error{
+		"Attach": func(p *Provider) error {
+			_, err := p.Attach(context.Background(), "data", "node-a")
+			return err
+		},
+		"Detach": func(p *Provider) error { return p.Detach(context.Background(), "data", "node-a") },
+	}
+	mappings := map[string]struct {
+		uuid       string
+		unreadable bool
+		expect     string
+	}{
+		"a linear mapping":             {uuid: "LVM-0000000000000000000000000000000000000000000000000000000000000000", expect: "left as it is"},
+		"a mapping of another header":  {uuid: "CRYPT-LUKS2-11111111111111111111111111111111-bs-vg0_data", expect: "left as it is"},
+		"made under another name":      {uuid: "CRYPT-LUKS2-00000000000000000000000000000000-bs-vg0_other", expect: "left as it is"},
+		"a header that cannot be read": {unreadable: true, expect: "is not known"},
+	}
+	for name, call := range calls {
+		for mapping, tc := range mappings {
+			t.Run(name+"/"+mapping, func(t *testing.T) {
+				runner := newFakeRunner().
+					withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+					withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS}).
+					withOpenMappings("bs-vg0_data")
+				if tc.unreadable {
+					runner.withHeaderUUIDFailure("/dev/vg0/data")
+				} else {
+					runner.withMappingUUID("bs-vg0_data", tc.uuid)
+				}
+
+				err := call(newTestProvider(t, runner, withKey))
+				if err == nil || !strings.Contains(err.Error(), "bs-vg0_data") || !strings.Contains(err.Error(), tc.expect) {
+					t.Errorf("%s = %v, want an error that names the mapping bs-vg0_data and says it %s", name, err, tc.expect)
+				}
+				assertNothingClosed(t, runner)
+				assertNoLine(t, runner, "luks open /dev/vg0/data bs-vg0_data")
+				assertNoLine(t, runner, "lvchange --activate n --yes vg0/data")
+			})
+		}
+	}
+}
+
 // TestAnAdoptedMappingIsClosedByDetach: what Attach adopts, Detach can close.
 func TestAnAdoptedMappingIsClosedByDetach(t *testing.T) {
 	runner := newFakeRunner().
