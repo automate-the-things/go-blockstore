@@ -380,6 +380,11 @@ GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
 # are mounted read-only. The build reads its Dockerfile from stdin, so nothing
 # of the checkout is sent to it.
 #
+# The tests run with CI=true, whatever the caller has: `docker run` passes no
+# variable of its caller by itself. Some tests in internal/guards need a tool, or
+# a newer one, for the full check. In CI they fail without it. Anywhere else they
+# only log that and check less, so this target would pass with checks left out.
+#
 # The tests run in the image that this very build made: it writes the ID of the
 # image to a file, and `docker run` takes that ID. The image has no tag, because
 # another checkout with the same Go version would build to the same one, and could
@@ -402,7 +407,7 @@ test-container:
 	echo "$(CYAN)$(BOLD)→ Running the unit suite in $${image:?}...$(RESET)"; \
 	docker run --rm \
 		-v "$(CURDIR):/src:ro" -v "$$(go env GOMODCACHE):/gomod:ro" \
-		-w /src --user 0 \
+		-w /src --user 0 -e CI=true \
 		-e GOFLAGS=-mod=mod -e GOPATH=/tmp/gopath -e GOMODCACHE=/gomod \
 		-e GOPROXY=off -e GOCACHE=/tmp/gocache \
 		"$$image" go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
