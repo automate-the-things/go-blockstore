@@ -67,6 +67,10 @@ func (Native) DataOffset(context.Context, string) (int64, error) {
 	return 0, unsupported("header read")
 }
 
+func (Native) HeaderUUID(context.Context, string) (string, error) {
+	return "", unsupported("header read")
+}
+
 func (Native) Mapping(context.Context, string) (MappingInfo, bool, error) {
 	return MappingInfo{}, false, unsupported("mapping lookup")
 }

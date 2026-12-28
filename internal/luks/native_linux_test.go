@@ -2569,6 +2569,7 @@ func TestNativeOperationsHonorACancelledContext(t *testing.T) {
 		"Close":      func() error { return backend.Close(ctx, "bs-vg0_data") },
 		"TestKey":    func() error { return backend.TestKey(ctx, device, luksTestPassphrase(t)) },
 		"DataOffset": func() error { _, err := backend.DataOffset(ctx, device); return err },
+		"HeaderUUID": func() error { _, err := backend.HeaderUUID(ctx, device); return err },
 		"Mapping":    func() error { _, _, err := backend.Mapping(ctx, "bs-vg0_data"); return err },
 		"Identity":   func() error { _, err := backend.Identity(ctx, device); return err },
 	}

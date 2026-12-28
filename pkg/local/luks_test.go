@@ -354,7 +354,7 @@ func TestLUKSIsOpenRefusesAForeignMapping(t *testing.T) {
 // /dev/mapper/<vg>-<lv>, which is a different string from the /dev/<vg>/<lv>
 // this provider opened, and the same device.
 func TestLUKSIsOpenAcceptsOurOwnMapping(t *testing.T) {
-	runner := newFakeRunner().withOpenMappings("bs-vg0_data")
+	runner := newFakeRunner().withOpenMappings("bs-vg0_data").withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
 	p := newTestProvider(t, runner, withKey)
 
 	open, err := p.luksIsOpen(context.Background(), "data")
