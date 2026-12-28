@@ -179,8 +179,8 @@ var custodyBuildConfigs = []struct {
 //     function value, another enclave and a method value are findings there too, and
 //     so is any other use of the callback or the receiver in the method's body. The
 //     forward must also be evaluated in the method's own body, outside any function
-//     literal, with its result kept: on the right of an assignment or a definition, or
-//     returned. Nothing calls lentKey's own WithBytes
+//     literal, and a borrow that fails must make the method fail: its result is returned,
+//     or assigned to a local variable that every return it can then reach returns. Nothing calls lentKey's own WithBytes
 //     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
@@ -956,7 +956,7 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 			return []Finding{{
 				File: rel, Line: p.line(sel.Sel.Pos()),
 				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s), "+
-					"in its own body and outside any function literal, keeping the result: assigned, defined or returned. "+
+					"in its own body and outside any function literal, and it must return an error on every path after a borrow that failed. "+
 					"This borrow hands the bytes to another function, through another value or from another enclave, or the method uses its callback or its receiver elsewhere, where either can be changed or handed on, "+
 					"or the borrow can outlive the method or lose its error.",
 					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
@@ -988,8 +988,8 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.Call
 
 // forwards reports whether call, the call of the borrow sel in the method p.decl, passes
 // that method's own function parameter to the WithBytes of the ByteAccess its receiver
-// embeds, the method uses that parameter and its receiver nowhere else, and it keeps the
-// call's result in its own body (resultUsed).
+// embeds, the method uses that parameter and its receiver nowhere else, and it returns an
+// error whenever the call does (resultReturned).
 func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
 	decl := p.decl
 	if call == nil || len(call.Args) != 1 || decl == nil || decl.Recv == nil ||
@@ -1024,7 +1024,7 @@ func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool
 			isParam = isParam || param != nil && p.info.Defs[name] == param
 		}
 	}
-	return isParam && resultUsed(decl.Body, call) && p.usedOnlyBy(decl.Body, recv, arg)
+	return isParam && p.resultReturned(decl, call) && p.usedOnlyBy(decl.Body, recv, arg)
 }
 
 // usedOnlyBy reports whether body uses what the identifiers in call refer to, the receiver
@@ -1048,37 +1048,199 @@ func (p custodyPackage) usedOnlyBy(body ast.Node, call ...*ast.Ident) bool {
 	return only
 }
 
-// resultUsed reports whether call is evaluated in body itself, outside every function
-// literal, as the whole of an operand whose value is kept: the right side of an
-// assignment or a definition to a name other than _, or a result of a return. Only then
-// has the borrow ended when the method goes on, and its error reaches somebody. A call
-// run by go or deferred, one in a function literal, and one whose result is dropped, given
-// to _ or passed on, are none of these.
-func resultUsed(body ast.Node, call *ast.CallExpr) bool {
+// resultReturned reports whether the method decl returns an error whenever call, its
+// borrow, does. The borrow is either a result of a return itself, or the method assigns it
+// to a variable of its own, in a statement of its body or of an if there, and every return
+// that a failed borrow can reach after that returns the variable, or the address of
+// something, which is never nil (failurePaths). A borrow run by go or deferred, one in a
+// function literal, and one whose result is dropped, given to _, passed on, or assigned and
+// not returned, are none of these.
+//
+// A function literal that uses the variable or a named result, and an address of either,
+// could change what is returned, so they are refused with it.
+func (p custodyPackage) resultReturned(decl *ast.FuncDecl, call *ast.CallExpr) bool {
 	is := func(expr ast.Expr) bool { return ast.Unparen(expr) == call }
-	kept := func(name ast.Expr) bool {
-		id, ok := name.(*ast.Ident)
-		return !ok || id.Name != "_"
+	results := map[types.Object]bool{}
+	for _, field := range decl.Type.Results.List {
+		for _, name := range field.Names {
+			results[p.info.Defs[name]] = true
+		}
 	}
-	used := false
+
+	direct := false
+	ast.Inspect(decl.Body, func(node ast.Node) bool {
+		if _, literal := node.(*ast.FuncLit); literal {
+			return false
+		}
+		if ret, ok := node.(*ast.ReturnStmt); ok {
+			direct = direct || slices.ContainsFunc(ret.Results, is)
+		}
+		return !direct
+	})
+	if direct {
+		return !p.changedElsewhere(decl.Body, results)
+	}
+
+	for i, stmt := range decl.Body.List {
+		rest := decl.Body.List[i+1:]
+		if branch, ok := stmt.(*ast.IfStmt); ok && branch.Init != nil {
+			stmt = branch.Init
+			rest = append([]ast.Stmt{&ast.IfStmt{Cond: branch.Cond, Body: branch.Body, Else: branch.Else}}, rest...)
+		}
+		held := p.assignedFrom(stmt, is)
+		if held == nil {
+			continue
+		}
+		if held.Pos() < decl.Pos() || held.Pos() >= decl.End() {
+			return false // a variable of the package, which anybody can change
+		}
+		results[held] = true
+		if p.changedElsewhere(decl.Body, results) {
+			return false
+		}
+		returned, falls := p.failurePaths(rest, held)
+		return returned && !falls
+	}
+	return false
+}
+
+// assignedFrom returns the variable that stmt, an assignment or a definition, gives the
+// expression is picks, or nil if it gives it to none.
+func (p custodyPackage) assignedFrom(stmt ast.Stmt, is func(ast.Expr) bool) types.Object {
+	var names, values []ast.Expr
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		names, values = s.Lhs, s.Rhs
+	case *ast.DeclStmt:
+		decl, ok := s.Decl.(*ast.GenDecl)
+		if !ok {
+			return nil
+		}
+		for _, spec := range decl.Specs {
+			if value, ok := spec.(*ast.ValueSpec); ok && slices.ContainsFunc(value.Values, is) {
+				for _, name := range value.Names {
+					names = append(names, name)
+				}
+				values = value.Values
+			}
+		}
+	}
+	i := slices.IndexFunc(values, is)
+	if i < 0 || len(names) != len(values) {
+		return nil
+	}
+	return p.variable(names[i])
+}
+
+// variable returns the variable that expr names, or nil if it is no plain name of one.
+func (p custodyPackage) variable(expr ast.Expr) types.Object {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	if v, ok := p.info.ObjectOf(id).(*types.Var); ok {
+		return v
+	}
+	return nil
+}
+
+// changedElsewhere reports whether body uses one of vars in a function literal or takes
+// its address, after which a change to it need not be a statement of body.
+func (p custodyPackage) changedElsewhere(body ast.Node, vars map[types.Object]bool) bool {
+	found := false
 	ast.Inspect(body, func(node ast.Node) bool {
 		switch n := node.(type) {
 		case *ast.FuncLit:
-			return false
-		case *ast.AssignStmt:
-			for i, rhs := range n.Rhs {
-				used = used || is(rhs) && len(n.Lhs) == len(n.Rhs) && kept(n.Lhs[i])
+			ast.Inspect(n, func(inner ast.Node) bool {
+				id, ok := inner.(*ast.Ident)
+				found = found || ok && vars[p.info.Uses[id]]
+				return !found
+			})
+		case *ast.UnaryExpr:
+			if v := p.variable(n.X); n.Op == token.AND && v != nil {
+				found = found || vars[v]
 			}
-		case *ast.ValueSpec:
-			for i, value := range n.Values {
-				used = used || is(value) && len(n.Names) == len(n.Values) && kept(n.Names[i])
-			}
-		case *ast.ReturnStmt:
-			used = used || slices.ContainsFunc(n.Results, is)
 		}
-		return !used
+		return !found
 	})
-	return used
+	return found
+}
+
+// failurePaths follows stmts while held is an error. returned reports that every return
+// they reach returns held or an address, and falls that control can leave their end. An if
+// that compares held with nil is followed only where held is not nil, and any other on both
+// sides. A statement that can branch in another way, and one that assigns to held, count as
+// a path on which the error is lost.
+func (p custodyPackage) failurePaths(stmts []ast.Stmt, held types.Object) (returned, falls bool) {
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *ast.ReturnStmt:
+			return p.returnsFailure(s, held), false
+		case *ast.AssignStmt:
+			if slices.ContainsFunc(s.Lhs, func(expr ast.Expr) bool { return p.variable(expr) == held }) {
+				return false, false
+			}
+		case *ast.BlockStmt:
+			if returned, falls := p.failurePaths(s.List, held); !returned || !falls {
+				return returned, falls
+			}
+		case *ast.IfStmt:
+			if returned, falls := p.failureBranches(s, held); !returned || !falls {
+				return returned, falls
+			}
+		case *ast.DeclStmt, *ast.ExprStmt, *ast.IncDecStmt, *ast.DeferStmt, *ast.EmptyStmt:
+		default:
+			return false, false
+		}
+	}
+	return true, true
+}
+
+// failureBranches is failurePaths for an if.
+func (p custodyPackage) failureBranches(branch *ast.IfStmt, held types.Object) (returned, falls bool) {
+	if branch.Init != nil {
+		if returned, _ := p.failurePaths([]ast.Stmt{branch.Init}, held); !returned {
+			return false, false
+		}
+	}
+	var otherwise []ast.Stmt
+	if branch.Else != nil {
+		otherwise = []ast.Stmt{branch.Else}
+	}
+	switch p.comparedWithNil(branch.Cond, held) {
+	case token.NEQ:
+		return p.failurePaths(branch.Body.List, held)
+	case token.EQL:
+		return p.failurePaths(otherwise, held)
+	}
+	returned, falls = p.failurePaths(branch.Body.List, held)
+	elseReturned, elseFalls := p.failurePaths(otherwise, held)
+	return returned && elseReturned, falls || elseFalls
+}
+
+// comparedWithNil returns the operator with which cond compares held to nil, and
+// token.ILLEGAL if cond is anything else.
+func (p custodyPackage) comparedWithNil(cond ast.Expr, held types.Object) token.Token {
+	compare, ok := ast.Unparen(cond).(*ast.BinaryExpr)
+	if !ok || compare.Op != token.EQL && compare.Op != token.NEQ {
+		return token.ILLEGAL
+	}
+	isNil := func(expr ast.Expr) bool { return p.info.Types[expr].IsNil() }
+	if p.variable(compare.X) == held && isNil(compare.Y) || p.variable(compare.Y) == held && isNil(compare.X) {
+		return compare.Op
+	}
+	return token.ILLEGAL
+}
+
+// returnsFailure reports whether ret returns held, or as its only result the address of
+// something, which an error interface holds as an error and never as nil.
+func (p custodyPackage) returnsFailure(ret *ast.ReturnStmt, held types.Object) bool {
+	if len(ret.Results) == 1 {
+		if address, ok := ast.Unparen(ret.Results[0]).(*ast.UnaryExpr); ok && address.Op == token.AND {
+			return true
+		}
+	}
+	return slices.ContainsFunc(ret.Results, func(expr ast.Expr) bool { return p.variable(expr) == held })
 }
 
 // genDecl applies rule 4 to exported interface methods and func types.

@@ -2,8 +2,8 @@
 // in the forwarding window, but it does more than forward: it passes a callback of its
 // own, forwards from a receiver it has changed or let change (by an assignment, through
 // an address, by a method on a pointer of the receiver or of a field), or forwards in a
-// way whose result is not used in its own body: run by go, deferred, in a function
-// literal, or dropped. The scan reads one declaration for each configuration, so these
+// way that loses its error: run by go, deferred, in a function literal, dropped, or
+// assigned and then discarded. The scan reads one declaration for each configuration, so these
 // share this body, and each forwards from a branch of its own.
 
 package luks
@@ -50,6 +50,12 @@ func (k lentKey) WithBytes(fn func([]byte) error) error {
 	case 10:
 		k.ByteAccess.WithBytes(fn) // its result dropped
 		return nil
+	case 11:
+		return k.ByteAccess.WithBytes(func(b []byte) error { return fn(b) })
 	}
-	return k.ByteAccess.WithBytes(func(b []byte) error { return fn(b) })
+	err := k.ByteAccess.WithBytes(fn) // its error assigned, looked at and discarded
+	if err != nil {
+		return nil
+	}
+	return err
 }

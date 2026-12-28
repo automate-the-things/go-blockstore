@@ -112,6 +112,7 @@ var plantedViolations = map[string][]Finding{
 		{File: "internal/luks/lentkey_linux.go", Line: 49},  // in a function literal called at once
 		{File: "internal/luks/lentkey_linux.go", Line: 51},  // its result dropped
 		{File: "internal/luks/lentkey_linux.go", Line: 54},  // a callback of its own
+		{File: "internal/luks/lentkey_linux.go", Line: 56},  // its error, assigned and then discarded
 		{File: "internal/luks/lentkey_windows.go", Line: 9}, // its parameter, assigned to first
 		// Rule 2: each key-taking Backend method, called from outside internal/luks.
 		{File: "pkg/other/custody_fixture.go", Line: 33}, // b.Format
@@ -248,7 +249,11 @@ func keep(lentKey) {}
 
 func wrap(err error) error { return err }
 
+type failure struct{ error }
+
 var (
+	last    error
+	slots   []slot
 	other   enclave.ByteAccess
 	discard = func([]byte) error { return nil }
 )
@@ -259,33 +264,84 @@ func (k lentKey) WithBytes(fn func([]byte) error) error {
 		body    string
 		finding bool
 	}{
-		"the callback, unchanged":       {"\treturn k.ByteAccess.WithBytes(fn)\n", false},
-		"its result looked at":          {"\terr := k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
-		"a closure":                     {"\treturn k.ByteAccess.WithBytes(func(b []byte) error { return fn(b) })\n", true},
-		"another function value":        {"\treturn k.ByteAccess.WithBytes(discard)\n", true},
-		"the parameter, assigned first": {"\tfn = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the parameter, assigned later": {"\tdefer func() { fn = discard }()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the parameter, by its address": {"\tp := &fn\n\t*p = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"another enclave":               {"\treturn other.WithBytes(fn)\n", true},
-		"a method value":                {"\tborrow := k.ByteAccess.WithBytes\n\treturn borrow(fn)\n", true},
-		"the receiver, assigned first":  {"\tk = lentKey{ByteAccess: other}\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the field, assigned first":     {"\tk.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the receiver, by its address":  {"\tp := &k\n\tp.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the field, by its address":     {"\tp := &k.ByteAccess\n\t*p = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"a method on its pointer":       {"\tk.swap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the same, as a method value":   {"\tswap := k.swap\n\tswap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the same, on a field":          {"\tk.slot.clear()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"the receiver, passed on":       {"\tkeep(k)\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
-		"its result defined":            {"\tvar err = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
-		"its result assigned":           {"\tvar err error\n\terr = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
-		"its result looked at in an if": {"\tif err := k.ByteAccess.WithBytes(fn); err != nil {\n\t\treturn err\n\t}\n\treturn nil\n", false},
-		"run by go":                     {"\tgo k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
-		"deferred":                      {"\tdefer k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
-		"in a literal run by go":        {"\tgo func() error { return k.ByteAccess.WithBytes(fn) }()\n\treturn nil\n", true},
-		"in a literal called at once":   {"\treturn func() error { return k.ByteAccess.WithBytes(fn) }()\n", true},
-		"its result dropped":            {"\tk.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
-		"its result given to the blank": {"\t_ = k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
-		"its result passed on":          {"\treturn wrap(k.ByteAccess.WithBytes(fn))\n", true},
+		"the callback, unchanged":        {"\treturn k.ByteAccess.WithBytes(fn)\n", false},
+		"its result looked at":           {"\terr := k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"a closure":                      {"\treturn k.ByteAccess.WithBytes(func(b []byte) error { return fn(b) })\n", true},
+		"another function value":         {"\treturn k.ByteAccess.WithBytes(discard)\n", true},
+		"the parameter, assigned first":  {"\tfn = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the parameter, assigned later":  {"\tdefer func() { fn = discard }()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the parameter, by its address":  {"\tp := &fn\n\t*p = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"another enclave":                {"\treturn other.WithBytes(fn)\n", true},
+		"a method value":                 {"\tborrow := k.ByteAccess.WithBytes\n\treturn borrow(fn)\n", true},
+		"the receiver, assigned first":   {"\tk = lentKey{ByteAccess: other}\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the field, assigned first":      {"\tk.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, by its address":   {"\tp := &k\n\tp.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the field, by its address":      {"\tp := &k.ByteAccess\n\t*p = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"a method on its pointer":        {"\tk.swap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the same, as a method value":    {"\tswap := k.swap\n\tswap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the same, on a field":           {"\tk.slot.clear()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, passed on":        {"\tkeep(k)\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"its result defined":             {"\tvar err = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"its result assigned":            {"\tvar err error\n\terr = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"its result looked at in an if":  {"\tif err := k.ByteAccess.WithBytes(fn); err != nil {\n\t\treturn err\n\t}\n\treturn nil\n", false},
+		"run by go":                      {"\tgo k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"deferred":                       {"\tdefer k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"in a literal run by go":         {"\tgo func() error { return k.ByteAccess.WithBytes(fn) }()\n\treturn nil\n", true},
+		"in a literal called at once":    {"\treturn func() error { return k.ByteAccess.WithBytes(fn) }()\n", true},
+		"its result dropped":             {"\tk.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"its result given to the blank":  {"\t_ = k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"its error discarded":            {"\terr := k.ByteAccess.WithBytes(fn)\n\t_ = err\n\treturn nil\n", true},
+		"its error discarded in an if":   {"\tif err := k.ByteAccess.WithBytes(fn); err != nil {\n\t\treturn nil\n\t}\n\treturn nil\n", true},
+		"its error lost after an if":     {"\tif err := k.ByteAccess.WithBytes(fn); err != nil {\n\t\tkeep(lentKey{})\n\t}\n\treturn nil\n", true},
+		"its error lost on one path":     {"\terr := k.ByteAccess.WithBytes(fn)\n\tif len(slots) > 0 {\n\t\treturn nil\n\t}\n\treturn err\n", true},
+		"its error lost in an else":      {"\terr := k.ByteAccess.WithBytes(fn)\n\tif err == nil {\n\t\treturn nil\n\t} else {\n\t\treturn nil\n\t}\n", true},
+		"its error lost in a switch":     {"\terr := k.ByteAccess.WithBytes(fn)\n\tswitch {\n\tcase err != nil:\n\t\treturn nil\n\t}\n\treturn err\n", true},
+		"its error overwritten":          {"\terr := k.ByteAccess.WithBytes(fn)\n\terr = nil\n\treturn err\n", true},
+		"its error, by its address":      {"\terr := k.ByteAccess.WithBytes(fn)\n\tp := &err\n\t*p = nil\n\treturn err\n", true},
+		"its error, in a literal":        {"\terr := k.ByteAccess.WithBytes(fn)\n\tfunc() { err = nil }()\n\treturn err\n", true},
+		"its error replaced by a call":   {"\terr := k.ByteAccess.WithBytes(fn)\n\treturn wrap(err)\n", true},
+		"its error given to the package": {"\tlast = k.ByteAccess.WithBytes(fn)\n\treturn last\n", true},
+		"another error of the same name": {"\terr := k.ByteAccess.WithBytes(fn)\n\t_ = err\n\t{\n\t\tvar err error\n\t\treturn err\n\t}\n", true},
+		"its error returned if not nil":  {"\terr := k.ByteAccess.WithBytes(fn)\n\tif nil == err {\n\t\treturn nil\n\t}\n\treturn err\n", false},
+		"its error returned in a copy":   {"\terr := k.ByteAccess.WithBytes(fn)\n\tif err != nil {\n\t\treturn &failure{err}\n\t}\n\treturn nil\n", false},
+		"its result passed on":           {"\treturn wrap(k.ByteAccess.WithBytes(fn))\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTree(t, root, map[string]string{
+				"internal/luks/key.go":  anchorOnly,
+				"internal/luks/lent.go": head + tc.body + "}\n",
+			})
+			result, err := KeyMaterialCustody().Scan(root)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := len(result.Findings) > 0; got != tc.finding {
+				t.Errorf("findings %v, want some: %v", result.Findings, tc.finding)
+			}
+		})
+	}
+}
+
+// TestCustodyForwardingWindowKeepsANamedResult covers a method whose deferred function
+// changes the error it is returning.
+func TestCustodyForwardingWindowKeepsANamedResult(t *testing.T) {
+	const head = `package luks
+
+import "github.com/jeremyhahn/go-enclave"
+
+type lentKey struct{ enclave.ByteAccess }
+
+func (k lentKey) WithBytes(fn func([]byte) error) (err error) {
+`
+	for name, tc := range map[string]struct {
+		body    string
+		finding bool
+	}{
+		"returned":                     {"\treturn k.ByteAccess.WithBytes(fn)\n", false},
+		"assigned and returned":        {"\terr = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"returned, then cleared":       {"\tdefer func() { err = nil }()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"held elsewhere, then cleared": {"\tdefer func() { err = nil }()\n\theld := k.ByteAccess.WithBytes(fn)\n\treturn held\n", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
