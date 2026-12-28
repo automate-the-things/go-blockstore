@@ -80,6 +80,7 @@ var ciOwn = regexp.MustCompile("^(?:fi|exit (?:[0-9]+|\"\\$rc\")|echo \"[^\"$`]*
 var (
 	ciPrints = map[string]map[string]string{
 		"lint": {
+			ciFetch:            "git",
 			ciCheckout:         "git",
 			"Guards":           "go",
 			"Check formatting": "gofmt",
@@ -88,17 +89,20 @@ var (
 			"actionlint":       "actionlint",
 		},
 		"build": {
+			ciFetch:                    "git",
 			ciCheckout:                 "git",
 			"Build all packages":       "go",
 			"Build with no build tags": "go",
 		},
 		"security": {
+			ciFetch:                   "git",
 			ciCheckout:                "git",
 			"Run gosec":               "gosec",
 			"Run govulncheck":         "govulncheck",
 			"Verify module integrity": "go",
 		},
 		"test": {
+			ciFetch:                   "git",
 			ciCheckout:                "git",
 			"Run tests with coverage": "go",
 		},
@@ -127,18 +131,51 @@ var (
 	}
 )
 
-// ciCheckout is the step that the four jobs with the files of the commit begin
-// with, and ciCheckoutEnv what it is given. actions/checkout is not in ciActions:
-// it is not silent, for git names a file that it removes or cannot write.
-const ciCheckout = "Check out the commit"
+// ciFetch and ciCheckout are the steps that the four jobs with the files of the commit
+// begin with, and ciCheckoutEnv what they are given: the first has the token and writes
+// no file of the commit, the second writes them and has no token. actions/checkout is
+// not in ciActions: it is not silent, for git names a file that it removes or cannot
+// write.
+const (
+	ciFetch    = "Fetch the commit"
+	ciCheckout = "Check out the commit"
+)
 
-var ciCheckoutEnv = map[string]string{
-	"SERVER":              "${{ github.server_url }}",
-	"REPOSITORY":          "${{ github.repository }}",
-	"COMMIT":              "${{ github.sha }}",
-	"TOKEN":               "${{ github.token }}",
-	"GIT_TERMINAL_PROMPT": "0",
-	"GIT_LFS_SKIP_SMUDGE": "1",
+var ciCheckoutEnv = []map[string]string{
+	{
+		"SERVER":              "${{ github.server_url }}",
+		"REPOSITORY":          "${{ github.repository }}",
+		"COMMIT":              "${{ github.sha }}",
+		"TOKEN":               "${{ github.token }}",
+		"GIT_TERMINAL_PROMPT": "0",
+	},
+	{
+		"COMMIT":              "${{ github.sha }}",
+		"GIT_LFS_SKIP_SMUDGE": "1",
+	},
+}
+
+// ciHookless is how the steps that fetch, read or write a commit call git, and
+// ciPlainGit a call that is not so: git would run the hooks of the host in it.
+const ciHookless = `hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }`
+
+var ciPlainGit = regexp.MustCompile(`(?:^|limited |[(;&|!] ?|(?:until|while|if|then|do|command) )git `)
+
+// checkCIHooks says whether each git command of a step goes without hooks.
+func checkCIHooks(step *ciMap) error {
+	defined := false
+	for _, line := range step.commands() {
+		line = strings.TrimSpace(line)
+		if line == ciHookless {
+			defined = true
+		} else if ciPlainGit.MatchString(line) || strings.Contains(line, "hookless()") {
+			return fmt.Errorf("%s calls git with the hooks of the host: %q", step.path, line)
+		}
+	}
+	if !defined {
+		return fmt.Errorf("%s calls git with the hooks of the host: want the line %q", step.path, ciHookless)
+	}
+	return nil
 }
 
 // ciGuards are the commands that scan the tree, Markdown too, and that prove the
@@ -180,7 +217,8 @@ func TestCIWorkflowStructure(t *testing.T) {
 		reads    = "permissions:\n  contents: read\n"
 		uploads  = "      security-events: write\n"
 		guards   = "      - name: Guards\n"
-		checkout = "name: " + ciCheckout + "\n"
+		checkout = "name: " + ciFetch + "\n"
+		written  = "name: " + ciCheckout + "\n"
 		action   = "      - uses: actions/checkout@v6\n        with:\n          persist-credentials: false\n"
 		fetch    = "name: Fetch the commits\n"
 		classify = "name: Is every changed file documentation?\n"
@@ -268,6 +306,9 @@ func TestCIWorkflowStructure(t *testing.T) {
 
 		{name: "a fetch of another commit", job: "changes", step: fetch, old: commit, changed: "          COMMIT: ${{ github.ref }}\n"},
 		{name: "a fetch from another repository", job: "changes", step: fetch, old: repo, changed: "          REPOSITORY: a/b\n"},
+		{name: "changes fetches with hooks", job: "changes", step: fetch, old: "limited hookless ", changed: "limited git ", says: "with the hooks of the host"},
+		{name: "changes sets HEAD with hooks", job: "changes", step: fetch, old: "hookless update-ref", changed: "git update-ref", says: "with the hooks of the host"},
+		{name: "changes reads the commits with hooks", job: "changes", step: classify, old: "$(hookless merge-base", changed: "$(git merge-base", says: "with the hooks of the host"},
 		{name: "a fetch without the token", job: "changes", step: fetch, old: token},
 		{name: "changes without a limit", job: "changes", old: limit, says: "no timeout-minutes"},
 		{name: "changes with a limit like that of its fetch", job: "changes", old: limit, changed: "    timeout-minutes: 1\n", says: "changes ends after 1 minutes"},
@@ -309,15 +350,19 @@ func TestCIWorkflowStructure(t *testing.T) {
 		const setup = "      - uses: actions/setup-go@v6\n"
 		changes = append(changes,
 			change{name: job + " with actions/checkout again", job: job, old: setup, changed: action + setup, says: "uses actions/checkout: does it print"},
-			change{name: job + " with a checkout of its own", job: job, step: checkout, old: "find ", changed: "find -H ", says: "differs from the first step of lint"},
+			change{name: job + " with a checkout of its own", job: job, step: checkout, old: "find ", changed: "find -H ", says: "differs from the same step of lint"},
+			change{name: job + " with files of its own", job: job, step: written, old: "--detach ", changed: "--force --detach ", says: "differs from the same step of lint"},
+			change{name: job + " writes the files with the token", job: job, step: written, old: commit, changed: commit + token, says: "has the token"},
+			change{name: job + " fetches with hooks", job: job, step: checkout, old: "until hookless ", changed: "until git ", says: "with the hooks of the host"},
+			change{name: job + " writes the files with hooks", job: job, step: written, old: "-c core.hooksPath=/dev/null ", says: "with the hooks of the host"},
 			change{name: job + " with another commit", job: job, step: checkout, old: commit, changed: "          COMMIT: ${{ github.ref }}\n", says: "has the env"},
 			change{name: job + " from another repository", job: job, step: checkout, old: repo, changed: "          REPOSITORY: a/b\n", says: "has the env"},
 			change{name: job + " without the token", job: job, step: checkout, old: token, says: "has the env"},
 			change{name: job + " hands the token to another step", job: job, old: setup, changed: setup + "        env:\n" + token, says: "has the token"},
 			change{name: job + " with a checkout that may fail", job: job, step: checkout, old: checkout, changed: checkout + "        continue-on-error: true\n", says: "continue-on-error"},
 			change{name: job + " with a checkout on some events", job: job, step: checkout, old: checkout, changed: checkout + "        if: github.event_name == 'push'\n", says: "if"},
-			change{name: job + " with a step before the checkout", job: job, old: "      - " + checkout, changed: setup + "      - " + checkout, says: "as the first step"},
-			change{name: job + " with two checkouts", job: job, old: setup, changed: "      - " + checkout + "        run: |\n" + ciStopLines + setup, says: "as the first step"})
+			change{name: job + " with a step before the checkout", job: job, old: "      - " + checkout, changed: setup + "      - " + checkout, says: "as the first steps"},
+			change{name: job + " with two checkouts", job: job, old: setup, changed: "      - " + checkout + "        run: |\n" + ciStopLines + setup, says: "as the first steps"})
 	}
 	for _, step := range []string{"Run gosec", "Run govulncheck"} {
 		where := "name: " + step + "\n"
@@ -427,7 +472,7 @@ func checkCIStructure(source string) error {
 			for _, step := range job.items("steps") {
 				// Only the two steps that fetch from the host need the token.
 				fetches := name == "changes" && step.has("id") && step.scalar("id") == "fetch" ||
-					name != "changes" && step.has("name") && step.scalar("name") == ciCheckout
+					name != "changes" && step.has("name") && step.scalar("name") == ciFetch
 				if step.has("env") && !fetches {
 					env := step.child("env")
 					for _, key := range env.keys {
@@ -453,26 +498,41 @@ func checkCIStructure(source string) error {
 			}
 		}
 
-		// Four jobs begin with the same step, comments included, so that a repair
+		// Four jobs begin with the same two steps, comments included, so that a repair
 		// of one is a repair of all.
-		first := jobs.child("lint").items("steps")[0]
+		begin := []string{ciFetch, ciCheckout}
 		for _, name := range []string{"lint", "build", "security", "test"} {
-			for i, step := range jobs.child(name).items("steps") {
-				if is := step.has("name") && step.scalar("name") == ciCheckout; is != (i == 0) {
-					breakf("%s: want %q as the first step of %s, and only there", step.path, ciCheckout, name)
+			steps := jobs.child(name).items("steps")
+			for i, step := range steps {
+				at := -1
+				if step.has("name") {
+					at = slices.Index(begin, step.scalar("name"))
+				}
+				if at != i && (at >= 0 || i < len(begin)) {
+					breakf("%s: want %q as the first steps of %s, and only there", step.path, begin, name)
 				}
 			}
-			step := jobs.child(name).items("steps")[0]
-			step.allow("name", "env", "run")
-			if step.literal("run") != first.literal("run") {
-				wrongf("%s differs from the first step of lint", step.path)
+			for i, want := range ciCheckoutEnv {
+				step := steps[i]
+				step.allow("name", "env", "run")
+				if step.literal("run") != jobs.child("lint").items("steps")[i].literal("run") {
+					wrongf("%s differs from the same step of lint", step.path)
+				}
+				env := map[string]string{}
+				for _, key := range step.child("env").keys {
+					env[key] = step.child("env").scalar(key)
+				}
+				if !maps.Equal(env, want) {
+					wrongf("%s has the env %v, want %v", step.path, env, want)
+				}
+				if err := checkCIHooks(step); err != nil {
+					wrong = append(wrong, err)
+				}
 			}
-			env := map[string]string{}
-			for _, key := range step.child("env").keys {
-				env[key] = step.child("env").scalar(key)
-			}
-			if !maps.Equal(env, ciCheckoutEnv) {
-				wrongf("%s has the env %v, want %v", step.path, env, ciCheckoutEnv)
+		}
+		for _, step := range jobs.child("changes").items("steps") {
+			if err := checkCIHooks(step); err != nil {
+				wrong = append(wrong, err)
 			}
 		}
 
@@ -492,12 +552,12 @@ func checkCIStructure(source string) error {
 				scans = append(scans, i)
 			}
 		}
-		if !slices.Equal(scans, []int{2}) || !steps[1].uses("actions/setup-go") {
+		if !slices.Equal(scans, []int{3}) || !steps[2].uses("actions/setup-go") {
 			breakf("lint calls the scanners in the steps %v, want one, right after the checkout and setup-go", scans)
 		}
-		steps[2].allow("name", "run")
-		if got := steps[2].commands(); !slices.Equal(got, ciGuards) {
-			wrongf("%s runs %q, want %q", steps[2].path, got, ciGuards)
+		steps[3].allow("name", "run")
+		if got := steps[3].commands(); !slices.Equal(got, ciGuards) {
+			wrongf("%s runs %q, want %q", steps[3].path, got, ciGuards)
 		}
 
 		// The branch rules require the check by this name.
