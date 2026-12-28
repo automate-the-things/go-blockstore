@@ -1513,7 +1513,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 		said := fetching(ciEchoFetchName, "git", `[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`)
 		said.env = append(said.env, ciEchoOption)
 		path := pull(ciEchoPathName, docs, true)
-		temp := filepath.Join(t.TempDir(), `a\nb`)
+		temp := t.TempDir() + `/a\nb`
 		if err := os.Mkdir(temp, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1944,19 +1944,22 @@ const (
 
 // runCIHeld runs the command of a step, and tells whether it left a process behind:
 // each one inherits descriptor 3, and has it open as long as it runs. A stand-in that
-// stalls reads from descriptor 4. Nothing comes there, but it ends with the patience of the scenario, so
-// that no mistake in the workflow leaves a process on the machine of the test.
+// stalls reads from descriptor 4. Nothing comes there, but it ends with the patience
+// of the scenario, so that no mistake in the workflow leaves a process on the machine
+// of the test.
 func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
-	var files [4]*os.File
-	for i := 0; i < len(files); i += 2 {
-		var err error
-		if files[i], files[i+1], err = os.Pipe(); err != nil {
-			breakf("%v", err)
-		}
-		defer files[i].Close()
-		defer files[i+1].Close()
+	alive, inherited, err := os.Pipe()
+	if err != nil {
+		breakf("%v", err)
 	}
-	alive, inherited, nothing, hold := files[0], files[1], files[2], files[3]
+	defer alive.Close()
+	defer inherited.Close()
+	nothing, hold, err := os.Pipe()
+	if err != nil {
+		breakf("%v", err)
+	}
+	defer nothing.Close()
+	defer hold.Close()
 	cmd.ExtraFiles = []*os.File{inherited, nothing}
 	if sc.patience > 0 {
 		letGo := time.AfterFunc(sc.patience, func() { hold.Close() })
@@ -1968,11 +1971,11 @@ func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
 	}
 	printed, err := cmd.CombinedOutput()
 	inherited.Close()
-	if err := alive.SetReadDeadline(time.Now().Add(ciPatience)); err != nil {
-		breakf("%v", err)
+	if late := alive.SetReadDeadline(time.Now().Add(ciPatience)); late != nil {
+		breakf("%v", late)
 	}
-	if _, err := alive.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		run.held = append(run.held, fmt.Errorf("a step left a process behind: %w", err))
+	if _, left := alive.Read(make([]byte, 1)); !errors.Is(left, io.EOF) {
+		run.held = append(run.held, fmt.Errorf("a step left a process behind: %w", left))
 	}
 	return printed, err
 }
