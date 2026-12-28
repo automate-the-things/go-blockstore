@@ -33,13 +33,17 @@ import (
 // Makefile with a docker that does nothing but write down what it is asked to run.
 func TestContainerSuiteSetsCI(t *testing.T) {
 	t.Parallel()
+	gnu := hostMake(t)
+	if gnu == "" {
+		return
+	}
 	root := repoRoot(t)
 	source, err := os.ReadFile(filepath.Join(root, "Makefile"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, env := range [][]string{nil, {"CI=false"}, {"CI=true"}} {
-		if err := checkContainerCI(t, containerRun{root: root, makefile: string(source), env: env}); err != nil {
+		if err := checkContainerCI(t, containerRun{make: gnu, root: root, makefile: string(source), env: env}); err != nil {
 			t.Errorf("a caller with %q: %v", env, err)
 		}
 	}
@@ -61,7 +65,7 @@ func TestContainerSuiteSetsCI(t *testing.T) {
 				t.Fatalf("the Makefile holds %q %d times, want once", m.old, n)
 			}
 			broken := strings.Replace(string(source), m.old, m.broken, 1)
-			if err := checkContainerCI(t, containerRun{root: root, makefile: broken, env: []string{"CI=true"}}); !errors.Is(err, errContainerCI) {
+			if err := checkContainerCI(t, containerRun{make: gnu, root: root, makefile: broken, env: []string{"CI=true"}}); !errors.Is(err, errContainerCI) {
 				t.Errorf("%q in place of %q: %v, want %v", m.broken, m.old, err, errContainerCI)
 			}
 		})
@@ -73,6 +77,10 @@ func TestContainerSuiteSetsCI(t *testing.T) {
 // it would build an image and start a container.
 func TestContainerSuiteReachesNoDocker(t *testing.T) {
 	t.Parallel()
+	gnu := hostMake(t)
+	if gnu == "" {
+		return
+	}
 	root := repoRoot(t)
 	source, err := os.ReadFile(filepath.Join(root, "Makefile"))
 	if err != nil {
@@ -101,7 +109,7 @@ func TestContainerSuiteReachesNoDocker(t *testing.T) {
 			called := filepath.Join(host, "called")
 			ciProgram(t, filepath.Join(host, "docker"), "#!/bin/sh\necho \"$*\" >> '"+called+"'\n")
 			err := checkContainerCI(t, containerRun{
-				root: root, makefile: makefile, env: []string{"CI=true"}, disabled: c.old == "", open: c.open,
+				make: gnu, root: root, makefile: makefile, env: []string{"CI=true"}, disabled: c.old == "", open: c.open,
 				path: host + string(os.PathListSeparator) + os.Getenv("PATH"),
 			})
 			if err == nil || errors.Is(err, errContainerCI) {
@@ -128,6 +136,7 @@ var containerTools = []string{"awk", "cat", "mktemp", "rm"}
 
 // containerRun is a Makefile, and who runs its test-container.
 type containerRun struct {
+	make           string // GNU make
 	root, makefile string
 	env            []string // more variables of the caller
 	path           string   // the PATH of the caller; empty for the one of this process
@@ -161,6 +170,72 @@ func lookIn(path, name string) []string {
 		}
 	}
 	return found
+}
+
+// gnuMake returns the first GNU make of a PATH, or nothing. The Makefile is written for
+// it. On a BSD that is `gmake`, and `make` another program, so each one is asked.
+func gnuMake(t *testing.T, path string) string {
+	t.Helper()
+	for _, name := range []string{"gmake", "make"} {
+		for _, file := range lookIn(path, name) {
+			cmd := exec.Command(file, "--version")
+			cmd.Env = ciCleanEnv(t.TempDir())
+			// Another make fails for the option, or says something else.
+			if out, err := cmd.Output(); err == nil && strings.HasPrefix(string(out), "GNU Make ") {
+				return file
+			}
+		}
+	}
+	return ""
+}
+
+// hostMake is gnuMake for this host. Without one the caller has nothing to run, which is
+// a failure in CI: see ciWeaker.
+func hostMake(t *testing.T) string {
+	t.Helper()
+	found := gnuMake(t, os.Getenv("PATH"))
+	if found == "" {
+		ciWeaker(t, "this host has no GNU make, so nothing shows how the container suite starts", "install GNU make, as gmake or make")
+	}
+	return found
+}
+
+func TestContainerSuiteFindsGNUMake(t *testing.T) {
+	t.Parallel()
+	const (
+		gnu   = "#!/bin/sh\n[ \"$*\" = --version ] && echo 'GNU Make 4.4.1'\n"
+		other = "#!/bin/sh\necho 'make: illegal option -- -' >&2\nexit 2\n"
+		named = "#!/bin/sh\necho 'bmake, and not GNU Make 4.4.1'\n"
+	)
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"make is GNU make", map[string]string{"a/make": gnu}, "a/make"},
+		{"gmake beside another make", map[string]string{"a/make": other, "a/gmake": gnu}, "a/gmake"},
+		{"gmake behind another make", map[string]string{"a/make": other, "b/gmake": gnu}, "b/gmake"},
+		{"gmake is another program", map[string]string{"a/gmake": other, "a/make": gnu}, "a/make"},
+		{"the first make is another one", map[string]string{"a/make": named, "b/make": gnu}, "b/make"},
+		{"no GNU make", map[string]string{"a/gmake": named, "a/make": other}, ""},
+		{"no make", nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			for name, content := range c.files {
+				ciProgram(t, filepath.Join(dir, name), content)
+			}
+			want := c.want
+			if want != "" {
+				want = filepath.Join(dir, want)
+			}
+			path := filepath.Join(dir, "a") + string(os.PathListSeparator) + filepath.Join(dir, "b")
+			if got := gnuMake(t, path); got != want {
+				t.Errorf("found %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // checkContainerCI runs test-container of a Makefile, and reads the command line of its
@@ -207,7 +282,7 @@ esac
 	if run.open {
 		path += string(os.PathListSeparator) + caller
 	}
-	cmd := exec.Command("make", "-C", run.root, "-f", file, "test-container")
+	cmd := exec.Command(run.make, "-C", run.root, "-f", file, "test-container")
 	cmd.Env = append(ciCleanEnv(home), "PATH="+path, "ASKED="+asked)
 	cmd.Env = append(cmd.Env, run.env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
