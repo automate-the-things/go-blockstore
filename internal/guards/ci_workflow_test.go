@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -186,6 +187,8 @@ func TestCIWorkflowStructure(t *testing.T) {
 		commit   = "          COMMIT: ${{ github.sha }}\n"
 		repo     = "          REPOSITORY: ${{ github.repository }}\n"
 		token    = "          TOKEN: ${{ github.token }}\n"
+		seconds  = "          FETCH_SECONDS: 60\n"
+		limit    = "    timeout-minutes: 10\n"
 	)
 	type change struct {
 		name         string
@@ -266,6 +269,10 @@ func TestCIWorkflowStructure(t *testing.T) {
 		{name: "a fetch of another commit", job: "changes", step: fetch, old: commit, changed: "          COMMIT: ${{ github.ref }}\n"},
 		{name: "a fetch from another repository", job: "changes", step: fetch, old: repo, changed: "          REPOSITORY: a/b\n"},
 		{name: "a fetch without the token", job: "changes", step: fetch, old: token},
+		{name: "changes without a limit", job: "changes", old: limit, says: "no timeout-minutes"},
+		{name: "changes with a limit like that of its fetch", job: "changes", old: limit, changed: "    timeout-minutes: 1\n", says: "changes ends after 1 minutes"},
+		{name: "a fetch as long as changes", job: "changes", step: fetch, old: seconds, changed: "          FETCH_SECONDS: 600\n", says: "the 600 seconds"},
+		{name: "a fetch without a number of seconds", job: "changes", step: fetch, old: seconds, changed: "          FETCH_SECONDS: 1m\n", says: "time limits"},
 	}
 	changes = append(changes, change{
 		name: "a job that needs the gate", job: "changes",
@@ -521,6 +528,21 @@ func checkCIStructure(source string) error {
 		} {
 			if got := fetched.scalar(key); got != want {
 				wrongf("%s has the %s %q, want %q", steps[0].path, key, got, want)
+			}
+		}
+
+		// The host stops a job without a limit after six hours. The limit must leave
+		// the deadline of the fetch to come first: a job that the limit ends is red,
+		// and a fetch that the deadline ends is a full run.
+		if changes := jobs.child("changes"); !changes.has("timeout-minutes") {
+			wrongf("changes has no timeout-minutes")
+		} else {
+			minutes, notMinutes := strconv.Atoi(changes.scalar("timeout-minutes"))
+			seconds, notSeconds := strconv.Atoi(fetched.scalar("FETCH_SECONDS"))
+			if unread := errors.Join(notMinutes, notSeconds); unread != nil {
+				wrongf("the time limits of changes: %w", unread)
+			} else if seconds < 1 || minutes*60 < 5*seconds {
+				wrongf("changes ends after %d minutes, want at least five times the %d seconds of its fetch", minutes, seconds)
 			}
 		}
 

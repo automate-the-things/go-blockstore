@@ -121,6 +121,8 @@ jobs:
   changes:
     name: Changes
     runs-on: ubuntu-latest
+    # The backstop, for what the deadline of the fetch does not cover.
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -180,9 +182,10 @@ jobs:
             kill -TERM -- "-$watch" 2> /dev/null || status=$?
             if wait "$watch" 2> /dev/null; then
               status=124
-            else  # a `sleep` that was just starting can miss the signal
-              kill -KILL -- "-$watch" 2> /dev/null || return "$status"
             fi
+            # A `sleep` that was just starting can miss the signal, and the command can
+            # end before what it started. Mostly there is nothing left to end.
+            kill -KILL -- "-$watch" "-$pid" 2> /dev/null || return "$status"
             return "$status"
           }
           # git runs this when the server wants to know who asks. The token is in no
@@ -196,13 +199,16 @@ jobs:
           export GIT_DIR
           printf 'git_dir=%s\n' "$GIT_DIR" >> "$GITHUB_OUTPUT"
           # HEAD becomes the commit of the event, as a checkout would leave it.
+          # The output goes to a file: a process that git started in a session of its own
+          # is out of reach of the deadline, and could hold a pipe open after it.
           status=0
-          said=$({
+          (
             git init --quiet --bare &&
             limited git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
               fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
             git update-ref --no-deref HEAD "$COMMIT"
-          } 2>&1 < /dev/null) || status=$?
+          ) > "$GIT_DIR/said" 2>&1 < /dev/null || status=$?
+          said=$(< "$GIT_DIR/said")
           if [ -n "$said" ]; then
             show "git said" "$said"
           fi
