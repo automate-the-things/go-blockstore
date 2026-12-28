@@ -2320,9 +2320,9 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		run.log += string(printed)
 		if trace != nil {
 			trace.Close()
-			content, err := os.ReadFile(trace.Name())
-			if err != nil {
-				breakf("%v", err)
+			content, unread := os.ReadFile(trace.Name())
+			if unread != nil {
+				breakf("%v", unread)
 			}
 			run.trace = string(content)
 		}
