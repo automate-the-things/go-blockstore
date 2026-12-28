@@ -480,6 +480,7 @@ type ciCheckoutCase struct {
 	env  []string                // more environment
 
 	settings [][2]string // settings for git that the host gives by the environment: name and value
+	unread   bool        // the git of this machine does not read them: see readsSettings
 	count    string      // their count as the host writes it; empty for the plain number
 
 	fetches int // how many the step must make, and all but the last fail; 0 where nobody counts them
@@ -586,7 +587,6 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"a fetch that fails without a word", failedFetch, ":", ciRetryName, "the log has no line"},
 		{"a fetch that fails prints the token", failedFetch, failedFetch + `; echo "$TOKEN"`, ciRetryName, "the log holds the token"},
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
-		{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`},
 		{"a count that is no number is a zero", badCount, "count=0\n", ciCountName, "the step passed"},
 		{"the path for later steps on one line", onePath, `echo "GIT_CONFIG_VALUE_$slot=$workspace"` + "\n", ciBrokenName, `GITHUB_ENV: unexpected line "b\n"`},
 		{"an empty count is no number", "${GIT_CONFIG_COUNT:-0}", "${GIT_CONFIG_COUNT-0}", ciEmptyName, "the step ended with 1"},
@@ -594,6 +594,10 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	}
 	has := func(scenario string) bool {
 		return slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == scenario })
+	}
+	if slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == ciSettingsName && !c.unread }) {
+		mistakes = append(mistakes,
+			mistake{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`})
 	}
 	if has(ciPrivateName) {
 		mistakes = append(mistakes,
@@ -669,6 +673,10 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		{name: "the repository is not there", repo: filepath.Join(t.TempDir(), "not-there"), commit: commit, fails: "not-there"},
 		{name: ciHalfFetch, repo: p.dir, commit: commit, fetches: 3, fails: "the connection broke", env: []string{ciFetches, "FAILING=9"}},
 	}
+	reads := readsSettings(t, "git")
+	if !reads {
+		ciWeaker(t, "this git reads no settings from the environment, so nothing shows that those of the host stay, or that git works for them in the workspace of another user", "install git 2.31 or newer")
+	}
 	server := ciPrivate(t, p.dir)
 	var distrust []string // the environment of a workspace of another user
 	// From the private repository where there is one: each try asks for the token.
@@ -680,8 +688,10 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			// git got an answer, and did not ask at a terminal for a better one.
 			ciCheckoutCase{name: "the repository is private, and the run has no token", repo: p.dir, server: server, commit: commit,
 				noToken: true, fails: "Authentication failed"})
-		// Over HTTP, because git would refuse a repository in a directory too.
-		if refusesOthers(t, r) {
+		// Over HTTP, because git would refuse a repository in a directory too. A git
+		// that refuses others and reads no settings, as some old ones with a later fix
+		// do, cannot work there: the step gives its trust in a setting.
+		if reads && refusesOthers(t, r) {
 			cases = append(cases, ciCheckoutCase{name: ciOthersName, repo: p.dir, server: server, commit: commit, env: []string{ciOthers}})
 			distrust = append(distrust, ciOthers)
 		} else {
@@ -704,6 +714,9 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		ciCheckoutCase{name: ciPaddedName, repo: p.dir, server: server, commit: commit, env: distrust, settings: eight, count: "08"},
 		ciCheckoutCase{name: ciEmptyName, repo: p.dir, commit: commit, env: []string{"GIT_CONFIG_COUNT="}},
 		ciCheckoutCase{name: ciCountName, repo: p.dir, commit: commit, settings: settings, count: "two", fails: "GIT_CONFIG_COUNT is not a number of settings for git: two"})
+	for i := range cases {
+		cases[i].unread = !reads
+	}
 	prepared, weaker := lacksMounts(runtime.GOOS, ciMountTable)
 	if weaker {
 		ciWeaker(t, "this host has no "+ciMountTable+", so nothing shows that the step can read a real one", "mount /proc")
@@ -958,7 +971,7 @@ func checkCIWorkspace(workspace *ciRepo, commit, address string) []error {
 // checkCILater says whether git works in the workspace for a step with this
 // environment. Where the workspace belongs to another user, it must do so for that
 // one directory, and still refuse the repository elsewhere. And git must have each
-// setting that the host gives.
+// setting that the host gives, where it reads them.
 func checkCILater(workspace string, c *ciCheckoutCase, env []string) []error {
 	run := func(dir string, args ...string) (string, error) {
 		cmd := exec.Command("git", args...)
@@ -971,6 +984,9 @@ func checkCILater(workspace string, c *ciCheckoutCase, env []string) []error {
 		wrong = append(wrong, fmt.Errorf("git status in a later step: %q, %w", out, err))
 	}
 	for _, setting := range c.settings {
+		if c.unread {
+			break
+		}
 		if out, err := run(workspace, "config", "--get", setting[0]); err != nil || out != setting[1]+"\n" {
 			wrong = append(wrong, fmt.Errorf("the setting %q of the host in a later step: %q, %w, want %q", setting[0], out, err, setting[1]))
 		}
@@ -2469,6 +2485,40 @@ func refusesOthers(t *testing.T, r *ciRepo) bool {
 		t.Fatalf("git rev-parse: %v\n%s", err, out)
 	}
 	return true
+}
+
+// readsSettings reports whether this git reads settings from the environment, as
+// GIT_CONFIG_COUNT and a name and a value for each. One from before 2.31 does not.
+func readsSettings(t *testing.T, git ...string) bool {
+	t.Helper()
+	home := t.TempDir()
+	cmd := exec.Command(git[0], append(git[1:], "config", "--get", "probe.setting")...)
+	cmd.Dir, cmd.Env = home, append(ciCleanEnv(home),
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=probe.setting", "GIT_CONFIG_VALUE_0=read")
+	out, err := cmd.CombinedOutput()
+	if err == nil && string(out) == "read\n" {
+		return true
+	}
+	// No such setting is 1, without a word.
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) > 0 {
+		t.Fatalf("git config --get: %v\n%s", err, out)
+	}
+	return false
+}
+
+// The probe must tell a git that does not read the settings, or the cases would demand
+// of it what it cannot do.
+func TestCIGitSettings(t *testing.T) {
+	t.Parallel()
+	older := filepath.Join(t.TempDir(), "git")
+	script := "#!/bin/sh\nunset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0\nexec git \"$@\"\n"
+	if err := os.WriteFile(older, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if readsSettings(t, "sh", older) {
+		t.Error("a git that never sees the settings is taken for one that reads them")
+	}
 }
 
 // echoesEscapes reports whether bash takes ciEchoOption from the environment, for
