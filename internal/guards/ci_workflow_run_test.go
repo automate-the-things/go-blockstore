@@ -67,6 +67,18 @@ const ciPrivateName = "the repository is private"
 const (
 	ciStallName    = "the fetch stalls"
 	ciStubbornName = "the fetch stalls and git ignores the signal to end"
+	ciAwayName     = "the fetch stalls and git started a process in a session of its own"
+)
+
+// These are the scenarios of a fetch that ends at once, while a process that git
+// started keeps both of its streams open: in the process group of git, or in a session
+// of its own. A host without setsid has no scenario with such a session: see
+// startsSessions.
+const (
+	ciStaysName        = "the fetch succeeds and leaves a process"
+	ciStaysFailName    = "the fetch fails and leaves a process"
+	ciOutsideName      = "the fetch succeeds and leaves a process in a session of its own"
+	ciOutsideFailsName = "the fetch fails and leaves a process in a session of its own"
 )
 
 // These scenarios have ciEchoOption. A host whose bash does not take the option from
@@ -112,6 +124,7 @@ type ciScenario struct {
 	// How long a stand-in may stall that reads from descriptor 4, where nothing
 	// comes; 0 where none does. See runCIHeld.
 	patience time.Duration
+	outside  bool // a stand-in left the group that the step can end: it ends after the step
 
 	results map[string]string // a job's result, instead of the simulated one
 	outputs map[string]string // an output of `changes`, instead of the real one
@@ -1135,11 +1148,12 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"a repository that stays on the host", "changes", ` "${RUNNER_TEMP:?}/commits.XXXXXX"`, "", docsOnly},
 		{"a repository elsewhere for an empty RUNNER_TEMP", "changes", "${RUNNER_TEMP:?}/commits", "${RUNNER_TEMP:-$TMPDIR}/commits", "the fetch step: RUNNER_TEMP is empty"},
 		{"what git says of the fetch printed as it is", "changes", `show "git said" "$said"`, `echo "$said"`, "the fetch fails with a command in a name"},
-		{"errors of the fetch printed as they are", "changes", "} 2>&1 < /dev/null", "} < /dev/null", "the fetch fails with a command in a name"},
+		{"errors of the fetch printed as they are", "changes", `> "$GIT_DIR/said" 2>&1 <`, `2>&1 > "$GIT_DIR/said" <`, "the fetch fails with a command in a name"},
 		inStep("Fetch the commits", mistake{"what git says of the fetch printed as text", "changes", `'%q' "$2"`, `'%s' "$2"`, "the fetch fails with a command in a name"}),
 		inStep("Fetch the commits", mistake{"what git says of the fetch printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "the fetch fails with a command in a name"}),
 		{"a fetch without a deadline", "changes", "limited git -c ", "git -c ", ciStallName},
-		{"a deadline for git and not for what it starts", "changes", `kill -KILL -- "-$pid"`, `kill -KILL -- "$pid"`, ciStallName},
+		{"what git leaves is not ended", "changes", `"-$watch" "-$pid"`, `"-$watch"`, ciStaysName},
+		{"what git leaves is not ended after an error", "changes", `"-$watch" "-$pid"`, `"-$watch"`, ciStaysFailName},
 		{"a deadline that git can ignore", "changes", `kill -KILL -- "-$pid"`, ":", ciStubbornName},
 		{"a deadline that nobody hears of", "changes", `"$status" = 124`, `"$status" = 125`, ciStallName},
 		{"the token in the log", "changes", "status=0\n", "status=0; echo \"$TOKEN\"\n", docsOnly},
@@ -1191,6 +1205,11 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 			inStep("Fetch the commits", mistake{"what git says of the fetch printed with echo", "changes", prints, echoes, ciEchoFetchName}),
 			inStep(classify, mistake{"a name printed with echo", "changes", prints, echoes, ciEchoName}),
 			mistake{"the path of the repository written with echo", "changes", `printf 'git_dir=%s\n' "$GIT_DIR"`, `echo "git_dir=$GIT_DIR"`, ciEchoPathName})
+	}
+	// Only a process that left the group of git shows this one.
+	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciOutsideName }) {
+		mistakes = append(mistakes,
+			mistake{"the output of the fetch through a pipe", "changes", `> "$GIT_DIR/said" 2>&1 < /dev/null`, `2>&1 < /dev/null | cat > "$GIT_DIR/said"`, ciOutsideName})
 	}
 	// A bash that keeps every name is right without the setting, too, and must show
 	// it. For any other bash this is a mistake like the rest.
@@ -1536,6 +1555,29 @@ func ciScenarios(t *testing.T) []ciScenario {
 		scenarios = append(scenarios, sc)
 	}
 
+	// What git started can outlive it, with the streams of git open. That process says
+	// when it is there, or the step could end it before it has its own session. The
+	// deadline is far enough for the real fetch, and the patience is longer.
+	leaving := func(name, start, then string) ciScenario {
+		sc := fetching(name, "git", `[[ "$*" != *" fetch "* ]] || { mkfifo "$RUNNER_TEMP/there"; `+
+			start+`sh -c 'echo > "$RUNNER_TEMP/there"; exec cat' <&4 & read -r _ < "$RUNNER_TEMP/there"; `+
+			`rm "$RUNNER_TEMP/there"; echo "git: said" >&2; `+then+`; }; command git "$@"`)
+		sc.patience, sc.given = ciPatience, map[string]string{"FETCH_SECONDS": "10"}
+		sc.wantLog = `git said: git:\ said`
+		return sc
+	}
+	stays, staysFails := leaving(ciStaysName, "", ":"), leaving(ciStaysFailName, "", "return 1")
+	stays.wantDocsOnly, stays.wantRan = "true", ciJobsDocs
+	scenarios = append(scenarios, stays, staysFails)
+	if startsSessions(t) {
+		away, awayFails := leaving(ciOutsideName, "setsid ", ":"), leaving(ciOutsideFailsName, "setsid ", "return 1")
+		away.wantDocsOnly, away.wantRan = "true", ciJobsDocs
+		stalls := leaving(ciAwayName, "setsid ", "cat <&4")
+		stalls.given, stalls.wantLog = map[string]string{"FETCH_SECONDS": "1"}, stalled
+		away.outside, awayFails.outside, stalls.outside = true, true, true
+		scenarios = append(scenarios, away, awayFails, stalls)
+	}
+
 	// The same names, and a path with a backslash, where the host lets echo read
 	// escapes.
 	if echoesEscapes(t) {
@@ -1788,7 +1830,7 @@ func simulateCI(source string, sc *ciScenario, work string) ciRun {
 			run.ran = append(run.ran, name)
 			results[name] = "success"
 			if name == "changes" || name == "ci-gate" {
-				job.allow("name", "runs-on", "permissions", "outputs", "steps", "needs", "if")
+				job.allow("name", "runs-on", "permissions", "outputs", "steps", "needs", "if", "timeout-minutes")
 				results[name] = runCISteps(job, context, sc, work, &run)
 			}
 			if name == "lint" {
@@ -1978,8 +2020,8 @@ const (
 // runCIHeld runs the command of a step, and tells whether it left a process behind:
 // each one inherits descriptor 3, and has it open as long as it runs. A stand-in that
 // stalls reads from descriptor 4. Nothing comes there, but it ends with the patience
-// of the scenario, so that no mistake in the workflow leaves a process on the machine
-// of the test.
+// of the scenario, or when this function does, so that no mistake in the workflow
+// leaves a process on the machine of the test.
 func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
 	alive, inherited, err := os.Pipe()
 	if err != nil {
@@ -1994,17 +2036,19 @@ func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
 	defer nothing.Close()
 	defer hold.Close()
 	cmd.ExtraFiles = []*os.File{inherited, nothing}
+	var letGo *time.Timer
 	if sc.patience > 0 {
-		letGo := time.AfterFunc(sc.patience, func() { hold.Close() })
-		defer func() {
-			if !letGo.Stop() {
-				run.held = append(run.held, fmt.Errorf("a step had not ended after %v", sc.patience))
-			}
-		}()
+		letGo = time.AfterFunc(sc.patience, func() { hold.Close() })
 	}
 	printed, err := cmd.CombinedOutput()
+	if letGo != nil && !letGo.Stop() {
+		run.held = append(run.held, fmt.Errorf("a step had not ended after %v", sc.patience))
+	}
 	inherited.Close()
-	if late := alive.SetReadDeadline(time.Now().Add(ciPatience)); late != nil {
+	if sc.outside {
+		hold.Close() // no step can end that one
+	}
+	if late := alive.SetReadDeadline(time.Now().Add(cmp.Or(sc.patience, ciPatience))); late != nil {
 		breakf("%v", late)
 	}
 	if _, left := alive.Read(make([]byte, 1)); !errors.Is(left, io.EOF) {
@@ -2560,6 +2604,16 @@ func TestCIGitSettings(t *testing.T) {
 	if readsSettings(t, "sh", older) {
 		t.Error("a git that never sees the settings is taken for one that reads them")
 	}
+}
+
+// startsSessions reports whether this host has setsid, which is not in POSIX.
+func startsSessions(t *testing.T) bool {
+	t.Helper()
+	if _, err := exec.LookPath("setsid"); err != nil {
+		ciWeaker(t, "this host has no setsid, so nothing shows that the fetch ends when git started a process in a session of its own", "install util-linux")
+		return false
+	}
+	return true
 }
 
 // echoesEscapes reports whether bash takes ciEchoOption from the environment, for
