@@ -227,6 +227,8 @@ jobs:
           GIT_DIR: ${{ steps.fetch.outputs.git_dir }}
         run: |
           set -euo pipefail
+          # The host can set this option of bash, and then DOCS/tool.sh is under docs/.
+          shopt -u nocasematch
           docs_only=false
           dir=
           # The host takes a line that starts with `::`, or holds `##[`, as a
@@ -366,7 +368,8 @@ jobs:
           # to the host. The path has no symbolic links, as git sees it. The host can give
           # settings in the same way, such as a CA file or a mirror: they stay, and this one
           # takes the next free slot. The path can hold a newline, so it goes to the later
-          # steps between two lines with a word that nobody can guess.
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
           count=${GIT_CONFIG_COUNT:-0}
           if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
             echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
@@ -381,7 +384,7 @@ jobs:
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
             echo "GIT_CONFIG_KEY_$slot=safe.directory"
             echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
-            echo "$workspace"
+            printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
@@ -679,7 +682,8 @@ jobs:
           # to the host. The path has no symbolic links, as git sees it. The host can give
           # settings in the same way, such as a CA file or a mirror: they stay, and this one
           # takes the next free slot. The path can hold a newline, so it goes to the later
-          # steps between two lines with a word that nobody can guess.
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
           count=${GIT_CONFIG_COUNT:-0}
           if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
             echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
@@ -694,7 +698,7 @@ jobs:
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
             echo "GIT_CONFIG_KEY_$slot=safe.directory"
             echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
-            echo "$workspace"
+            printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
@@ -819,7 +823,8 @@ jobs:
           # to the host. The path has no symbolic links, as git sees it. The host can give
           # settings in the same way, such as a CA file or a mirror: they stay, and this one
           # takes the next free slot. The path can hold a newline, so it goes to the later
-          # steps between two lines with a word that nobody can guess.
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
           count=${GIT_CONFIG_COUNT:-0}
           if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
             echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
@@ -834,7 +839,7 @@ jobs:
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
             echo "GIT_CONFIG_KEY_$slot=safe.directory"
             echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
-            echo "$workspace"
+            printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
@@ -1097,7 +1102,8 @@ jobs:
           # to the host. The path has no symbolic links, as git sees it. The host can give
           # settings in the same way, such as a CA file or a mirror: they stay, and this one
           # takes the next free slot. The path can hold a newline, so it goes to the later
-          # steps between two lines with a word that nobody can guess.
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
           count=${GIT_CONFIG_COUNT:-0}
           if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
             echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
@@ -1112,7 +1118,7 @@ jobs:
             echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
             echo "GIT_CONFIG_KEY_$slot=safe.directory"
             echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
-            echo "$workspace"
+            printf '%s\n' "$workspace"
             echo "$delimiter"
           } >> "${GITHUB_ENV:?}"
           git init --quiet
