@@ -15,7 +15,9 @@ package guards
 
 import (
 	"fmt"
+	"go/ast"
 	"go/build"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
@@ -336,10 +338,72 @@ func TestCustodyFindsABorrowInAPackageUnrelatedToTheEnclave(t *testing.T) {
 	want := []string{
 		"pkg/caller.bound", "pkg/caller.unbound",
 		"pkg/helper.Read", "pkg/helper.ReadLabeled", "pkg/helper.ReadAny", "pkg/helper.ReadAs",
-		"pkg/helper.ReadBytes", "pkg/helper.ReadSlice", "pkg/helper.ReadSame", "pkg/helper.ReadFailing",
+		"pkg/helper.ReadBytes", "pkg/helper.ReadSlice", "pkg/helper.ReadByteSlice", "pkg/helper.ReadNumbers",
+		"pkg/helper.ReadSame", "pkg/helper.ReadFailing",
 	}
 	if from := borrowers(result); !slices.Equal(from, want) {
 		t.Errorf("borrows were found in %v, want %v: %v", from, want, result.Findings)
+	}
+}
+
+// TestCustodyJudgesATypeParameterByItsConstraint: S has to be []byte for the method to be
+// an enclave's. Its constraint can hang on another type parameter, and refuses []byte
+// only when no type arguments let []byte meet it.
+func TestCustodyJudgesATypeParameterByItsConstraint(t *testing.T) {
+	const ofS, ofSAndE = "func(func(S) error) error", "func(func(S) E) error"
+	for name, tc := range map[string]struct {
+		params, method string
+		want           bool
+	}{
+		"any element":              {params: "S ~[]E, E any", method: ofS, want: true},
+		"a byte":                   {params: "S ~[]E, E ~byte", method: ofS, want: true},
+		"a byte or a word":         {params: "S ~[]E, E ~uint8 | ~uint32", method: ofS, want: true},
+		"a word":                   {params: "S ~[]E, E ~uint32", method: ofS},
+		"no tilde":                 {params: "S []E, E any", method: ofS, want: true},
+		"no tilde, a word":         {params: "S []E, E ~uint32", method: ofS},
+		"a defined slice":          {params: "S List[E], E any", method: ofS},
+		"a map":                    {params: "S ~map[E]E, E comparable", method: ofS},
+		"one term is possible":     {params: "S ~[]W | ~[]E, W ~uint32, E any", method: ofS, want: true},
+		"no term is possible":      {params: "S ~[]W | ~[]V, W ~uint32, V ~string", method: ofS},
+		"a term without parameter": {params: "S Same[E], E ~uint32", method: ofS, want: true},
+		"one of two is refused":    {params: "S interface{ ~[]E; ~[]W }, E any, W ~uint32", method: ofS},
+		"comparable beside a term": {params: "S interface{ comparable; ~[]E }, E any", method: ofS},
+		"only a method":            {params: "S interface{ Of(E) }, E ~uint32", method: ofS, want: true},
+		"a circle":                 {params: "S ~[]E, E ~uint8 | ~[]S", method: ofS, want: true},
+		"a circle without a byte":  {params: "S ~[]E, E ~uint32 | ~[]S", method: ofS},
+		"a circle of one":          {params: "S ~[]byte | ~[]S", method: ofS, want: true},
+
+		// E is wanted as an error too, so it is not S's element.
+		"E is the element":            {params: "S ~[]E, E any", method: ofSAndE},
+		"E or F is the element":       {params: "S ~[]E | ~[]F, E, F any", method: ofSAndE, want: true},
+		"a refused term binds no E":   {params: "S interface{ ~[]E; ~[]W } | ~[]byte, E any, W ~uint32", method: ofSAndE, want: true},
+		"E is the element either way": {params: "S ~[]E | interface{ ~[]E; ~[]F }, E, F any", method: ofSAndE},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "p.go", `package p
+
+type List[E any] []E
+
+type Same[E any] interface{ ~[]byte | ~[]E }
+
+type Method[`+tc.params+`] `+tc.method+`
+
+type Wanted func(func([]byte) error) error
+`, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("ParseFile: %v", err)
+			}
+			pkg, err := new(types.Config).Check("p", fset, []*ast.File{file}, nil)
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+			method := pkg.Scope().Lookup("Method").Type().Underlying()
+			wanted := pkg.Scope().Lookup("Wanted").Type().Underlying()
+			if got := canBe(method, wanted); got != tc.want {
+				t.Errorf("canBe of %s with [%s] is %v, want %v", tc.method, tc.params, got, tc.want)
+			}
+		})
 	}
 }
 
