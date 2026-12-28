@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/jeremyhahn/go-enclave"
 	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
@@ -473,6 +474,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 	errRelease := errors.New("the release failed")
 	errClose := errors.New("the close failed")
 	device := newFastContainerFile(t)
+	uuid := requireOwnUUID(t, device, mapping)
 
 	for name, tc := range map[string]struct {
 		passphrase string // the container's own when empty
@@ -511,7 +513,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 						return nil, tc.activate
 					}
 					mapped = true
-					return &dmcrypt.Mapping{Name: name}, nil
+					return &dmcrypt.Mapping{Name: name, UUID: uuid}, nil
 				},
 				closeVolume: closeVolume,
 				release: func(l *containerLock) error {
@@ -527,6 +529,7 @@ func TestOpenReportsWhetherTheMappingExists(t *testing.T) {
 					return errors.Join(tc.release, releaseErr)
 				},
 				status: (&fakeMapper{}).status,
+				deps:   onDevice(noDevice),
 			})
 
 			if (err == nil) != (len(tc.want) == 0) {
@@ -557,7 +560,7 @@ func TestOtherOperationsReportAFailedCleanup(t *testing.T) {
 	errClose := errors.New("the close failed")
 	err := withLockedVolume(context.Background(), device, readOnly, failingClose(t, errClose), func(l *containerLock) error {
 		return errors.Join(errRelease, l.release())
-	}, func(*luks2.Volume) error { return nil })
+	}, func(checkedContainer) error { return nil })
 	for _, want := range []error{errRelease, errClose} {
 		if !errors.Is(err, want) {
 			t.Errorf("withLockedVolume = %v, want it to match %v", err, want)
@@ -1712,10 +1715,11 @@ func TestFailedOpenReportsTheTargetItLeft(t *testing.T) {
 						tc.activate(t, mapper)
 					}
 					if tc.succeeds {
-						return &dmcrypt.Mapping{Name: name}, nil
+						return &dmcrypt.Mapping{Name: name, UUID: own.uuid}, nil
 					}
 					return nil, failure
 				},
+				deps:        onDevice(noDevice),
 				closeVolume: (*luks2.Volume).Close,
 				release:     (*containerLock).release,
 				status:      mapper.status,
@@ -1803,8 +1807,9 @@ func TestFailedOpenRacesOneThatSucceeds(t *testing.T) {
 				err := openMapping(context.Background(), device, mapping, luksTestPassphrase(t), openSteps{
 					activate: func(_ context.Context, _ *luks2.Volume, _ *luks2.Key, name string) (*dmcrypt.Mapping, error) {
 						mapper.has(t, own)
-						return &dmcrypt.Mapping{Name: name}, nil
+						return &dmcrypt.Mapping{Name: name, UUID: own.uuid}, nil
 					},
+					deps:        onDevice(noDevice),
 					closeVolume: (*luks2.Volume).Close,
 					release:     (*containerLock).release,
 					status:      mapper.status,
@@ -2167,6 +2172,163 @@ func TestHeaderIsReadFromTheOpenedDevice(t *testing.T) {
 	}
 	if _, _, err := (Native{}).HeaderUUID(ctx, device); !errors.Is(err, luks2.ErrInvalidArgument) {
 		t.Errorf("HeaderUUID of a FIFO = %v, want a refusal", err)
+	}
+}
+
+// onDevice is a deps step that finds each target on the devices with the numbers.
+func onDevice(numbers ...uint64) func(string) ([]uint64, error) {
+	return func(string) ([]uint64, error) { return numbers, nil }
+}
+
+// Another host has none of this host's locks. What it writes after the check must not be
+// what the passphrase is tried on.
+func TestCheckedHeaderIsTheOneThatIsUsed(t *testing.T) {
+	for name, rewrite := range map[string]func(t *testing.T, device string){
+		"integrity is added": func(t *testing.T, device string) {
+			luktest.Rewrite(t, device, addIntegrity("integrity"))
+		},
+		"the header is erased": func(t *testing.T, device string) {
+			if err := errors.Join(os.Truncate(device, 0), os.Truncate(device, 32<<20)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			device := newContainerFile(t, 32<<20)
+			ctx := context.Background()
+			err := withCheckedVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
+				rewrite(t, device)
+				if err := refuseIntegrity(ctx, v); err != nil {
+					t.Errorf("the checked header has changed: %v", err)
+				}
+				volumeKey, err := v.Unlock(ctx, luksTestPassphrase(t))
+				if err != nil {
+					return err
+				}
+				volumeKey.Destroy()
+				return nil
+			})
+			if err != nil {
+				t.Errorf("the operation = %v, want it to use the header that was checked", err)
+			}
+			if err := (Native{}).TestKey(ctx, device, luksTestPassphrase(t)); err == nil {
+				t.Error("TestKey accepts the header as it is now")
+			}
+			requireNoDescriptors(t, filepath.Dir(device))
+		})
+	}
+}
+
+// go-luks2 reads the header again to activate it. A mapping made from another header than
+// the checked one is removed, by the UUID it was made with, and Open fails.
+func TestOpenRemovesAMappingOfAnotherHeader(t *testing.T) {
+	const mapping = "bs-vg_vol"
+	device := newFastContainerFile(t)
+	uuid := requireOwnUUID(t, device, mapping)
+	errDeps := errors.New("no answer")
+	errBusy := errors.New("busy")
+	for name, tc := range map[string]struct {
+		uuid   string // the made mapping's, the container's own when empty
+		deps   func(string) ([]uint64, error)
+		remove error
+		want   []error
+	}{
+		"on an integrity layer":     {deps: onDevice(64513), want: []error{errIntegrity, luks2.ErrUnsupported}},
+		"on two devices":            {deps: onDevice(noDevice, 64513), want: []error{errIntegrity}},
+		"on none":                   {deps: onDevice(), want: []error{errIntegrity}},
+		"with another UUID":         {uuid: "CRYPT-LUKS2-0-" + mapping, deps: onDevice(noDevice)},
+		"on nobody knows what":      {deps: func(string) ([]uint64, error) { return nil, errDeps }, want: []error{errDeps}},
+		"that could not be removed": {deps: onDevice(64513), remove: errBusy, want: []error{errIntegrity, errBusy, dmcrypt.ErrStillLive}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			made := &dmcrypt.Mapping{Name: mapping, UUID: uuid}
+			if tc.uuid != "" {
+				made.UUID = tc.uuid
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var removed []string
+			err := openMapping(ctx, device, mapping, luksTestPassphrase(t), openSteps{
+				activate: func(context.Context, *luks2.Volume, *luks2.Key, string) (*dmcrypt.Mapping, error) {
+					cancel() // which must not keep the mapping from being removed
+					return made, nil
+				},
+				closeVolume: (*luks2.Volume).Close,
+				release:     (*containerLock).release,
+				status:      (&fakeMapper{}).status,
+				deps:        tc.deps,
+				remove: func(ctx context.Context, m *dmcrypt.Mapping) error {
+					removed = append(removed, m.UUID)
+					return errors.Join(ctx.Err(), tc.remove)
+				},
+			})
+			if err == nil {
+				t.Fatal("openMapping succeeded")
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("openMapping = %v, want it to match %v", err, want)
+				}
+			}
+			if got := errors.Is(err, dmcrypt.ErrStillLive); got != (tc.remove != nil) {
+				t.Errorf("openMapping = %v, which matches ErrStillLive: %v", err, got)
+			}
+			if !slices.Equal(removed, []string{made.UUID}) {
+				t.Errorf("removed %q, want only %q", removed, made.UUID)
+			}
+		})
+	}
+}
+
+func TestTargetDepsReportsNoAnswer(t *testing.T) {
+	for _, control := range []string{"/dev/null", filepath.Join(t.TempDir(), "absent")} {
+		if on, err := targetDeps(control, closeTarget().UUID); err == nil {
+			t.Errorf("targetDeps(%s) = %v, want a failure", control, on)
+		}
+	}
+}
+
+func TestDepsRequestReadsOnlyAWholeAnswer(t *testing.T) {
+	whole := depsRequest{count: 1, numbers: [8]uint64{64513}}
+	whole.argument.Data_start = unix.SizeofDmIoctl
+	if on, err := whole.devices(); err != nil || !slices.Equal(on, []uint64{64513}) {
+		t.Errorf("devices = %v, %v, want 64513", on, err)
+	}
+	for name, change := range map[string]func(*depsRequest){
+		"cut short":        func(r *depsRequest) { r.argument.Flags |= unix.DM_BUFFER_FULL_FLAG },
+		"somewhere else":   func(r *depsRequest) { r.argument.Data_start = 0 },
+		"more than fit in": func(r *depsRequest) { r.count = 9 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer := whole
+			change(&answer)
+			if on, err := answer.devices(); err == nil {
+				t.Errorf("devices = %v, want a refusal", on)
+			}
+		})
+	}
+}
+
+// The kernel writes its answer straight behind the request.
+func TestDepsRequestIsLaidOutAsTheKernelHasIt(t *testing.T) {
+	var r depsRequest
+	if at := unsafe.Offsetof(r.count); at != unix.SizeofDmIoctl {
+		t.Errorf("the count is at %d, want %d", at, unix.SizeofDmIoctl)
+	}
+	if at := unsafe.Offsetof(r.numbers); at != unix.SizeofDmIoctl+8 {
+		t.Errorf("the numbers are at %d, want %d", at, unix.SizeofDmIoctl+8)
+	}
+}
+
+func TestHeaderNumber(t *testing.T) {
+	if _, err := headerNumber([]byte(`"-1"`)); err == nil {
+		t.Error("headerNumber accepts a negative number")
+	}
+	if _, err := headerNumber(nil); err == nil {
+		t.Error("headerNumber accepts a missing number")
+	}
+	if number, err := headerNumber([]byte(`"32768"`)); err != nil || number != 32768 {
+		t.Errorf("headerNumber = %d, %v, want 32768", number, err)
 	}
 }
 

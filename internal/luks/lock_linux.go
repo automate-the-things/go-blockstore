@@ -62,6 +62,9 @@ type containerLock struct {
 	// file is cryptsetup's lock file, the only lock cryptsetup takes for a
 	// block device. It is nil for an image file.
 	file *lockFile
+
+	// rdev is the node's device number, or noDevice for an image file.
+	rdev uint64
 }
 
 // access is what an operation does with its container. This package's descriptor
@@ -94,7 +97,7 @@ func lockContainer(ctx context.Context, device string, mode access, lockDir stri
 		return nil, err
 	}
 
-	l := &containerLock{node: node}
+	l := &containerLock{node: node, rdev: rdev}
 	if err := l.acquire(ctx, lockDir, rdev, time.Now().Add(wait)); err != nil {
 		return nil, errors.Join(err, release(l))
 	}

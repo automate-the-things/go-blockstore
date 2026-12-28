@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -193,12 +194,19 @@ func withVolumeClosedBy(ctx context.Context, device string, mode access, closeVo
 // (madeNothing): dmcrypt.ErrActive, a context that was done before the activation, and a
 // header that go-luks2 could not read for it. Of its other failures go-luks2 does not say
 // whether it had made its target.
+//
+// A mapping that the activation made from another header than the checked one, as it can on
+// a device that another host writes, is removed again and the open fails (confirmActivation).
 func (Native) Open(ctx context.Context, device, name string, key enclave.ByteAccess) error {
 	return openMapping(ctx, device, name, key, openSteps{
 		activate:    dmcrypt.Activate,
 		closeVolume: (*luks2.Volume).Close,
 		release:     (*containerLock).release,
 		status:      liveStatus,
+		deps:        func(uuid string) ([]uint64, error) { return targetDeps(mapperControl, uuid) },
+		remove: func(ctx context.Context, made *dmcrypt.Mapping) error {
+			return removeMapping(ctx, made, liveCloseSteps())
+		},
 	})
 }
 
@@ -210,6 +218,10 @@ type openSteps struct {
 	closeVolume func(v *luks2.Volume) error
 	release     func(l *containerLock) error
 	status      func(uuid string) (*unix.DmIoctl, error)
+	// deps returns the numbers of the devices that the target with the UUID is on.
+	deps func(uuid string) ([]uint64, error)
+	// remove removes a mapping that activate made.
+	remove func(ctx context.Context, made *dmcrypt.Mapping) error
 }
 
 // openMapping is Open with its steps given.
@@ -218,14 +230,14 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		return errNilKey
 	}
 	mapped := false
-	err := withLockedVolume(ctx, device, readWrite, steps.closeVolume, steps.release, func(v *luks2.Volume) error {
-		volumeKey, err := v.Unlock(ctx, lentKey{key})
+	err := withLockedVolume(ctx, device, readWrite, steps.closeVolume, steps.release, func(c checkedContainer) error {
+		volumeKey, err := c.header.Unlock(ctx, lentKey{key})
 		if err != nil {
 			return err
 		}
 		defer volumeKey.Destroy()
 
-		header, err := v.Header(ctx)
+		header, err := c.header.Header(ctx)
 		if err != nil {
 			return err
 		}
@@ -260,7 +272,8 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 			// a later one.
 			return &dmcrypt.Error{Op: "Activate", Kind: done}
 		}
-		if _, err := steps.activate(ctx, v, volumeKey, name); err != nil {
+		made, err := steps.activate(ctx, c.volume, volumeKey, name)
+		if err != nil {
 			if madeNothing(err) {
 				// What is there is healthy, or was left before: two opens can hold the
 				// header's shared lock at once.
@@ -270,6 +283,9 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 				return errors.Join(err, left)
 			}
 			return err
+		}
+		if refusal := confirmActivation(ctx, steps, made, uuid, c.rdev); refusal != nil {
+			return refusal
 		}
 		mapped = true
 		return nil
@@ -282,6 +298,37 @@ func openMapping(ctx context.Context, device, name string, key enclave.ByteAcces
 		return nil
 	}
 	return err
+}
+
+// confirmActivation reports whether made, which an activation has just returned, is what
+// the checked header describes: a target with the UUID that follows from it, on the device
+// rdev itself. go-luks2 reads the header again to activate it, and a host that shares the
+// device and none of its locks can have written another by then. A target on any other
+// device is on an integrity layer. One that is not as it should be, or that nobody can
+// answer for, is removed again.
+func confirmActivation(ctx context.Context, steps openSteps, made *dmcrypt.Mapping, uuid string, rdev uint64) error {
+	refusal := func() error {
+		if made.UUID != uuid {
+			return fmt.Errorf("the LUKS header changed while the container was opened: the mapping has the UUID %q, want %q", made.UUID, uuid)
+		}
+		on, err := steps.deps(uuid)
+		if err != nil {
+			return fmt.Errorf("the mapping %q was made, but not what it is on: %w", made.Name, err)
+		}
+		if len(on) != 1 || on[0] != rdev {
+			return fmt.Errorf("the LUKS header changed while the container was opened: the mapping %q is not on the device itself: %w", made.Name, errIntegrity)
+		}
+		return nil
+	}()
+	if refusal == nil {
+		return nil
+	}
+	// A context that is done by now must not keep the mapping alive.
+	if err := steps.remove(context.WithoutCancel(ctx), made); err != nil {
+		return errors.Join(refusal, fmt.Errorf("%w: the mapping %q with the UUID %q, which this open made: %w",
+			dmcrypt.ErrStillLive, made.Name, made.UUID, err))
+	}
+	return refusal
 }
 
 // madeNothing reports whether err, which dmcrypt.Activate returned, shows that the
@@ -392,6 +439,46 @@ func targetRequest(uuid string) unix.DmIoctl {
 	return argument
 }
 
+// targetDeps returns the numbers of the devices that the live table of the target with the
+// UUID is on. No answer, and no target, is an error.
+func targetDeps(control, uuid string) ([]uint64, error) {
+	// #nosec G304 -- mapperControl, or a test's own file.
+	file, err := os.Open(control)
+	if err != nil {
+		return nil, fmt.Errorf("opening device-mapper's control device: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	for {
+		request := depsRequest{argument: targetRequest(uuid)}
+		request.argument.Data_size = uint32(unsafe.Sizeof(request))
+		request.argument.Data_start = unix.SizeofDmIoctl
+		switch errno := sendTargetRequest(file, unix.DM_TABLE_DEPS, &request.argument); errno {
+		case 0:
+			return request.devices()
+		case unix.EINTR:
+		default:
+			return nil, fmt.Errorf("asking device-mapper what a target is on: %w", errno)
+		}
+	}
+}
+
+// depsRequest is a DM_TABLE_DEPS request with room for its answer, the kernel's struct
+// dm_target_deps. The target of a LUKS container is on one device.
+type depsRequest struct {
+	argument unix.DmIoctl
+	count    uint32
+	_        uint32
+	numbers  [8]uint64
+}
+
+// devices returns the answer.
+func (r *depsRequest) devices() ([]uint64, error) {
+	if r.argument.Flags&unix.DM_BUFFER_FULL_FLAG != 0 || r.argument.Data_start != unix.SizeofDmIoctl || int(r.count) > len(r.numbers) {
+		return nil, fmt.Errorf("device-mapper's answer to what a target is on, %d devices, is not one this package can read", r.count)
+	}
+	return slices.Clone(r.numbers[:r.count]), nil
+}
+
 // sendTargetRequest makes one device-mapper request. The kernel reads and writes the
 // argument.Data_size bytes that start at argument.
 func sendTargetRequest(control *os.File, request uintptr, argument *unix.DmIoctl) unix.Errno {
@@ -402,15 +489,27 @@ func sendTargetRequest(control *os.File, request uintptr, argument *unix.DmIoctl
 
 // withCheckedVolume runs op on a container whose header has passed
 // refuseIntegrity, and keeps that header from being rewritten until op has
-// returned: go-luks2 reads it again for every call op makes.
+// returned. v is over a copy of the header (withHeaderCopy), so what op uses is what was
+// checked, also where a host that does not share the locks writes the device.
 func withCheckedVolume(ctx context.Context, device string, mode access, op func(v *luks2.Volume) error) error {
-	return withLockedVolume(ctx, device, mode, (*luks2.Volume).Close, (*containerLock).release, op)
+	return withLockedVolume(ctx, device, mode, (*luks2.Volume).Close, (*containerLock).release, func(c checkedContainer) error {
+		return op(c.header)
+	})
+}
+
+// checkedContainer is a container that an operation has locked and checked.
+type checkedContainer struct {
+	// header is over the copy of the header that was checked (withHeaderCopy).
+	header *luks2.Volume
+	// volume is the device itself, whose header another host can still write.
+	volume *luks2.Volume
+	rdev   uint64
 }
 
 // withLockedVolume is withCheckedVolume with the volume's close and the lock's release given. The lock
 // is released and the volume closed even when op panics, as it does when the
 // caller's key does; the panic goes on to the caller.
-func withLockedVolume(ctx context.Context, device string, mode access, closeVolume func(*luks2.Volume) error, release func(*containerLock) error, op func(v *luks2.Volume) error) (err error) {
+func withLockedVolume(ctx context.Context, device string, mode access, closeVolume func(*luks2.Volume) error, release func(*containerLock) error, op func(c checkedContainer) error) (err error) {
 	lock, err := lockContainer(ctx, device, mode, cryptsetupLockDir, lockWait, release)
 	if err != nil {
 		return err
@@ -422,10 +521,9 @@ func withLockedVolume(ctx context.Context, device string, mode access, closeVolu
 	}()
 
 	err = withVolumeClosedBy(ctx, lock.path(), mode, closeVolume, func(v *luks2.Volume) error {
-		if refusal := refuseIntegrity(ctx, v); refusal != nil {
-			return refusal
-		}
-		return op(v)
+		return withHeaderCopy(ctx, lock.node, func(header *luks2.Volume) error {
+			return op(checkedContainer{header: header, volume: v, rdev: lock.rdev})
+		})
 	})
 	if err != nil {
 		err = fmt.Errorf("%s: %w", device, newRenamer(lock.path(), device).rename(err))
@@ -602,27 +700,37 @@ func (r renamer) translate(err error) (bool, error) {
 	return true, t
 }
 
-// refuseIntegrity returns errIntegrity when any segment of the volume's header
-// declares dm-integrity. It reads the header's JSON because luks2.Segment does
-// not carry the integrity member, and luks2.Target, which does, needs an
-// unlocked key. It decodes into maps because LUKS2 names are case-sensitive and
-// Go's matching of struct fields is not.
-func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
+// headerObjects returns the objects of one section of the volume's header, "segments" or
+// "keyslots". It decodes into maps because LUKS2 names are case-sensitive and Go's matching
+// of struct fields is not.
+func headerObjects(ctx context.Context, v *luks2.Volume, section string) (map[string]map[string]json.RawMessage, error) {
 	header, err := v.Header(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	raw, err := header.MarshalJSON()
 	if err != nil {
-		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+		return nil, fmt.Errorf("reading the LUKS header's %s: %w", section, err)
 	}
 	var metadata map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &metadata); err != nil {
-		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+		return nil, fmt.Errorf("reading the LUKS header's %s: %w", section, err)
 	}
-	var segments map[string]map[string]json.RawMessage
-	if err := json.Unmarshal(metadata["segments"], &segments); err != nil {
-		return fmt.Errorf("reading the LUKS header's segments: %w", err)
+	var objects map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(metadata[section], &objects); err != nil {
+		return nil, fmt.Errorf("reading the LUKS header's %s: %w", section, err)
+	}
+	return objects, nil
+}
+
+// refuseIntegrity returns errIntegrity when any segment of the volume's header
+// declares dm-integrity. It reads the header's JSON because luks2.Segment does
+// not carry the integrity member, and luks2.Target, which does, needs an
+// unlocked key.
+func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
+	segments, err := headerObjects(ctx, v, "segments")
+	if err != nil {
+		return err
 	}
 	for id, segment := range segments {
 		if _, ok := segment["integrity"]; ok {
@@ -630,6 +738,124 @@ func refuseIntegrity(ctx context.Context, v *luks2.Volume) error {
 		}
 	}
 	return nil
+}
+
+// What a LUKS2 header can take up at the start of its device: two copies of the metadata,
+// of 4 MiB each at most, and the area of the keyslots after them, of 128 MiB at most.
+const (
+	maxMetadataBytes = 2 * 4 << 20
+	maxHeaderBytes   = maxMetadataBytes + 128<<20
+)
+
+// withHeaderCopy runs op on a volume over a private copy of the header that is on node, once
+// refuseIntegrity has passed that copy. go-luks2 reads the header anew in each call, and the
+// locks on node keep out only the writers of this host: on a device that another host has
+// too, what is checked on the device need not be what is used from it. Nobody writes the copy.
+//
+// The copy has the size of the device and is empty after the header, so only the metadata
+// and the areas of the keyslots take up memory. They are as encrypted as on the device.
+func withHeaderCopy(ctx context.Context, node *os.File, op func(header *luks2.Volume) error) error {
+	unreadable := func(err error) error {
+		return &luks2.Error{Op: "Volume.Header", Path: node.Name(), Kind: luks2.ErrIO, Detail: "could not copy the header", Err: err}
+	}
+	size, err := node.Seek(0, io.SeekEnd)
+	if err != nil {
+		return unreadable(err)
+	}
+	private, err := newMemoryFile("luks-header", size)
+	if err != nil {
+		return unreadable(err)
+	}
+	defer func() { _ = private.Close() }() // memory, which is given up whatever Close reports
+	copyArea := func(offset, length int64) error {
+		if _, err := io.Copy(io.NewOffsetWriter(private, offset), io.NewSectionReader(node, offset, length)); err != nil {
+			return unreadable(err)
+		}
+		return nil
+	}
+
+	if err := copyArea(0, min(size, maxMetadataBytes)); err != nil {
+		return err
+	}
+	path := descriptorPath(private)
+	err = withVolume(ctx, path, readOnly, func(header *luks2.Volume) error {
+		if refusal := refuseIntegrity(ctx, header); refusal != nil {
+			return refusal
+		}
+		areas, err := keyslotAreas(ctx, header)
+		if err != nil {
+			return err
+		}
+		for _, area := range areas {
+			if err := copyArea(area.offset, area.length); err != nil {
+				return err
+			}
+		}
+		return op(header)
+	})
+	return newRenamer(path, node.Name()).rename(err)
+}
+
+// newMemoryFile returns an empty file of the size, in memory and without a name.
+func newMemoryFile(name string, size int64) (*os.File, error) {
+	fd, err := unix.MemfdCreate(name, unix.MFD_CLOEXEC|unix.MFD_NOEXEC_SEAL)
+	if errors.Is(err, unix.EINVAL) { // a kernel before 6.3 does not know MFD_NOEXEC_SEAL
+		fd, err = unix.MemfdCreate(name, unix.MFD_CLOEXEC)
+	}
+	if err != nil {
+		return nil, os.NewSyscallError("memfd_create", err)
+	}
+	file := os.NewFile(uintptr(fd), name) // #nosec G115 -- a descriptor the kernel just returned
+	if err := file.Truncate(size); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
+}
+
+// keyslotArea is where the key material of one keyslot is on the device.
+type keyslotArea struct{ offset, length int64 }
+
+// keyslotAreas returns the areas of the volume's keyslots that a passphrase can open. One
+// that is not in the space of a header is refused.
+func keyslotAreas(ctx context.Context, v *luks2.Volume) ([]keyslotArea, error) {
+	keyslots, err := headerObjects(ctx, v, "keyslots")
+	if err != nil {
+		return nil, err
+	}
+	var areas []keyslotArea
+	for id, keyslot := range keyslots {
+		var kind string
+		if err := json.Unmarshal(keyslot["type"], &kind); err != nil {
+			return nil, fmt.Errorf("reading the type of the LUKS keyslot %s: %w", id, err)
+		}
+		if kind != "luks2" { // the state of a reencryption, which holds no key
+			continue
+		}
+		var area map[string]json.RawMessage
+		if err := json.Unmarshal(keyslot["area"], &area); err != nil {
+			return nil, fmt.Errorf("reading the area of the LUKS keyslot %s: %w", id, err)
+		}
+		offset, offsetErr := headerNumber(area["offset"])
+		length, lengthErr := headerNumber(area["size"])
+		if err := errors.Join(offsetErr, lengthErr); err != nil {
+			return nil, fmt.Errorf("reading the area of the LUKS keyslot %s: %w", id, err)
+		}
+		if offset > maxHeaderBytes || length > maxHeaderBytes-offset {
+			return nil, fmt.Errorf("the LUKS keyslot %s is at %d+%d, which is outside the header: %w", id, offset, length, luks2.ErrInvalidHeader)
+		}
+		areas = append(areas, keyslotArea{offset, length})
+	}
+	return areas, nil
+}
+
+// headerNumber reads a size or an offset, which LUKS2 writes as a string of digits.
+func headerNumber(raw json.RawMessage) (int64, error) {
+	var digits string
+	if err := json.Unmarshal(raw, &digits); err != nil {
+		return 0, err
+	}
+	number, err := strconv.ParseUint(digits, 10, 63)
+	return int64(number), err // #nosec G115 -- parsed into 63 bits
 }
 
 // Close removes the plaintext mapping called name.
