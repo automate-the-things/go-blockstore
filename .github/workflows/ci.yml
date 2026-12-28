@@ -322,7 +322,8 @@ jobs:
               fi
             done < "$dir/all" || echo "::warning::could not read the list of files: full CI"
           fi
-          if [ -s "$dir/stderr" ]; then
+          # Without a directory this would be /stderr, a file of the host.
+          if [ -n "$dir" ] && [ -s "$dir/stderr" ]; then
             show "git said" "$(cat "$dir/stderr")"
           fi
           echo "docs_only=$docs_only"

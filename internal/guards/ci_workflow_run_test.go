@@ -135,6 +135,7 @@ type ciScenario struct {
 	step     string   // the id of the one step that has env and unset; empty for every step
 	env      []string // more environment
 	unset    string   // a variable that is not there
+	traced   bool     // bash can write what the classify step does to a file: see ciTrace
 
 	given map[string]string // a variable of the changes job, instead of what its expression gives
 
@@ -1427,6 +1428,11 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		mistakes = append(mistakes,
 			mistake{"patterns as the host sets them", "changes", "          shopt -u nocasematch\n", "", ciCaseName})
 	}
+	// Only the trace shows which file the step looks at.
+	if scenario(t, "merge_group").traced {
+		mistakes = append(mistakes,
+			mistake{"a file of the host for what git says", "changes", `[ -n "$dir" ] && [ -s "$dir/stderr" ]`, `[ -s "$dir/stderr" ]`, "merge_group"})
+	}
 	// Only a git that computes the merge wants the contents.
 	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciLazyName }) {
 		mistakes = append(mistakes,
@@ -1849,7 +1855,8 @@ func ciScenarios(t *testing.T) []ciScenario {
 
 	// The same names, and a path with a backslash, where the host lets echo read
 	// escapes.
-	if echoesEscapes(t) {
+	newer := echoesEscapes(t)
+	if newer {
 		name := changing(ciEchoName, false, "docs/\n::error::b.go")
 		name.env = []string{ciEchoOption}
 		said := fetching(ciEchoFetchName, "git", `[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`)
@@ -1996,7 +2003,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 	}
 	path := ciPath(t)
 	for i := range scenarios {
-		scenarios[i].path = path
+		scenarios[i].path, scenarios[i].traced = path, newer
 	}
 	return scenarios
 }
@@ -2027,6 +2034,11 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 	}
 	if sc.wantLog != "" && !slices.Contains(strings.Split(run.log, "\n"), sc.wantLog) {
 		wrong = append(wrong, fmt.Errorf("the log has no line %q", sc.wantLog))
+	}
+	// Without a directory of its own the step has no file to look at. In the trace a
+	// path in the root directory is a word like any other.
+	if slices.Contains(strings.Fields(run.trace), "/stderr") {
+		wrong = append(wrong, errors.New("the classify step looks at /stderr, a file of the host"))
 	}
 	wrong = append(wrong, run.held...)
 	if len(run.left) > 0 {
@@ -2068,7 +2080,12 @@ type ciRun struct {
 	log      string   // what the simulated steps printed
 	left     []string // what the steps left in the temporary directory of the host
 	held     []error  // steps that did not end, or that left a process behind
+	trace    string   // the commands of the classify step as bash ran them, where the scenario is traced
 }
+
+// ciTrace makes bash write its trace to descriptor 5, the first one after those of
+// runCIHeld, and not to the log. A bash before 4.1 knows no such variable.
+const ciTrace = "BASH_XTRACEFD=5"
 
 // ciHostTemp and ciRunnerTemp are the temporary directories of a simulated run:
 // the host's, which nobody empties, and the one the runner empties for each job.
@@ -2289,8 +2306,26 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 				cmd.Env = append(cmd.Env, key+"="+value)
 			}
 		}
+		var trace *os.File
+		if sc.traced && id == "classify" {
+			var err error
+			if trace, err = os.Create(filepath.Join(work, "classify.trace")); err != nil {
+				breakf("%v", err)
+			}
+			cmd.Args = slices.Insert(cmd.Args, 1, "-x")
+			cmd.Env = append(cmd.Env, ciTrace)
+			cmd.ExtraFiles = []*os.File{trace}
+		}
 		printed, err := runCIHeld(cmd, sc, run)
 		run.log += string(printed)
+		if trace != nil {
+			trace.Close()
+			content, err := os.ReadFile(trace.Name())
+			if err != nil {
+				breakf("%v", err)
+			}
+			run.trace = string(content)
+		}
 		outcome, conclusion := "success", "success"
 		if err != nil {
 			var exit *exec.ExitError
@@ -2326,7 +2361,8 @@ const (
 // each one inherits descriptor 3, and has it open as long as it runs. A stand-in that
 // stalls reads from descriptor 4. Nothing comes there, but it ends with the patience
 // of the scenario, or when this function does, so that no mistake in the workflow
-// leaves a process on the machine of the test.
+// leaves a process on the machine of the test. The files that the command already has
+// follow from descriptor 5 on.
 func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
 	alive, inherited, err := os.Pipe()
 	if err != nil {
@@ -2340,7 +2376,7 @@ func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
 	}
 	defer nothing.Close()
 	defer hold.Close()
-	cmd.ExtraFiles = []*os.File{inherited, nothing}
+	cmd.ExtraFiles = append([]*os.File{inherited, nothing}, cmd.ExtraFiles...)
 	var letGo *time.Timer
 	if sc.patience > 0 {
 		letGo = time.AfterFunc(sc.patience, func() { hold.Close() })
@@ -2930,7 +2966,8 @@ func startsSessions(t *testing.T) bool {
 }
 
 // echoesEscapes reports whether bash takes ciEchoOption from the environment, for
-// a script that it runs as it runs a step. One from before 4.1 does not.
+// a script that it runs as it runs a step. One from before 4.1 does not, and does
+// not know the variable in ciTrace either.
 func echoesEscapes(t *testing.T) bool {
 	t.Helper()
 	home := t.TempDir()
@@ -2945,7 +2982,7 @@ func echoesEscapes(t *testing.T) bool {
 		t.Fatal(err)
 	}
 	if string(out) != "a\nb\n" {
-		ciWeaker(t, "this bash does not take an option from the environment, so nothing shows that no step prints a name with echo, or that the case of a name counts", "install bash 4.1 or newer")
+		ciWeaker(t, "this bash does not take an option from the environment, so nothing shows that no step prints a name with echo, that the case of a name counts, or that the classify step looks at no file of the host", "install bash 4.1 or newer")
 		return false
 	}
 	return true
