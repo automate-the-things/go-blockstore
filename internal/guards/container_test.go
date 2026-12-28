@@ -88,12 +88,14 @@ func TestContainerSuiteReachesNoDocker(t *testing.T) {
 	}
 	const run = "\tdocker run --rm \\\n"
 	for _, c := range []struct {
-		name, old, broken string
-		open, reached     bool
+		name, old, broken   string
+		open, dead, reached bool
 	}{
 		{name: "a stand-in that cannot run"},
-		// What the check is there for: this caller has its whole PATH behind the stand-ins.
-		{name: "the PATH of the caller behind it", open: true, reached: true},
+		// What the check is there for: this caller has another docker behind the stand-ins.
+		{name: "another docker behind it", open: true, reached: true},
+		// Where no stand-in can run, that one cannot either. The next one is the real one.
+		{name: "another docker behind it that cannot run", open: true, dead: true},
 		{name: "a docker by its path in the recipe", old: run, broken: strings.Replace(run, "docker", "/usr/bin/docker", 1)},
 		{name: "a docker by its path when the Makefile is read", old: "GO_VERSION := ", broken: "SEEN := $(shell /usr/bin/docker info)\nGO_VERSION := "},
 	} {
@@ -105,13 +107,24 @@ func TestContainerSuiteReachesNoDocker(t *testing.T) {
 					t.Fatalf("the Makefile does not hold %q", c.old)
 				}
 			}
-			host := t.TempDir()
-			called := filepath.Join(host, "called")
+			// host stands for the docker that a PATH finds first, and next for the one after it.
+			host, next := t.TempDir(), t.TempDir()
+			called, calledNext := filepath.Join(host, "called"), filepath.Join(next, "called")
 			ciProgram(t, filepath.Join(host, "docker"), "#!/bin/sh\necho \"$*\" >> '"+called+"'\n")
-			err := checkContainerCI(t, containerRun{
-				make: gnu, root: root, makefile: makefile, env: []string{"CI=true"}, disabled: c.old == "", open: c.open,
-				path: host + string(os.PathListSeparator) + os.Getenv("PATH"),
-			})
+			ciProgram(t, filepath.Join(next, "docker"), "#!/bin/sh\necho \"$*\" >> '"+calledNext+"'\n")
+			if c.dead {
+				if err := os.Chmod(filepath.Join(host, "docker"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target := containerRun{
+				make: gnu, root: root, makefile: makefile, env: []string{"CI=true"}, disabled: c.old == "",
+				path: strings.Join([]string{host, next, os.Getenv("PATH")}, string(os.PathListSeparator)),
+			}
+			if c.open {
+				target.behind = host
+			}
+			err := checkContainerCI(t, target)
 			if err == nil || errors.Is(err, errContainerCI) {
 				t.Errorf("the target ended with %v, want an error of its own", err)
 			}
@@ -120,6 +133,9 @@ func TestContainerSuiteReachesNoDocker(t *testing.T) {
 			}
 			if _, err := os.Lstat(called); (err == nil) != c.reached {
 				t.Errorf("the docker of the host was called: %t, want %t", err == nil, c.reached)
+			}
+			if _, err := os.Lstat(calledNext); err == nil {
+				t.Error("the docker of the host that comes next was called, and it could be the real one")
 			}
 		})
 	}
@@ -139,9 +155,9 @@ type containerRun struct {
 	make           string // GNU make
 	root, makefile string
 	env            []string // more variables of the caller
-	path           string   // the PATH of the caller; empty for the one of this process
+	path           string   // the PATH of the caller, for containerTools; empty for the one of this process
 	disabled       bool     // the docker of the test cannot run
-	open           bool     // the PATH of the caller comes behind the stand-ins
+	behind         string   // one directory that comes behind the stand-ins, or empty
 }
 
 // containerByPath returns the first line that names a program by its path: of the recipe
@@ -279,8 +295,8 @@ esac
 		}
 	}
 	path := bin
-	if run.open {
-		path += string(os.PathListSeparator) + caller
+	if run.behind != "" {
+		path += string(os.PathListSeparator) + run.behind
 	}
 	cmd := exec.Command(run.make, "-C", run.root, "-f", file, "test-container")
 	cmd.Env = append(ciCleanEnv(home), "PATH="+path, "ASKED="+asked)
