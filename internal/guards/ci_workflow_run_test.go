@@ -681,10 +681,10 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 	var distrust []string // the environment of a workspace of another user
 	// From the private repository where there is one: each try asks for the token.
 	cases = append(cases, ciCheckoutCase{name: ciRetryName, repo: p.dir, server: server, commit: commit, fetches: 3,
-		env: []string{ciFetches, "FAILING=2", ciStoring(t)}})
+		env: append(ciStoring(t), ciFetches, "FAILING=2")})
 	if server != "" {
 		cases = append(cases,
-			ciCheckoutCase{name: ciPrivateName, repo: p.dir, server: server, commit: commit, env: []string{ciStoring(t)}},
+			ciCheckoutCase{name: ciPrivateName, repo: p.dir, server: server, commit: commit, env: ciStoring(t)},
 			// git got an answer, and did not ask at a terminal for a better one.
 			ciCheckoutCase{name: "the repository is private, and the run has no token", repo: p.dir, server: server, commit: commit,
 				noToken: true, fails: "Authentication failed"})
@@ -1309,12 +1309,9 @@ func ciScenarios(t *testing.T) []ciScenario {
 	}
 	// Main asks git not to show that a submodule moved, and so does the host: git
 	// reads .gitmodules only where it has a working tree.
-	hiding := filepath.Join(t.TempDir(), "gitconfig")
-	if err := os.WriteFile(hiding, []byte("[diff] ignoreSubmodules = all\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	hiding := ciGlobal(t, "[diff] ignoreSubmodules = all\n")
 	hidden := func(sc ciScenario) ciScenario {
-		sc.env = []string{"GIT_CONFIG_GLOBAL=" + hiding}
+		sc.env = hiding
 		return sc
 	}
 	hideSubmodule := func(r *ciRepo) {
@@ -1526,7 +1523,7 @@ func ciScenarios(t *testing.T) []ciScenario {
 
 	if server := ciPrivate(t, docs.dir); server != "" {
 		private := pull(ciPrivateName, docs, true)
-		private.server, private.env = server, []string{ciStoring(t)}
+		private.server, private.env = server, ciStoring(t)
 		refused := pull("the repository is private, and the event has no token", docs, false)
 		refused.server, refused.given = server, map[string]string{"TOKEN": ""}
 		scenarios = append(scenarios, private, refused)
@@ -2461,13 +2458,21 @@ func ciPrivate(t *testing.T, repo string) string {
 
 // ciStoring is the environment of a host with a credential helper of its own, which
 // stores what it is given.
-func ciStoring(t *testing.T) string {
+func ciStoring(t *testing.T) []string {
 	t.Helper()
-	config := filepath.Join(t.TempDir(), "gitconfig")
-	if err := os.WriteFile(config, []byte(`[credential] helper = "!f() { cat >> \"$TMPDIR/stored\"; }; f"`+"\n"), 0o600); err != nil {
+	return ciGlobal(t, `[credential] helper = "!f() { cat >> \"$TMPDIR/stored\"; }; f"`+"\n")
+}
+
+// ciGlobal is the environment of a host whose git has this global configuration. The
+// variable for it came with 2.32. A git without it looks in the other directory.
+func ciGlobal(t *testing.T, text string) []string {
+	t.Helper()
+	home := t.TempDir()
+	config := filepath.Join(home, "git", "config")
+	if err := errors.Join(os.Mkdir(filepath.Dir(config), 0o700), os.WriteFile(config, []byte(text), 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	return "GIT_CONFIG_GLOBAL=" + config
+	return []string{"GIT_CONFIG_GLOBAL=" + config, "XDG_CONFIG_HOME=" + home}
 }
 
 // refusesOthers reports whether git, told by ciOthers that a repository belongs to

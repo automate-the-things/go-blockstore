@@ -482,10 +482,14 @@ separate nodes, are what separate tenants here.
 `go test ./...` runs the whole suite against fakes — no root, no LVM, no block
 devices. On a Unix host the tests in `internal/guards` also run shell steps of
 `.github/workflows/ci.yml`: they need `bash`, `git`, `jq` and a UTF-8 locale such
-as `C.UTF-8`, beside `go` and the host's own `awk`, `cat`, `grep`, `mkdir`,
-`mktemp`, `od`, `rm` and `sed`. They fail where one is missing. They call `locale`
-where there is one, to find a UTF-8 locale of another name. With a `git` before
-2.38 they check less, and in CI that is a failure.
+as `C.UTF-8`, beside `go` and the host's own `awk`, `cat`, `cut`, `find`, `grep`,
+`mkdir`, `mktemp`, `od`, `rm`, `sed`, `sleep` and `wc`. They fail where one is
+missing. They call `locale` where there is one, to find a UTF-8 locale of another
+name. With a `git` before 2.38 they check less, with one before 2.35.2 or 2.31
+less again, and also with a `bash` before 4.1 or a `git` without its HTTP server.
+In CI each of these is a failure, and so is a Linux host without
+`/proc/self/mountinfo`. Other systems have no such file, and the tests use a
+prepared one there.
 
 The tests that drive real LVM, LUKS and filesystems are selected by a build tag
 rather than skipped at run time, so a suite that cannot run fails instead of
