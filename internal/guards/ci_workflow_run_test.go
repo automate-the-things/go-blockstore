@@ -60,6 +60,17 @@ const ciHalfName = "Go file after a page with half a character"
 // host whose git has no HTTP server does not have it: see ciPrivate.
 const ciPrivateName = "the repository is private"
 
+// These scenarios have ciEchoOption. A host whose bash does not take the option from
+// there does not have them: see echoesEscapes.
+const (
+	ciEchoName      = "echo reads escapes, Go file with a command in its name"
+	ciEchoFetchName = "echo reads escapes, the fetch fails with a command in a name"
+	ciEchoPathName  = "echo reads escapes, RUNNER_TEMP holds a backslash"
+)
+
+// ciEchoOption makes the echo of bash read the escapes in what it prints.
+const ciEchoOption = "BASHOPTS=xpg_echo"
+
 // ciSecret stands for the token of the run.
 const ciSecret = "the-token-of-the-run"
 
@@ -1018,7 +1029,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"step of the outcome", "changes", "steps.fetch.outcome", "steps.fetchX.outcome", docsOnly},
 		{"conclusion for the outcome", "changes", "steps.fetch.outcome", "steps.fetch.conclusion", "the fetch fails and leaves everything"},
 		{"repository the step reads", "changes", " GIT_DIR: ${{", " GIT_DIRX: ${{", docsOnly},
-		{"output of the repository", "changes", `echo "git_dir=`, `echo "git_dirX=`, docsOnly},
+		{"output of the repository", "changes", `printf 'git_dir=`, `printf 'git_dirX=`, docsOnly},
 		{"server the fetch reads", "changes", " SERVER: ${{", " SERVERX: ${{", docsOnly},
 		{"repository the fetch reads", "changes", " REPOSITORY: ${{", " REPOSITORYX: ${{", docsOnly},
 		{"commit the fetch reads", "changes", " COMMIT: ${{", " COMMITX: ${{", docsOnly},
@@ -1072,6 +1083,14 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"gate variable of docs_only", "ci-gate", "DOCS_ONLY: ${{", "DOCS_ONLYX: ${{", docsOnly},
 		{"output the gate reads", "ci-gate", "outputs.docs_only }}", "outputs.docs_onlyX }}", docsOnly},
 		{"job of the output the gate reads", "ci-gate", "needs.changes.outputs", "needs.changesX.outputs", docsOnly},
+	}
+	// Only a shell that reads the escapes in what it echoes shows these.
+	if slices.ContainsFunc(scenarios, func(sc ciScenario) bool { return sc.name == ciEchoName }) {
+		const prints, echoes = `printf '%s: %s\n' "$1" "${text//'##['/'##\['}"`, `echo "$1: ${text//'##['/'##\['}"`
+		mistakes = append(mistakes,
+			inStep("Fetch the commits", mistake{"what git says of the fetch printed with echo", "changes", prints, echoes, ciEchoFetchName}),
+			inStep(classify, mistake{"a name printed with echo", "changes", prints, echoes, ciEchoName}),
+			mistake{"the path of the repository written with echo", "changes", `printf 'git_dir=%s\n' "$GIT_DIR"`, `echo "git_dir=$GIT_DIR"`, ciEchoPathName})
 	}
 	// A bash that keeps every name is right without the setting, too, and must show
 	// it. For any other bash this is a mistake like the rest.
@@ -1405,6 +1424,22 @@ func ciScenarios(t *testing.T) []ciScenario {
 	scenarios = append(scenarios, warned,
 		fetching("the fetch fails with a command in a name", "git",
 			`[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`))
+
+	// The same names, and a path with a backslash, where the host lets echo read
+	// escapes.
+	if echoesEscapes(t) {
+		name := changing(ciEchoName, false, "docs/\n::error::b.go")
+		name.env = []string{ciEchoOption}
+		said := fetching(ciEchoFetchName, "git", `[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`)
+		said.env = append(said.env, ciEchoOption)
+		path := pull(ciEchoPathName, docs, true)
+		temp := filepath.Join(t.TempDir(), `a\nb`)
+		if err := os.Mkdir(temp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path.env = []string{ciEchoOption, "RUNNER_TEMP=" + temp}
+		scenarios = append(scenarios, name, said, path)
+	}
 
 	if server := ciPrivate(t, docs.dir); server != "" {
 		private := pull(ciPrivateName, docs, true)
@@ -1850,8 +1885,8 @@ func ciLive(stream string) []string {
 	return live
 }
 
-// ciOutput finds the outputs that the shell of a step writes.
-var ciOutput = regexp.MustCompile(`(?m)echo "([a-z_]+)=[^"]*" >> "\$GITHUB_OUTPUT"$`)
+// ciOutput finds the outputs that the shell of a step writes, with echo or with printf.
+var ciOutput = regexp.MustCompile(`(?m)(?:echo "|printf ')([a-z_]+)=[^"']*["'].* >> "\$GITHUB_OUTPUT"$`)
 
 // readCIOutput reads what a step wrote to GITHUB_OUTPUT or GITHUB_ENV, in the two forms
 // that the host takes: name=value on one line, and name<<delimiter with the lines of
@@ -2321,6 +2356,28 @@ func refusesOthers(t *testing.T, r *ciRepo) bool {
 }
 
 // ciHolding lists the files under a directory that hold a text.
+// echoesEscapes reports whether bash takes ciEchoOption from the environment, for
+// a script that it runs as it runs a step. One from before 4.1 does not.
+func echoesEscapes(t *testing.T) bool {
+	t.Helper()
+	home := t.TempDir()
+	script := filepath.Join(home, "step.sh")
+	if err := os.WriteFile(script, []byte(`echo 'a\nb'`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-e", script)
+	cmd.Env = append(ciCleanEnv(home), ciEchoOption)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "a\nb\n" {
+		ciWeaker(t, "this bash does not take an option from the environment, so nothing shows that no step prints a name with echo", "install bash 4.1 or newer")
+		return false
+	}
+	return true
+}
+
 func ciHolding(dir, text string) ([]string, error) {
 	var held []string
 	tree := os.DirFS(dir)

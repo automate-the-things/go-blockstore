@@ -153,7 +153,7 @@ jobs:
           show() {
             local text
             printf -v text '%q' "$2"
-            echo "$1: ${text//'##['/'##\['}"
+            printf '%s: %s\n' "$1" "${text//'##['/'##\['}"
           }
           # git runs this when the server wants to know who asks. The token is in no
           # argument and in no file. The empty helper comes first and drops those of
@@ -164,7 +164,7 @@ jobs:
           # runner empties RUNNER_TEMP for each job.
           GIT_DIR=$(mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX")
           export GIT_DIR
-          echo "git_dir=$GIT_DIR" >> "$GITHUB_OUTPUT"
+          printf 'git_dir=%s\n' "$GIT_DIR" >> "$GITHUB_OUTPUT"
           # HEAD becomes the commit of the event, as a checkout would leave it.
           status=0
           said=$({
@@ -198,11 +198,12 @@ jobs:
           dir=
           # The host takes a line that starts with `::`, or holds `##[`, as a
           # command, and a file name can hold a newline. %q leaves one line, but
-          # not every `[` escaped.
+          # not every `[` escaped. Then printf and not echo, which reads the escapes
+          # again where the host sets the option xpg_echo of bash.
           show() {
             local text
             printf -v text '%q' "$2"
-            echo "$1: ${text//'##['/'##\['}"
+            printf '%s: %s\n' "$1" "${text//'##['/'##\['}"
           }
           if [ "$EVENT" != pull_request ]; then
             echo "event $EVENT: full CI"
