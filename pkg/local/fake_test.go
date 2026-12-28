@@ -106,6 +106,10 @@ type fakeRunner struct {
 	// made under this provider's name, over this provider's device.
 	luksUUID map[string]string
 
+	// Devices whose header UUID cannot be read while the rest of the header
+	// can: the read that decides whether an open mapping is the volume's fails.
+	luksUUIDFails map[string]bool
+
 	// Data offsets for containers whose header is NOT the one this provider
 	// formats — a volume restored from somebody else's snapshot. A container
 	// absent from here reports luksHeaderBytes.
@@ -152,6 +156,7 @@ func newFakeRunner() *fakeRunner {
 		luksBacking:   map[string]string{},
 		luksNoUUID:    map[string]bool{},
 		luksUUID:      map[string]string{},
+		luksUUIDFails: map[string]bool{},
 		luksOffsets:   map[string]int64{},
 		luksWrongKey:  map[string]bool{},
 		luksDumpFails: map[string]bool{},
@@ -314,6 +319,14 @@ func (f *fakeRunner) withoutUUID(names ...string) *fakeRunner {
 	for _, name := range names {
 		f.luksNoUUID[name] = true
 	}
+	return f
+}
+
+// withHeaderUUIDFailure makes reading the UUID in a device's header fail.
+func (f *fakeRunner) withHeaderUUIDFailure(device string) *fakeRunner {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.luksUUIDFails[device] = true
 	return f
 }
 
@@ -530,7 +543,7 @@ func (f *fakeRunner) luks(args []string, _ []byte) ([]byte, error) {
 
 	case "header-uuid":
 		f.mu.Lock()
-		gone := f.luksDumpFails[target]
+		gone := f.luksDumpFails[target] || f.luksUUIDFails[target]
 		f.mu.Unlock()
 		if gone {
 			return nil, fmt.Errorf("device %s does not exist or access denied", target)

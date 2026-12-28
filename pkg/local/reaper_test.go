@@ -207,6 +207,42 @@ func TestReaperDoesNotAttributeAMappingWithoutAUUID(t *testing.T) {
 	}
 }
 
+// A mapping over the volume's own device whose UUID is not the one a LUKS2
+// mapping of the volume's header has under that name is not this provider's,
+// whatever the volume records about who unlocked it.
+func TestReaperDoesNotAttributeAMappingOfAnotherHeader(t *testing.T) {
+	cases := map[string]struct {
+		uuid       string
+		unreadable bool
+		expect     string
+	}{
+		"a linear mapping":             {uuid: "LVM-0000000000000000000000000000000000000000000000000000000000000000", expect: "left as it is"},
+		"a mapping of another header":  {uuid: "CRYPT-LUKS2-11111111111111111111111111111111-bs-vg0_data", expect: "left as it is"},
+		"a header that cannot be read": {unreadable: true, expect: "is not known"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, runner := mappedProvider(t, []string{unlockedBy(thisNode, priorBoot)})
+			runner.withMappingsBackedBy(map[string]string{"bs-vg0_data": "/dev/mapper/vg0-data"}).
+				withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
+			if tc.unreadable {
+				runner.withHeaderUUIDFailure("/dev/vg0/data")
+			} else {
+				runner.withMappingUUID("bs-vg0_data", tc.uuid)
+			}
+
+			finding := findingFor(t, mustInspect(t, p))
+			if finding.Verdict != VerdictUnattributable {
+				t.Fatalf("verdict = %q, want %q: %s", finding.Verdict, VerdictUnattributable, finding)
+			}
+			if !strings.Contains(finding.Reason, tc.expect) {
+				t.Errorf("the reason does not say %q: %s", tc.expect, finding.Reason)
+			}
+			assertNothingClosed(t, runner)
+		})
+	}
+}
+
 // TestReaperReportsButDoesNotRemoveByDefault pins the default. Reporting is
 // useful on its own and cannot destroy anything; removal is opt-in.
 func TestReaperReportsButDoesNotRemoveByDefault(t *testing.T) {
