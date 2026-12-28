@@ -867,7 +867,7 @@ func (Native) TestKey(ctx context.Context, device string, key enclave.ByteAccess
 // of neither the old layout nor the new one.
 func (Native) DataOffset(ctx context.Context, device string) (int64, error) {
 	var offset int64
-	err := withVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
+	_, err := withPinnedVolume(ctx, device, func(v *luks2.Volume) error {
 		header, err := v.Header(ctx)
 		if err != nil {
 			return err
@@ -891,11 +891,11 @@ func (Native) DataOffset(ctx context.Context, device string) (int64, error) {
 	return offset, nil
 }
 
-// HeaderUUID reports the UUID in a container's header. Like DataOffset it needs
-// no passphrase, and the device has to exist.
-func (Native) HeaderUUID(ctx context.Context, device string) (string, error) {
+// HeaderUUID reports the UUID in a container's header, and the Identity of the device it
+// read that from. Like DataOffset it needs no passphrase, and the device has to exist.
+func (Native) HeaderUUID(ctx context.Context, device string) (string, string, error) {
 	var uuid string
-	err := withVolume(ctx, device, readOnly, func(v *luks2.Volume) error {
+	rdev, err := withPinnedVolume(ctx, device, func(v *luks2.Volume) error {
 		header, err := v.Header(ctx)
 		if err != nil {
 			return err
@@ -903,7 +903,37 @@ func (Native) HeaderUUID(ctx context.Context, device string) (string, error) {
 		uuid = header.UUID()
 		return nil
 	})
-	return uuid, err
+	if err != nil {
+		return "", "", err
+	}
+	if rdev == noDevice {
+		return uuid, "", nil
+	}
+	return uuid, formatDeviceID(rdev), nil
+}
+
+// withPinnedVolume runs op on a read-only volume of what device leads to when it is opened,
+// and returns that device's number. The path is resolved once, by openNode, as for TestKey.
+func withPinnedVolume(ctx context.Context, device string, op func(v *luks2.Volume) error) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return noDevice, &luks2.Error{Op: "Open", Path: device, Kind: err}
+	}
+	node, rdev, err := openNode(device, readOnly)
+	if err != nil {
+		return noDevice, err
+	}
+	defer func() { _ = node.Close() }() // it holds no lock, and nothing was written
+	return rdev, withVolumeOn(ctx, node, device, op)
+}
+
+// withVolumeOn runs op on a read-only volume of what node is open on, whatever has become
+// of device, the path it was opened by. Errors name device.
+func withVolumeOn(ctx context.Context, node *os.File, device string, op func(v *luks2.Volume) error) error {
+	path := descriptorPath(node)
+	if err := withVolume(ctx, path, readOnly, op); err != nil {
+		return fmt.Errorf("%s: %w", device, newRenamer(path, device).rename(err))
+	}
+	return nil
 }
 
 // Mapping reports whether a plaintext mapping exists under name, what it is

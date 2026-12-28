@@ -178,11 +178,11 @@ func (f *fakeLUKS) DataOffset(_ context.Context, device string) (int64, error) {
 // fakeHeaderUUID is the UUID in the header of every container the fake formats.
 const fakeHeaderUUID = "00000000-0000-0000-0000-000000000000"
 
-func (f *fakeLUKS) HeaderUUID(_ context.Context, device string) (string, error) {
+func (f *fakeLUKS) HeaderUUID(_ context.Context, device string) (string, string, error) {
 	if err := f.record("header-uuid", device); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return fakeHeaderUUID, nil
+	return fakeHeaderUUID, fakeIdentity(device), nil
 }
 
 func (f *fakeLUKS) Mapping(_ context.Context, name string) (luks.MappingInfo, bool, error) {

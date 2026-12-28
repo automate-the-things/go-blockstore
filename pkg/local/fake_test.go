@@ -452,12 +452,12 @@ func fakeMappingUUID(name string) string {
 	return uuid
 }
 
-func (f *fakeRunner) HeaderUUID(ctx context.Context, device string) (string, error) {
+func (f *fakeRunner) HeaderUUID(ctx context.Context, device string) (string, string, error) {
 	out, err := f.Run(ctx, nil, luksBinary, "header-uuid", device)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(out)), fakeDeviceIdentity(device), nil
 }
 
 func (f *fakeRunner) Mapping(ctx context.Context, name string) (mappingInfo, bool, error) {

@@ -357,6 +357,9 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 // LUKS2 mapping of the header on backing has under that name. go-luks2 and cryptsetup give it to every mapping they
 // make; one without it is another target, or decrypts with another header than the volume has now.
 //
+// The header must be on the device under the mapping: backing can have come to lead to another one since the caller
+// compared the two.
+//
 // A header that cannot be read is an error, as it leaves open whose the mapping is. The header is read only here, so
 // for a mapping that exists: a volume that is not open needs none.
 func (m *Manager) CheckMappingUUID(ctx context.Context, volID, backing string, info MappingInfo) error {
@@ -365,10 +368,14 @@ func (m *Manager) CheckMappingUUID(ctx context.Context, volID, backing string, i
 		return fmt.Errorf("%s: the mapping %q over %s has no UUID, so it is not one this library made "+
 			"and was left as it is; close it before operating on this volume", m.errScope, name, info.Backing)
 	}
-	header, err := m.backend.HeaderUUID(ctx, backing)
+	header, identity, err := m.backend.HeaderUUID(ctx, backing)
 	if err != nil {
 		return fmt.Errorf("%s: whether the mapping %q is this volume's is not known, and it was left as it is: "+
 			"reading the UUID in the LUKS header on %s: %w", m.errScope, name, backing, err)
+	}
+	if identity != info.BackingID {
+		return fmt.Errorf("%s: the mapping %q is over the device %s, and %s now leads to the device %q, so whose the mapping is "+
+			"is not known, and it was left as it is", m.errScope, name, info.BackingID, backing, identity)
 	}
 	if want := mappingUUID(header, name); info.UUID != want {
 		return fmt.Errorf("%s: the mapping %q over %s has the UUID %q, not %q as a mapping of this volume's LUKS header "+

@@ -85,8 +85,9 @@ type Backend interface {
 	DataOffset(ctx context.Context, device string) (int64, error)
 
 	// HeaderUUID reports the UUID in a container's header, which the UUID of
-	// every mapping of that container is made from.
-	HeaderUUID(ctx context.Context, device string) (string, error)
+	// every mapping of that container is made from, and the Identity of the device
+	// it was read from, "" for an image file. Both come from one open of device.
+	HeaderUUID(ctx context.Context, device string) (uuid, identity string, err error)
 
 	// Mapping describes an open plaintext mapping, reporting false when there is
 	// no mapping under that name.

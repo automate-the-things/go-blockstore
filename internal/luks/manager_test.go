@@ -33,6 +33,7 @@ type scriptedBackend struct {
 	offset    int64
 	offsetErr error
 	header    string // the UUID in the header
+	headerOn  string // the device the header is read from, when that is not identity
 	headerErr error
 }
 
@@ -46,8 +47,11 @@ func (s scriptedBackend) DataOffset(context.Context, string) (int64, error) {
 	return s.offset, s.offsetErr
 }
 
-func (s scriptedBackend) HeaderUUID(context.Context, string) (string, error) {
-	return s.header, s.headerErr
+func (s scriptedBackend) HeaderUUID(context.Context, string) (string, string, error) {
+	if s.headerOn != "" {
+		return s.header, s.headerOn, s.headerErr
+	}
+	return s.header, s.identity, s.headerErr
 }
 
 // zeroHeader is the UUID of a header in these tests, and zeroMapping is how the UUID of a
@@ -56,6 +60,19 @@ const (
 	zeroHeader  = "00000000-0000-0000-0000-000000000000"
 	zeroMapping = "CRYPT-LUKS2-00000000000000000000000000000000-"
 )
+
+// TestIsOpenRefusesAHeaderFromAnotherDevice has the path lead to another device between the
+// look at its identity and the read of its header. The UUIDs match, as a copy's do.
+func TestIsOpenRefusesAHeaderFromAnotherDevice(t *testing.T) {
+	for headerOn, want := range map[string]bool{"fd:7": true, "fd:8": false} {
+		m := NewManager(scriptedBackend{exists: true, identity: "fd:7", header: zeroHeader, headerOn: headerOn,
+			info: MappingInfo{BackingID: "fd:7", UUID: zeroMapping + "bs-vg0_data"}}, nil, "bs-vg0_", "test")
+		open, err := m.IsOpen(context.Background(), "data", "/dev/vg0/data")
+		if open != want || (err == nil) != want {
+			t.Errorf("header read from %s: IsOpen = %v, %v, want %v", headerOn, open, err, want)
+		}
+	}
+}
 
 // TestMeasureMappingDecidesFreshnessAndRefusesWhatItCannotSize covers fresh, stale and every refused shape.
 func TestMeasureMappingDecidesFreshnessAndRefusesWhatItCannotSize(t *testing.T) {

@@ -642,6 +642,35 @@ func TestIntegrationCloseLeftoverKnowsItsOwnTarget(t *testing.T) {
 	})
 }
 
+// TestIntegrationCloseLeavesAMappingThatTookTheName runs Close with its live steps. After
+// its lookup the target is renamed and another container's takes the name: that one must
+// survive, and the renamed one must go.
+func TestIntegrationCloseLeavesAMappingThatTookTheName(t *testing.T) {
+	container := newLoopContainer(t)
+	device, name := container.device, container.mapping
+	foreign := "CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-" + name
+	renamed := name + "-renamed"
+	closeWithTest(t, device, name)
+	if err := (Native{}).Open(context.Background(), device, name, luksTestPassphrase(t)); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	steps := liveCloseSteps()
+	lookup := steps.lookup
+	steps.lookup = func(ctx context.Context, name string) (*dmcrypt.Mapping, error) {
+		found, err := lookup(ctx, name)
+		runCommand(t, "dmsetup", "rename", name, renamed)
+		createEmptyTarget(t, name, foreign)
+		return found, err
+	}
+	if err := closeMapping(context.Background(), name, steps); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	requireTarget(t, renamed, false)
+	if got, err := targetUUID(name); err != nil || got != foreign {
+		t.Errorf("the target %s has the UUID %q (%v), want the other container's %s", name, got, err, foreign)
+	}
+}
+
 // TestIntegrationBlockDeviceHeaderStaysLocked competes for cryptsetup's own
 // lock file of a real block device, /run/cryptsetup/L_<major>:<minor>. An image
 // file has none, so the unit tests cannot reach this path end to end.
