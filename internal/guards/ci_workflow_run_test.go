@@ -130,6 +130,7 @@ type ciScenario struct {
 	server     string // the address of the host; empty for the directory that repo is in
 	commit     string // the commit that the host starts the run for
 
+	path     string   // the PATH of every step
 	canceled bool     // the run is stopped when the jobs that need none are over
 	step     string   // the id of the one step that has env and unset; empty for every step
 	env      []string // more environment
@@ -271,7 +272,7 @@ func checkCINames(t *testing.T, source, job, name string) error {
 			body = ciPrepareMounts(t, body, t.TempDir(), work, &ciCheckoutCase{mounts: []string{"."}})
 		}
 		run := func(tool string) (stdout, stderr string, status int) {
-			env := append(ciCleanEnv(work), "BUILD_TAGS=drbd", "SAYS="+ciPrinted, ciCompares,
+			env := append(ciCleanEnv(work), "PATH="+ciPath(t), "BUILD_TAGS=drbd", "SAYS="+ciPrinted, ciCompares,
 				"GITHUB_WORKSPACE="+work, "SERVER=https://host", "REPOSITORY=a/b", "COMMIT=c", "TOKEN="+ciSecret,
 				"GITHUB_ENV="+os.DevNull, // no step comes after this one
 				"BASH_FUNC_"+ciPrints[job][name]+"%%=() { "+tool+"; }")
@@ -941,7 +942,7 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 			t.Fatal(err)
 		}
 		env := append(ciCleanEnv(home), "GITHUB_WORKSPACE="+workspace.dir, "GITHUB_ENV="+environment,
-			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			"PATH="+bin+string(os.PathListSeparator)+ciPath(t))
 		env = append(env, c.env...)
 		if len(c.settings) > 0 {
 			env = append(env, "GIT_CONFIG_COUNT="+cmp.Or(c.count, strconv.Itoa(len(c.settings))))
@@ -1919,6 +1920,10 @@ func ciScenarios(t *testing.T) []ciScenario {
 		sc.wantRan, sc.wantGate = ciJobsDocs, "failure"
 		scenarios = append(scenarios, sc)
 	}
+	path := ciPath(t)
+	for i := range scenarios {
+		scenarios[i].path = path
+	}
 	return scenarios
 }
 
@@ -2186,7 +2191,7 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		// The host's own default: bash -e, on a file.
 		cmd := exec.Command("bash", "-e", script)
 		cmd.Dir = dir
-		cmd.Env = append(ciCleanEnv(work), "GITHUB_OUTPUT="+output,
+		cmd.Env = append(ciCleanEnv(work), "PATH="+sc.path, "GITHUB_OUTPUT="+output,
 			"TMPDIR="+filepath.Join(work, ciHostTemp), "RUNNER_TEMP="+filepath.Join(work, ciRunnerTemp))
 		id := ""
 		if step.has("id") {
@@ -2891,6 +2896,44 @@ func ciWeaker(t *testing.T, what, remedy string) {
 		t.Fatalf("%s. CI must make the full check: %s", what, remedy)
 	}
 	t.Logf("%s. For the full check, %s", what, remedy)
+}
+
+// ciPath is the PATH for the steps that the tests run. In CI it leads to the programs that
+// README.md says the tests need, and to nothing else: a test that needs one more fails
+// there until README.md names it. Elsewhere it is the PATH of the host, where a program
+// can be a script that looks for others.
+func ciPath(t *testing.T) string {
+	t.Helper()
+	if os.Getenv("CI") != "true" {
+		return os.Getenv("PATH")
+	}
+	readme, err := os.ReadFile(filepath.Join(repoRoot(t), "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, list, _ := strings.Cut(string(readme), "ci.yml`: they need ")
+	list, _, found := strings.Cut(list, "They fail where one is")
+	if !found {
+		t.Fatal("README.md does not say which programs the tests need")
+	}
+	dir := t.TempDir()
+	for _, name := range regexp.MustCompile("`[a-z]+`").FindAllString(list, -1) {
+		name = strings.Trim(name, "`")
+		file, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatalf("README.md says that the tests need %s: %v", name, err)
+		}
+		if err := os.Symlink(file, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Not every host has this one: see startsSessions.
+	if file, err := exec.LookPath("setsid"); err == nil {
+		if err := os.Symlink(file, filepath.Join(dir, "setsid")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 // ciUTF8 is a UTF-8 locale that bash takes on this host without a warning. The
