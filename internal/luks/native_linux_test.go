@@ -1487,62 +1487,6 @@ func (b fakeBlock) hide(t *testing.T, root string) {
 	}
 }
 
-// hostMapper is a device-mapper that has every device-mapper device written below root,
-// also those that are hidden.
-type hostMapper struct {
-	root string
-	err  error // what every question is answered with, when not nil
-}
-
-// find returns the device whose file below dm has the given content, or nil. Like the
-// kernel, it finds none by an empty one.
-func (m hostMapper) find(file, content string) (*unix.DmIoctl, error) {
-	if m.err != nil || content == "" {
-		return nil, m.err
-	}
-	dirs, err := filepath.Glob(filepath.Join(m.root, "devices", "dm-*"))
-	if err != nil {
-		return nil, err
-	}
-	for _, dir := range dirs {
-		var got, number, name, uuid string
-		if readAttribute(filepath.Join(dir, "dm", file), &got) != nil || got != content {
-			continue
-		}
-		if err := errors.Join(readAttribute(filepath.Join(dir, "dev"), &number),
-			readAttribute(filepath.Join(dir, "dm", "name"), &name),
-			readAttribute(filepath.Join(dir, "dm", "uuid"), &uuid)); err != nil {
-			return nil, err
-		}
-		var major, minor uint32
-		if _, err := fmt.Sscanf(number, "%d:%d", &major, &minor); err != nil {
-			return nil, err
-		}
-		target := &unix.DmIoctl{Dev: unix.Mkdev(major, minor)}
-		copy(target.Name[:], name)
-		copy(target.Uuid[:], uuid)
-		return target, nil
-	}
-	return nil, nil
-}
-
-func (m hostMapper) status(uuid string) (*unix.DmIoctl, error) { return m.find("uuid", uuid) }
-
-func (m hostMapper) lookup(_ context.Context, name string) (*dmcrypt.Mapping, error) {
-	if err := dmcrypt.ValidateName(name); err != nil {
-		return nil, err
-	}
-	target, err := m.find("name", name)
-	if err != nil {
-		return nil, err
-	}
-	if target == nil {
-		return nil, &dmcrypt.Error{Op: "Lookup", Kind: dmcrypt.ErrNotActive}
-	}
-	return &dmcrypt.Mapping{Name: name, UUID: unix.ByteSliceToString(target.Uuid[:]),
-		Major: unix.Major(target.Dev), Minor: unix.Minor(target.Dev)}, nil
-}
-
 // newSysfs returns the root of a sysfs that has the given blocks.
 func newSysfs(t *testing.T, blocks ...fakeBlock) string {
 	t.Helper()
@@ -1941,359 +1885,6 @@ func TestOpenRefusesATargetThatHasItsUUIDAlready(t *testing.T) {
 	}
 }
 
-// go-luks2 looks for the integrity layer of every mapping it has removed, and reports
-// one that may be left when it cannot look. That is no failure of a close when there
-// never was a layer. In every other case the plaintext, or part of it, may be live.
-func TestCloseReportsWhetherPlaintextMayBeLeft(t *testing.T) {
-	const (
-		name   = "bs-vg_vol"
-		header = "0123456789abcdef0123456789abcdef"
-	)
-	disk := fakeBlock{kname: "sda", dev: "8:0"}
-	lv := fakeBlock{kname: "dm-0", dev: "252:0", name: "vg-vol", uuid: "LVM-abc", slaves: []string{"sda"}}
-	target := fakeBlock{kname: "dm-1", dev: "252:1", name: name, uuid: "CRYPT-LUKS2-" + header + "-" + name, slaves: []string{"dm-0"}}
-	layer := fakeBlock{kname: "dm-2", dev: "252:2", name: name + "_dif", uuid: "CRYPT-SUBDEV-" + header + "-" + name + "_dif", slaves: []string{"dm-0"}}
-	with := func(b fakeBlock, change func(*fakeBlock)) fakeBlock {
-		change(&b)
-		return b
-	}
-	stillLive := &dmcrypt.Error{
-		Op: "Deactivate", Kind: dmcrypt.ErrStillLive,
-		Detail: "the dm-integrity device could not be removed", Err: unix.EPERM,
-	}
-
-	type world struct {
-		blocks []fakeBlock                     // before the close
-		before func(t *testing.T, root string) // a change to the blocks written
-		remove func(t *testing.T, root string) // what the close does; nil removes target
-		err    error                           // what it returns
-		silent bool                            // device-mapper answers nothing afterwards
-	}
-	plain := func(change func(*world)) world {
-		w := world{blocks: []fakeBlock{disk, lv, target}, err: stillLive}
-		if change != nil {
-			change(&w)
-		}
-		return w
-	}
-	leaves := func(blocks ...fakeBlock) func(*world) {
-		return func(w *world) {
-			w.remove = func(t *testing.T, root string) {
-				target.remove(t, root)
-				for _, b := range blocks {
-					b.write(t, root)
-				}
-			}
-		}
-	}
-	starts := func(blocks ...fakeBlock) func(*world) {
-		return func(w *world) { w.blocks = blocks }
-	}
-	fails := func(err error) func(*world) { return func(w *world) { w.err = err } }
-	// unreadable makes reading the file fail in a way that is not its absence.
-	unreadable := func(t *testing.T, path string) {
-		t.Helper()
-		if err := errors.Join(os.RemoveAll(path), os.Mkdir(path, 0o700)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	gone := func(t *testing.T, path string) {
-		t.Helper()
-		if err := os.RemoveAll(path); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	for name, tc := range map[string]struct {
-		world
-		closed bool
-	}{
-		"no error":                            {plain(fails(nil)), true},
-		"a plain mapping of a logical volume": {plain(nil), true},
-		"beside a device that is unreadable before": {plain(func(w *world) {
-			other := fakeBlock{kname: "dm-5", dev: "252:5", name: "other", uuid: "LVM-def"}
-			w.blocks = []fakeBlock{disk, lv, target, other}
-			w.before = func(t *testing.T, root string) { unreadable(t, other.path(root, "dm", "uuid")) }
-			w.remove = func(t *testing.T, root string) { target.remove(t, root); other.remove(t, root) }
-		}), true},
-		"a plain mapping of a disk": {plain(starts(disk, with(target, func(b *fakeBlock) { b.slaves = []string{"sda"} }))), true},
-		"beside another container's integrity layer": {plain(starts(disk, lv, target,
-			with(layer, func(b *fakeBlock) { b.name, b.uuid = "other_dif", "CRYPT-SUBDEV-"+header+"-other_dif" }))), true},
-
-		// The mapping had a layer, or that it had none is not known.
-		"an integrity layer": {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.slaves = []string{"dm-2"} }), layer)), false},
-		"an integrity layer that is gone by then": {plain(func(w *world) {
-			w.blocks = []fakeBlock{disk, lv, with(target, func(b *fakeBlock) { b.slaves = []string{"dm-2"} }), layer}
-			w.remove = func(t *testing.T, root string) { target.remove(t, root); layer.remove(t, root) }
-		}), false},
-		"a renamed integrity layer": {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.slaves = []string{"dm-2"} }),
-			with(layer, func(b *fakeBlock) { b.name = "renamed" }))), false},
-		"over a device without a UUID": {plain(starts(disk, with(lv, func(b *fakeBlock) { b.uuid = "" }), target)), false},
-		"over a device whose UUID is unreadable": {plain(func(w *world) {
-			w.before = func(t *testing.T, root string) { unreadable(t, lv.path(root, "dm", "uuid")) }
-			w.remove = func(t *testing.T, root string) { target.remove(t, root); lv.remove(t, root); lv.write(t, root) }
-		}), false},
-		"over a device sysfs does not have": {plain(starts(disk, target)), false},
-		"over nothing":                      {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.slaves = nil }))), false},
-		"over two devices":                  {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.slaves = []string{"dm-0", "sda"} }))), false},
-		"not in sysfs before":               {plain(starts(disk, lv)), false},
-		"another number in sysfs":           {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.dev = "252:9" }))), false},
-		"another UUID in sysfs":             {plain(starts(disk, lv, with(target, func(b *fakeBlock) { b.uuid += "x" }))), false},
-		"no sysfs before": {plain(func(w *world) {
-			w.blocks = nil
-			w.remove = func(t *testing.T, root string) { disk.write(t, root) }
-		}), false},
-
-		// The mapping is there after the close, or something of it may be.
-		"the target is still live":      {plain(func(w *world) { w.remove = func(*testing.T, string) {} }), false},
-		"the target was renamed":        {plain(leaves(with(target, func(b *fakeBlock) { b.name = "renamed" }))), false},
-		"the target has another number": {plain(leaves(with(target, func(b *fakeBlock) { b.kname, b.dev = "dm-7", "252:7" }))), false},
-		"a layer appeared":              {plain(leaves(layer)), false},
-		"a layer of another UUID":       {plain(leaves(with(layer, func(b *fakeBlock) { b.uuid = "x" }))), false},
-		"another container's renamed one": {plain(leaves(with(layer, func(b *fakeBlock) {
-			b.name, b.uuid = "renamed", strings.Replace(b.uuid, header, strings.Repeat("f", 32), 1)
-		}))), false},
-		"the target was renamed, and is hidden": {plain(func(w *world) {
-			w.remove = func(t *testing.T, root string) {
-				hidden := with(target, func(b *fakeBlock) { b.name = "renamed" })
-				hidden.write(t, root)
-				hidden.hide(t, root)
-			}
-		}), false},
-		"a layer appeared, and is hidden": {plain(func(w *world) {
-			w.remove = func(t *testing.T, root string) {
-				target.remove(t, root)
-				layer.write(t, root)
-				layer.hide(t, root)
-			}
-		}), false},
-		"device-mapper does not answer after": {plain(func(w *world) { w.silent = true }), false},
-		"no sysfs after": {plain(func(w *world) {
-			w.remove = func(t *testing.T, root string) { gone(t, filepath.Join(root, "class")) }
-		}), false},
-		"an unreadable UUID after": {plain(func(w *world) {
-			w.remove = func(t *testing.T, root string) { target.remove(t, root); unreadable(t, lv.path(root, "dm", "uuid")) }
-		}), false},
-		"a missing UUID after": {plain(func(w *world) {
-			w.remove = func(t *testing.T, root string) { target.remove(t, root); gone(t, lv.path(root, "dm", "uuid")) }
-		}), false},
-		"a device-mapper device that is not described": {plain(func(w *world) {
-			w.remove = func(t *testing.T, root string) { target.remove(t, root); gone(t, lv.path(root, "dm")) }
-		}), false},
-
-		// Another failure, whatever sysfs shows.
-		"held":              {plain(fails(&dmcrypt.Error{Kind: dmcrypt.ErrBusy, Err: unix.EBUSY})), false},
-		"not permitted":     {plain(fails(&dmcrypt.Error{Kind: luks2.ErrIO, Err: unix.EPERM})), false},
-		"not active":        {plain(fails(&dmcrypt.Error{Kind: dmcrypt.ErrNotActive})), false},
-		"more than one":     {plain(fails(errors.Join(stillLive, unix.EIO))), false},
-		"under another":     {plain(fails(&dmcrypt.Error{Kind: luks2.ErrIO, Err: stillLive})), false},
-		"canceled":          {plain(fails(context.Canceled)), false},
-		"the bare sentinel": {plain(fails(dmcrypt.ErrStillLive)), false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			for _, b := range tc.blocks {
-				b.write(t, root)
-			}
-			if tc.before != nil {
-				tc.before(t, root)
-			}
-			calls := 0
-			mapper := &hostMapper{root: root}
-			err := closeMapping(context.Background(), target.name, closeSteps{
-				sysfs:  root,
-				status: func(uuid string) (*unix.DmIoctl, error) { return mapper.status(uuid) },
-				lookup: func(ctx context.Context, name string) (*dmcrypt.Mapping, error) {
-					if name != target.name {
-						return mapper.lookup(ctx, name)
-					}
-					if calls > 0 {
-						t.Error("the target was looked up by its name after its removal")
-					}
-					return &dmcrypt.Mapping{Name: name, UUID: target.uuid, Major: 252, Minor: 1}, nil
-				},
-				deactivate: func(_ context.Context, name string) error {
-					calls++
-					if name != target.name {
-						t.Errorf("%s was deactivated, want %s", name, target.name)
-					}
-					if tc.remove != nil {
-						tc.remove(t, root)
-					} else {
-						target.remove(t, root)
-					}
-					if tc.silent {
-						mapper.err = unix.EPERM
-					}
-					return tc.err
-				},
-			})
-			if calls != 1 {
-				t.Errorf("the target was deactivated %d times, want once", calls)
-			}
-			if tc.closed && err != nil {
-				t.Errorf("closeMapping = %v, want nil", err)
-			}
-			if !tc.closed && err != tc.err { //nolint:errorlint // the error is to be the same one
-				t.Errorf("closeMapping = %v, want %v as it is", err, tc.err)
-			}
-		})
-	}
-}
-
-// go-luks2 finds the target by its name, and takes a name that is gone, or that is another
-// target's by then, for a success or for a mapping that was not active. The target can
-// have been renamed.
-func TestCloseReportsATargetThatIsStillThere(t *testing.T) {
-	disk := fakeBlock{kname: "sda", dev: "8:0"}
-	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-0-bs-vg_vol", slaves: []string{"sda"}}
-	renamed, successor, foreign := target, target, target
-	renamed.name = "renamed"
-	successor.uuid = "CRYPT-LUKS2-1-bs-vg_vol"
-	foreign.kname, foreign.dev, foreign.uuid = "dm-2", "252:2", successor.uuid
-
-	replace := func(blocks ...fakeBlock) func(*testing.T, string) {
-		return func(t *testing.T, root string) {
-			target.remove(t, root)
-			for _, b := range blocks {
-				b.write(t, root)
-			}
-		}
-	}
-	remove := func(path ...string) func(*testing.T, string) {
-		return func(t *testing.T, root string) {
-			if err := os.RemoveAll(filepath.Join(append([]string{root}, path...)...)); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	hide := func(b fakeBlock) func(*testing.T, string) {
-		return func(t *testing.T, root string) {
-			b.write(t, root)
-			b.hide(t, root)
-		}
-	}
-	errStatus := errors.New("device-mapper does not answer")
-	for name, tc := range map[string]struct {
-		change func(t *testing.T, root string) // while go-luks2 closes
-		live   bool
-		status error  // what device-mapper's answer fails with
-		says   string // besides the number and the UUID
-	}{
-		"removed":                              {change: replace()},
-		"removed, and its number is another's": {change: replace(successor)},
-		"removed, and there is no sysfs": {change: func(t *testing.T, root string) {
-			target.remove(t, root)
-			remove("dev")(t, root)
-		}},
-		"renamed":                            {change: replace(renamed), live: true, says: `"renamed"`},
-		"renamed, and its name is another's": {change: replace(renamed, foreign), live: true, says: `"renamed"`},
-		"renamed, and hidden in sysfs":       {change: hide(renamed), live: true, says: `"renamed"`},
-		"there, and there is no sysfs":       {change: remove("dev"), live: true},
-		"device-mapper does not answer":      {change: replace(), live: true, status: errStatus, says: errStatus.Error()},
-	} {
-		for result, err := range map[string]error{"success": nil, "not active": &dmcrypt.Error{Kind: dmcrypt.ErrNotActive}} {
-			t.Run(name+"/"+result, func(t *testing.T) {
-				root := newSysfs(t, disk, target)
-				got := closeMapping(context.Background(), target.name, closeSteps{
-					sysfs:  root,
-					status: hostMapper{root: root, err: tc.status}.status,
-					lookup: func(_ context.Context, name string) (*dmcrypt.Mapping, error) {
-						return &dmcrypt.Mapping{Name: name, UUID: target.uuid, Major: 252, Minor: 1}, nil
-					},
-					deactivate: func(context.Context, string) error {
-						tc.change(t, root)
-						return err
-					},
-				})
-				if !tc.live {
-					if got != err { //nolint:errorlint // the error is to be the same one
-						t.Errorf("closeMapping = %v, want %v as it is", got, err)
-					}
-					return
-				}
-				if !errors.Is(got, dmcrypt.ErrStillLive) || errors.Is(got, dmcrypt.ErrNotActive) {
-					t.Fatalf("closeMapping = %v, want an error that matches ErrStillLive and not ErrNotActive", got)
-				}
-				for _, part := range []string{target.dev, target.uuid, tc.says} {
-					if !strings.Contains(got.Error(), part) {
-						t.Errorf("closeMapping = %v, want it to say %s", got, part)
-					}
-				}
-			})
-		}
-	}
-}
-
-// go-luks2 removes the integrity layer only under the name <name>_dif, and takes a missing
-// name for no layer at all, so it returns nil when the layer was renamed, or when the
-// mapping on top was, and the layer still holds the device beneath. Device-mapper finds the
-// layer by the UUID it was given, whatever it is called now.
-func TestCloseReportsAnIntegrityLayerLeftUnderAnotherName(t *testing.T) {
-	const header = "0123456789abcdef0123456789abcdef"
-	disk := fakeBlock{kname: "sda", dev: "8:0"}
-	layerOf := func(name string) fakeBlock {
-		return fakeBlock{kname: "dm-2", dev: "252:2", name: name + "_dif", uuid: "CRYPT-SUBDEV-" + header + "-" + name + "_dif", slaves: []string{"sda"}}
-	}
-	targetOf := func(name, slave string) fakeBlock {
-		return fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-" + header + "-" + name, slaves: []string{slave}}
-	}
-	renamed := func(b fakeBlock) fakeBlock { b.name = "renamed"; return b }
-	foreign := renamed(layerOf("bs-vg_vol"))
-	foreign.uuid = strings.Replace(foreign.uuid, header, strings.Repeat("f", 32), 1)
-	for name, tc := range map[string]struct {
-		target fakeBlock
-		layer  *fakeBlock // what is there after the removal, besides the disk
-		hide   bool       // sysfs does not show the layer
-		left   bool       // whether the layer is the mapping's
-	}{
-		"a plain mapping":                    {target: targetOf("bs-vg_vol", "sda")},
-		"its layer, renamed":                 {target: targetOf("bs-vg_vol", "dm-2"), layer: new(renamed(layerOf("bs-vg_vol"))), left: true},
-		"its layer, renamed and hidden":      {target: targetOf("bs-vg_vol", "dm-2"), layer: new(renamed(layerOf("bs-vg_vol"))), hide: true, left: true},
-		"the layer of a renamed mapping":     {target: targetOf("old", "dm-2"), layer: new(layerOf("old")), left: true},
-		"another mapping's layer, renamed":   {target: targetOf("bs-vg_vol", "sda"), layer: new(renamed(layerOf("other")))},
-		"a layer of another header, renamed": {target: targetOf("bs-vg_vol", "sda"), layer: &foreign},
-	} {
-		for result, err := range map[string]error{"success": nil, "not active": &dmcrypt.Error{Kind: dmcrypt.ErrNotActive}} {
-			t.Run(name+"/"+result, func(t *testing.T) {
-				blocks := []fakeBlock{disk, tc.target}
-				if tc.layer != nil {
-					blocks = append(blocks, *tc.layer)
-				}
-				root := newSysfs(t, blocks...)
-				if tc.layer != nil && tc.hide {
-					tc.layer.hide(t, root)
-				}
-				got := closeMapping(context.Background(), tc.target.name, closeSteps{
-					sysfs:  root,
-					status: hostMapper{root: root}.status,
-					lookup: func(_ context.Context, name string) (*dmcrypt.Mapping, error) {
-						return &dmcrypt.Mapping{Name: name, UUID: tc.target.uuid, Major: 252, Minor: 1}, nil
-					},
-					deactivate: func(context.Context, string) error {
-						tc.target.remove(t, root)
-						return err // as go-luks2 does when it finds no <name>_dif
-					},
-				})
-				if !tc.left {
-					if got != err { //nolint:errorlint // the error is to be the same one
-						t.Errorf("closeMapping = %v, want %v as it is", got, err)
-					}
-					return
-				}
-				if !errors.Is(got, dmcrypt.ErrStillLive) || errors.Is(got, dmcrypt.ErrNotActive) {
-					t.Fatalf("closeMapping = %v, want an error that matches ErrStillLive and not ErrNotActive", got)
-				}
-				for _, part := range []string{tc.layer.dev, tc.layer.uuid, tc.layer.name} {
-					if !strings.Contains(got.Error(), part) {
-						t.Errorf("closeMapping = %v, want it to say %s", got, part)
-					}
-				}
-			})
-		}
-	}
-}
-
 // The layer's UUID follows from the mapping's even where the kernel cut both, as go-luks2's
 // integrityUUID and mappingUUID cut them.
 func TestLayerUUIDOf(t *testing.T) {
@@ -2313,145 +1904,234 @@ func TestLayerUUIDOf(t *testing.T) {
 	}
 }
 
-// What could not be looked up is not removed: the removal would be of something that nobody
-// has seen, and nothing would tell afterwards whether it is gone. Nor is a mapping that was
-// not there, though one can have taken its name since.
-func TestCloseRemovesNothingItCouldNotLookUp(t *testing.T) {
+// kernelTargets is a device-mapper that finds and removes targets as the kernel does: by
+// name or by UUID, whichever the request carries.
+type kernelTargets struct {
+	targets map[string]*dmcrypt.Mapping // by UUID
+	// held is how many removals of the UUID fail with EBUSY.
+	held map[string]int
+	// failing is what a request for the UUID fails with.
+	failing map[string]error
+	removed []string
+}
+
+func newKernelTargets(targets ...*dmcrypt.Mapping) *kernelTargets {
+	k := &kernelTargets{targets: map[string]*dmcrypt.Mapping{}, held: map[string]int{}, failing: map[string]error{}}
+	for _, target := range targets {
+		k.targets[target.UUID] = target
+	}
+	return k
+}
+
+func (k *kernelTargets) lookup(_ context.Context, name string) (*dmcrypt.Mapping, error) {
+	for _, target := range k.targets {
+		if target.Name == name {
+			found := *target
+			return &found, nil
+		}
+	}
+	return nil, &dmcrypt.Error{Op: "Lookup", Kind: dmcrypt.ErrNotActive}
+}
+
+func (k *kernelTargets) status(uuid string) (*unix.DmIoctl, error) {
+	target := k.targets[uuid]
+	if target == nil {
+		return nil, k.failing[uuid]
+	}
+	status := targetRequest(uuid)
+	status.Dev = unix.Mkdev(target.Major, target.Minor)
+	copy(status.Name[:], target.Name)
+	return &status, nil
+}
+
+func (k *kernelTargets) remove(uuid string) error {
+	if k.held[uuid] > 0 {
+		k.held[uuid]--
+		return unix.EBUSY
+	}
+	if err := k.failing[uuid]; err != nil {
+		return err
+	}
+	if k.targets[uuid] == nil {
+		return unix.ENXIO
+	}
+	delete(k.targets, uuid)
+	k.removed = append(k.removed, uuid)
+	return nil
+}
+
+func (k *kernelTargets) steps(t *testing.T) closeSteps {
+	return closeSteps{lookup: k.lookup, status: k.status, remove: k.remove,
+		dev: t.TempDir(), sysfs: t.TempDir(), busy: 200 * time.Millisecond}
+}
+
+// closeTarget is the mapping the tests of Close close, and closeLayer its integrity layer.
+func closeTarget() *dmcrypt.Mapping {
+	return &dmcrypt.Mapping{Name: "bs-vg_vol", UUID: mappingUUID(closeHeader, "bs-vg_vol"), Major: 253, Minor: 7}
+}
+
+func closeLayer() *dmcrypt.Mapping {
+	return &dmcrypt.Mapping{Name: "bs-vg_vol_dif", UUID: layerUUIDOf(closeTarget().UUID), Major: 253, Minor: 6}
+}
+
+const closeHeader = "11111111-2222-3333-4444-555555555555"
+
+// TestCloseLeavesAMappingThatTookTheName renames the target after Close has looked it up
+// and gives its name to another mapping: Close must remove the first and leave the second.
+func TestCloseLeavesAMappingThatTookTheName(t *testing.T) {
+	target := closeTarget()
+	replacement := &dmcrypt.Mapping{Name: target.Name, UUID: mappingUUID("99999999-2222-3333-4444-555555555555", target.Name), Major: 253, Minor: 8}
+	kernel := newKernelTargets(target)
+	steps := kernel.steps(t)
+	steps.lookup = func(ctx context.Context, name string) (*dmcrypt.Mapping, error) {
+		found, err := kernel.lookup(ctx, name)
+		target.Name = "renamed"
+		kernel.targets[replacement.UUID] = replacement
+		return found, err
+	}
+	if err := closeMapping(context.Background(), replacement.Name, steps); err != nil {
+		t.Fatalf("closing a mapping renamed meanwhile: %v", err)
+	}
+	if want := []string{target.UUID}; !slices.Equal(kernel.removed, want) {
+		t.Errorf("removed %q, want %q", kernel.removed, want)
+	}
+	if kernel.targets[replacement.UUID] == nil {
+		t.Error("the mapping that took the name was removed")
+	}
+}
+
+func TestCloseRemovesTheMappingAndItsLayer(t *testing.T) {
+	target, layer := closeTarget(), closeLayer()
+	long := strings.Repeat("n", dmcrypt.MaxNameLength)
+	longest := &dmcrypt.Mapping{Name: long, UUID: mappingUUID(closeHeader, long), Major: 253, Minor: 9}
+	renamed := closeLayer()
+	renamed.Name = "elsewhere"
 	for name, tc := range map[string]struct {
-		lookup error
-		want   error
+		closed  *dmcrypt.Mapping
+		beneath *dmcrypt.Mapping
 	}{
-		"the lookup fails":         {&dmcrypt.Error{Op: "Lookup", Kind: luks2.ErrIO, Err: unix.EIO}, unix.EIO},
-		"there is no such mapping": {&dmcrypt.Error{Op: "Lookup", Kind: dmcrypt.ErrNotActive}, dmcrypt.ErrNotActive},
+		"plain":           {closed: target},
+		"longest name":    {closed: longest},
+		"layer":           {closed: target, beneath: layer},
+		"layer renamed":   {closed: target, beneath: renamed},
+		"no LUKS2 prefix": {closed: &dmcrypt.Mapping{Name: "other", UUID: "CRYPT-PLAIN-other"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := closeMapping(context.Background(), "bs-vg_vol", closeSteps{
-				sysfs:  newSysfs(t),
-				status: hostMapper{root: t.TempDir()}.status,
-				lookup: func(context.Context, string) (*dmcrypt.Mapping, error) { return nil, tc.lookup },
-				deactivate: func(context.Context, string) error {
-					t.Error("the mapping was removed")
-					return nil
-				},
-			})
-			if err != tc.lookup || !errors.Is(err, tc.want) { //nolint:errorlint // the error is to be the same one
-				t.Errorf("closeMapping = %v, want the lookup's error %v", err, tc.lookup)
+			kernel, want := newKernelTargets(tc.closed), []string{tc.closed.UUID}
+			if tc.beneath != nil {
+				kernel.targets[tc.beneath.UUID] = tc.beneath
+				want = append(want, tc.beneath.UUID)
+			}
+			kernel.held[tc.closed.UUID] = 2
+			if err := closeMapping(context.Background(), tc.closed.Name, kernel.steps(t)); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if !slices.Equal(kernel.removed, want) {
+				t.Errorf("removed %q, want %q", kernel.removed, want)
 			}
 		})
 	}
 }
 
-// Deactivate waits out a target held for a moment before it looks it up, and so does
-// the lookup before it.
-func TestCloseWaitsOutABusyLookup(t *testing.T) {
-	busy := &dmcrypt.Error{Op: "Lookup", Kind: luks2.ErrIO, Err: unix.EBUSY}
-	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: mappingUUID(strings.Repeat("0", 32), "bs-vg_vol")}
+func TestCloseReportsWhatItCouldNotRemove(t *testing.T) {
+	target, layer := closeTarget(), closeLayer()
 	for name, tc := range map[string]struct {
-		busyFor int // lookups that fail with EBUSY; -1 for all of them
-		budget  time.Duration
-		cancel  bool
-		removed bool
-		want    []error
+		fail func(k *kernelTargets)
+		want error
+		live bool // whether the mapping must still be there
 	}{
-		"busy, then there":       {busyFor: 1, budget: 5 * time.Millisecond, removed: true},
-		"busy throughout":        {busyFor: -1, budget: 5 * time.Millisecond, want: []error{unix.EBUSY}},
-		"busy, and the ctx ends": {busyFor: -1, budget: time.Hour, cancel: true, want: []error{unix.EBUSY, context.Canceled}},
+		"no mapping":       {func(k *kernelTargets) { delete(k.targets, target.UUID) }, dmcrypt.ErrNotActive, false},
+		"no UUID":          {func(k *kernelTargets) { k.targets[target.UUID].UUID = "" }, luks2.ErrInvalidArgument, true},
+		"layer unknown":    {func(k *kernelTargets) { delete(k.targets, layer.UUID); k.failing[layer.UUID] = unix.EIO }, luks2.ErrIO, true},
+		"mapping held":     {func(k *kernelTargets) { k.held[target.UUID] = 1000 }, dmcrypt.ErrBusy, true},
+		"not permitted":    {func(k *kernelTargets) { k.failing[target.UUID] = unix.EPERM }, dmcrypt.ErrPermissionDenied, true},
+		"removal fails":    {func(k *kernelTargets) { k.failing[target.UUID] = unix.EIO }, luks2.ErrIO, true},
+		"layer held":       {func(k *kernelTargets) { k.held[layer.UUID] = 1000 }, dmcrypt.ErrStillLive, false},
+		"layer not remove": {func(k *kernelTargets) { k.failing[layer.UUID] = unix.EIO }, dmcrypt.ErrStillLive, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			mapper := hostMapper{root: newSysfs(t, target)}
-			lookups, removed := 0, false
-			start := time.Now()
-			err := closeMapping(ctx, target.name, closeSteps{
-				sysfs:  mapper.root,
-				status: mapper.status,
-				busy:   tc.budget,
-				lookup: func(ctx context.Context, name string) (*dmcrypt.Mapping, error) {
-					lookups++
-					if tc.busyFor < 0 || lookups <= tc.busyFor {
-						if tc.cancel {
-							cancel()
-						}
-						return nil, busy
-					}
-					return mapper.lookup(ctx, name)
-				},
-				deactivate: func(context.Context, string) error {
-					removed = true
-					target.remove(t, mapper.root)
-					return nil
-				},
-			})
-			if time.Since(start) > time.Minute {
-				t.Errorf("closeMapping took %v", time.Since(start))
+			kernel := newKernelTargets(closeTarget(), closeLayer())
+			tc.fail(kernel)
+			err := closeMapping(context.Background(), target.Name, kernel.steps(t))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Close = %v, want an error matching %v", err, tc.want)
 			}
-			if removed != tc.removed || (err == nil) != tc.removed {
-				t.Fatalf("closeMapping = %v after %d lookups, removed: %v, want removed: %v", err, lookups, removed, tc.removed)
+			if live := kernel.targets[target.UUID] != nil; live != tc.live {
+				t.Errorf("the mapping is there: %v, want %v", live, tc.live)
 			}
-			if want := tc.removed || !tc.cancel; want != (lookups > 1) {
-				t.Errorf("closeMapping looked up %d times, want it to try again: %v", lookups, want)
-			}
-			for _, want := range tc.want {
-				if !errors.Is(err, want) {
-					t.Errorf("closeMapping = %v, want an error that matches %v", err, want)
-				}
+			if tc.live && len(kernel.removed) != 0 {
+				t.Errorf("removed %q", kernel.removed)
 			}
 		})
 	}
 }
 
-// This package makes no mapping without a UUID, and device-mapper finds nothing by an
-// empty one, so nothing could show that it is gone after a removal.
-func TestCloseLeavesATargetWithoutAUUID(t *testing.T) {
-	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol"}
-	mapper := hostMapper{root: newSysfs(t, target)}
-	err := closeMapping(context.Background(), target.name, closeSteps{
-		sysfs:  mapper.root,
-		status: mapper.status,
-		lookup: mapper.lookup,
-		deactivate: func(context.Context, string) error {
-			t.Error("the target was removed")
-			return nil
-		},
-	})
-	var refusal *dmcrypt.Error
-	if !errors.As(err, &refusal) || refusal.Kind != luks2.ErrInvalidArgument { //nolint:errorlint // the kind itself
-		t.Errorf("closeMapping = %v, want a *dmcrypt.Error of the kind ErrInvalidArgument", err)
-	}
-	if err == nil || errors.Is(err, dmcrypt.ErrNotActive) || errors.Is(err, dmcrypt.ErrStillLive) ||
-		!strings.Contains(err.Error(), `"bs-vg_vol" has no UUID`) {
-		t.Errorf("closeMapping = %v, want it to say that the mapping has no UUID, and match neither ErrNotActive nor ErrStillLive", err)
+// TestCloseOfAMappingSomebodyElseRemoved has the target go away between the lookup and the
+// removal.
+func TestCloseOfAMappingSomebodyElseRemoved(t *testing.T) {
+	kernel := newKernelTargets()
+	steps := kernel.steps(t)
+	steps.lookup = func(context.Context, string) (*dmcrypt.Mapping, error) { return closeTarget(), nil }
+	if err := closeMapping(context.Background(), closeTarget().Name, steps); err != nil {
+		t.Errorf("Close: %v", err)
 	}
 }
 
-// The UUID of a mapping with the longest name is cut, and no layer can have its name.
-func TestCloseOfTheLongestName(t *testing.T) {
-	name := strings.Repeat("x", dmcrypt.MaxNameLength)
-	disk := fakeBlock{kname: "sda", dev: "8:0"}
-	target := fakeBlock{kname: "dm-1", dev: "252:1", name: name, slaves: []string{"sda"},
-		uuid: mappingUUID(strings.Repeat("0", 32), name)}
-	renamed := target
-	renamed.name = "renamed"
+func TestCloseStopsWaitingWithItsContext(t *testing.T) {
+	kernel := newKernelTargets(closeTarget())
+	kernel.held[closeTarget().UUID] = 1 << 30
+	steps := kernel.steps(t)
+	steps.busy = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := closeMapping(ctx, closeTarget().Name, steps)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, dmcrypt.ErrBusy) {
+		t.Errorf("Close = %v, want the context's error and ErrBusy", err)
+	}
+}
+
+// TestRemoveByUUIDReportsARefusedRequest asks a file that is no control device: only the
+// kernel's own answer may count as a removal.
+func TestRemoveByUUIDReportsARefusedRequest(t *testing.T) {
+	for _, control := range []string{"/dev/null", filepath.Join(t.TempDir(), "absent")} {
+		if err := removeByUUID(control, closeTarget().UUID); err == nil || errors.Is(err, unix.ENXIO) {
+			t.Errorf("removeByUUID(%s) = %v, want a failure that does not say the target is gone", control, err)
+		}
+	}
+}
+
+// TestCloseTidiesOnlyADanglingLink covers what needs no device node: a link that leads
+// nowhere goes, once sysfs shows that the number is free, and anything else stays.
+func TestCloseTidiesOnlyADanglingLink(t *testing.T) {
 	for name, tc := range map[string]struct {
-		change func(t *testing.T, root string)
-		err    error
-		live   bool
+		to     string // what the entry links to; a regular file when empty
+		sysfs  string // what is made in sysfs
+		remain bool
 	}{
-		"removed":                          {change: target.remove},
-		"removed, but a layer may be left": {change: target.remove, err: &dmcrypt.Error{Kind: dmcrypt.ErrStillLive}},
-		"renamed":                          {change: func(t *testing.T, root string) { renamed.write(t, root); renamed.hide(t, root) }, live: true},
+		"dangling":          {to: "../dm-7", sysfs: "dev/block"},
+		"number used again": {to: "../dm-7", sysfs: "dev/block/253:7", remain: true},
+		"no sysfs":          {to: "../dm-7", sysfs: "other", remain: true},
+		"other device":      {to: "/dev/null", sysfs: "dev/block", remain: true},
+		"regular file":      {sysfs: "dev/block", remain: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			mapper := hostMapper{root: newSysfs(t, disk, target)}
-			err := closeMapping(context.Background(), target.name, closeSteps{
-				sysfs:      mapper.root,
-				status:     mapper.status,
-				lookup:     mapper.lookup,
-				deactivate: func(context.Context, string) error { tc.change(t, mapper.root); return tc.err },
-			})
-			if (err != nil) != tc.live || tc.live && !errors.Is(err, dmcrypt.ErrStillLive) {
-				t.Errorf("closeMapping = %v, want an error that matches ErrStillLive: %v", err, tc.live)
+			kernel := newKernelTargets(closeTarget())
+			steps := kernel.steps(t)
+			entry := filepath.Join(steps.dev, "mapper", closeTarget().Name)
+			err := errors.Join(os.MkdirAll(filepath.Join(steps.sysfs, tc.sysfs), 0o750), os.Mkdir(filepath.Dir(entry), 0o750))
+			if tc.to == "" {
+				err = errors.Join(err, os.WriteFile(entry, nil, 0o600))
+			} else {
+				err = errors.Join(err, os.Symlink(tc.to, entry))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := closeMapping(context.Background(), closeTarget().Name, steps); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if _, err := os.Lstat(entry); (err == nil) != tc.remain {
+				t.Errorf("the entry: %v, want it to remain: %v", err, tc.remain)
 			}
 		})
 	}
@@ -2468,87 +2148,6 @@ func TestTargetIoctlPassesTheWholeUUID(t *testing.T) {
 	argument, _ := targetIoctl(file, unix.DM_DEV_STATUS, uuid)
 	if got := unix.ByteSliceToString(argument.Uuid[:]); len(uuid) != 128 || got != uuid {
 		t.Errorf("the request's UUID = %q, want %q", got, uuid)
-	}
-}
-
-// A host can have many mappings. Before a removal, only the target and what is beneath it
-// are read, and nothing after one that succeeded.
-func TestCloseSearchesSysfsOnlyForWhatIsLeft(t *testing.T) {
-	disk := fakeBlock{kname: "sda", dev: "8:0"}
-	target := fakeBlock{kname: "dm-1", dev: "252:1", name: "bs-vg_vol", uuid: "CRYPT-LUKS2-0-bs-vg_vol", slaves: []string{"sda"}}
-	other := fakeBlock{kname: "dm-2", dev: "252:2", name: "other", uuid: "LVM-abc"}
-	for name, tc := range map[string]struct {
-		err      error
-		searches bool
-	}{
-		"removed":                          {nil, false},
-		"removed, but a layer may be left": {&dmcrypt.Error{Kind: dmcrypt.ErrStillLive}, true},
-		"held":                             {&dmcrypt.Error{Kind: dmcrypt.ErrBusy}, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			root := newSysfs(t, disk, target, other)
-			watch, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
-			if err != nil {
-				t.Fatalf("watching the directory of all devices: %v", err)
-			}
-			defer func() { _ = unix.Close(watch) }()
-			if _, err = unix.InotifyAddWatch(watch, filepath.Join(root, "class", "block"), unix.IN_OPEN); err != nil {
-				t.Fatalf("watching the directory of all devices: %v", err)
-			}
-			searched := func() bool {
-				n, readErr := unix.Read(watch, make([]byte, 4096))
-				if readErr != nil && !errors.Is(readErr, unix.EAGAIN) {
-					t.Fatalf("reading the watch: %v", readErr)
-				}
-				return n > 0
-			}
-
-			mapper := hostMapper{root: root}
-			err = closeMapping(context.Background(), target.name, closeSteps{
-				sysfs:  root,
-				status: mapper.status,
-				lookup: mapper.lookup,
-				deactivate: func(context.Context, string) error {
-					if searched() {
-						t.Error("all devices were listed before the removal")
-					}
-					if !errors.Is(tc.err, dmcrypt.ErrBusy) {
-						target.remove(t, root)
-					}
-					return tc.err
-				},
-			})
-			if got := searched(); got != tc.searches {
-				t.Errorf("all devices were listed after the removal: %v, want %v", got, tc.searches)
-			}
-			if held := errors.Is(tc.err, dmcrypt.ErrBusy); (err != nil) != held {
-				t.Errorf("closeMapping = %v, want an error: %v", err, held)
-			}
-		})
-	}
-}
-
-// The kernel cuts a UUID, so that of a long name's layer does not end in the name.
-func TestIntegrityLayerIsKnownByItsUUID(t *testing.T) {
-	container := "CRYPT-SUBDEV-" + strings.Repeat("0", 32) + "-"
-	long := strings.Repeat("x", 100)
-	for name, tc := range map[string]struct {
-		uuid, name string
-		want       bool
-	}{
-		"its layer":                {container + "vol_dif", "vol", true},
-		"a cut UUID":               {(container + long + "_dif")[:128], long, true},
-		"another name's":           {container + "vol2_dif", "vol", false},
-		"another long name's":      {(container + strings.Repeat("y", 100))[:128], long, false},
-		"a beginning, but not cut": {container + "vo", "vol", false},
-		"the mapping itself":       {"CRYPT-LUKS2-" + strings.Repeat("0", 32) + "-vol_dif", "vol", false},
-		"no UUID":                  {"", "vol", false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := isLayerUUID(tc.uuid, tc.name); got != tc.want {
-				t.Errorf("isLayerUUID(%q, %q) = %v, want %v", tc.uuid, tc.name, got, tc.want)
-			}
-		})
 	}
 }
 
