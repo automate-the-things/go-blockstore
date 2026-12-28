@@ -750,7 +750,6 @@ func (b bindings) canBe(t, want types.Type) bool {
 	return types.Identical(t, want)
 }
 
-// canAllBe is canBe for each of a signature's parameters or results.
 // canMeet reports whether want can satisfy a constraint, or an element of one, for some
 // type arguments of the type parameters in it. What a constraint with type parameters
 // asks for in methods is not judged, so that alone refuses nothing.
@@ -799,6 +798,7 @@ func (b bindings) canMeetOneOf(want types.Type, union *types.Union) bool {
 	return common != nil
 }
 
+// canAllBe is canBe for each of a signature's parameters or results.
 func (b bindings) canAllBe(t, want *types.Tuple) bool {
 	if t.Len() != want.Len() {
 		return false
