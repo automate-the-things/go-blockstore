@@ -485,8 +485,10 @@ devices. On a Unix host the tests in `internal/guards` also run shell steps of
 as `C.UTF-8`, beside `go` and the host's own `awk`, `cat`, `cut`, `find`, `grep`,
 `mkdir`, `mktemp`, `od`, `rm`, `sed`, `sleep` and `wc`. They fail where one is
 missing. They call `locale` where there is one, to find a UTF-8 locale of another
-name. With a `git` before 2.38 they check less, with one before 2.35.2 or 2.31
-less again, and also with a `bash` before 4.1 or a `git` without its HTTP server.
+name. The tests of `make test-container` need GNU make, as `gmake` or `make`, and
+check nothing without it. With a `git` before 2.38 the tests check less, with one
+before 2.35.2 or 2.31 less again, and also with a `bash` before 4.1 or a `git`
+without its HTTP server.
 In CI each of these is a failure, and so is a Linux host without
 `/proc/self/mountinfo`. Other systems have no such file, and the tests use a
 prepared one there.
