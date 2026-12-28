@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -33,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -59,6 +61,12 @@ const ciHalfName = "Go file after a page with half a character"
 // ciPrivateName is the scenario of a repository that only the token can read. A
 // host whose git has no HTTP server does not have it: see ciPrivate.
 const ciPrivateName = "the repository is private"
+
+// These are the scenarios of a fetch that does not end by itself.
+const (
+	ciStallName    = "the fetch stalls"
+	ciStubbornName = "the fetch stalls and git ignores the signal to end"
+)
 
 // These scenarios have ciEchoOption. A host whose bash does not take the option from
 // there does not have them: see echoesEscapes.
@@ -92,6 +100,10 @@ type ciScenario struct {
 
 	given map[string]string // a variable of the changes job, instead of what its expression gives
 
+	// How long a stand-in may stall that reads from descriptor 4, where nothing
+	// comes; 0 where none does. See runCIHeld.
+	patience time.Duration
+
 	results map[string]string // a job's result, instead of the simulated one
 	outputs map[string]string // an output of `changes`, instead of the real one
 
@@ -99,6 +111,7 @@ type ciScenario struct {
 	wantFetch    bool
 	wantRan      []string
 	wantGate     string
+	wantLog      string // a line of the log, or empty
 }
 
 func TestCIWorkflowJobs(t *testing.T) {
@@ -1036,7 +1049,7 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"commits without their history", "changes", "fetch --quiet ", "fetch --quiet --depth=1 ", docsOnly},
 		{"status of the fetch step", "changes", `exit "$status"`, "exit 0", "the fetch fails and leaves everything"},
 		ignored("making the repository", "git init --quiet --bare", "git makes the repository and fails"),
-		ignored("the fetch", `git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+		ignored("the fetch", `limited git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
               fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT"`, "git fetches everything and fails"),
 		ignored("setting HEAD", `git update-ref --no-deref HEAD "$COMMIT"`, "the fetch fails and leaves everything"),
 		ignored("the directory of the repository", `mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX"`, "the fetch step: mktemp fails"),
@@ -1046,6 +1059,10 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		{"errors of the fetch printed as they are", "changes", "} 2>&1 < /dev/null", "} < /dev/null", "the fetch fails with a command in a name"},
 		inStep("Fetch the commits", mistake{"what git says of the fetch printed as text", "changes", `'%q' "$2"`, `'%s' "$2"`, "the fetch fails with a command in a name"}),
 		inStep("Fetch the commits", mistake{"what git says of the fetch printed with ##[", "changes", `${text//'##['/'##\['}`, "$text", "the fetch fails with a command in a name"}),
+		{"a fetch without a deadline", "changes", "limited git -c ", "git -c ", ciStallName},
+		{"a deadline for git and not for what it starts", "changes", `kill -KILL -- "-$pid"`, `kill -KILL -- "$pid"`, ciStallName},
+		{"a deadline that git can ignore", "changes", `kill -KILL -- "-$pid"`, ":", ciStubbornName},
+		{"a deadline that nobody hears of", "changes", `"$status" = 124`, `"$status" = 125`, ciStallName},
 		{"the token in the log", "changes", "status=0\n", "status=0; echo \"$TOKEN\"\n", docsOnly},
 		{"the token in a file", "changes", "git init --quiet --bare &&", `git init --quiet --bare && git config http.extraHeader "a: $TOKEN" &&`, docsOnly},
 		ignored("the merge", `git merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"`, "the head starts the run, git cannot compute a merge"),
@@ -1137,7 +1154,9 @@ func testCIWiringMistakes(t *testing.T, source string, scenarios []ciScenario) {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			broken := replaceInCIJob(t, source, m.job, m.old, m.broken)
-			err := checkCIScenario(broken, scenario(t, m.scenario), t.TempDir())
+			sc := *scenario(t, m.scenario)
+			sc.patience = min(sc.patience, ciImpatience)
+			err := checkCIScenario(broken, &sc, t.TempDir())
 			if m == hostLocale && keepsNames {
 				if err != nil {
 					t.Errorf("bash keeps every name in a small script, but not in the workflow: %v", err)
@@ -1425,6 +1444,18 @@ func ciScenarios(t *testing.T) []ciScenario {
 		fetching("the fetch fails with a command in a name", "git",
 			`[[ "$*" != *" fetch "* ]] || { `+hostile+`; return 1; }; command git "$@"`))
 
+	// A server that stalls: git waits for it, and so does a program that git
+	// started. One of the two ignores the signal to end. Let go, git would fetch.
+	const stalled = "::warning::the fetch did not end in 1 seconds and was stopped"
+	for name, waits := range map[string]string{
+		ciStallName:    `(trap "" TERM; cat <&4) & cat <&4`,
+		ciStubbornName: `trap "" TERM; cat <&4 & cat <&4`,
+	} {
+		sc := fetching(name, "git", `[[ "$*" != *" fetch "* ]] || { `+waits+`; }; command git "$@"`)
+		sc.patience, sc.given, sc.wantLog = ciPatience, map[string]string{"FETCH_SECONDS": "1"}, stalled
+		scenarios = append(scenarios, sc)
+	}
+
 	// The same names, and a path with a backslash, where the host lets echo read
 	// escapes.
 	if echoesEscapes(t) {
@@ -1597,6 +1628,10 @@ func checkCIScenario(source string, sc *ciScenario, work string) error {
 			wrong = append(wrong, fmt.Errorf("the log holds the command %q", command))
 		}
 	}
+	if sc.wantLog != "" && !slices.Contains(strings.Split(run.log, "\n"), sc.wantLog) {
+		wrong = append(wrong, fmt.Errorf("the log has no line %q", sc.wantLog))
+	}
+	wrong = append(wrong, run.held...)
 	if len(run.left) > 0 {
 		wrong = append(wrong, fmt.Errorf("left in the temporary directory of the host: %q", run.left))
 	}
@@ -1628,6 +1663,7 @@ type ciRun struct {
 	gate     string   // the result of CI Gate
 	log      string   // what the simulated steps printed
 	left     []string // what the steps left in the temporary directory of the host
+	held     []error  // steps that did not end, or that left a process behind
 }
 
 // ciHostTemp and ciRunnerTemp are the temporary directories of a simulated run:
@@ -1824,7 +1860,7 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 				cmd.Env = append(cmd.Env, key+"="+value)
 			}
 		}
-		printed, err := cmd.CombinedOutput()
+		printed, err := runCIHeld(cmd, sc, run)
 		run.log += string(printed)
 		outcome, conclusion := "success", "success"
 		if err != nil {
@@ -1846,6 +1882,50 @@ func runCISteps(job *ciMap, context map[string]any, sc *ciScenario, work string,
 		}
 	}
 	return result
+}
+
+// ciPatience is how long a step may take in which a stand-in stalls, and how long a
+// process may outlive the step that started it. The step takes three seconds: a host
+// with much to do gets more. A mistake is there to run into the limit, and gets
+// ciImpatience.
+const (
+	ciPatience   = 15 * time.Second
+	ciImpatience = 5 * time.Second
+)
+
+// runCIHeld runs the command of a step, and tells whether it left a process behind:
+// each one inherits descriptor 3, and has it open as long as it runs. A stand-in that
+// stalls reads from descriptor 4. Nothing comes there, but it ends with the patience of the scenario, so
+// that no mistake in the workflow leaves a process on the machine of the test.
+func runCIHeld(cmd *exec.Cmd, sc *ciScenario, run *ciRun) ([]byte, error) {
+	var files [4]*os.File
+	for i := 0; i < len(files); i += 2 {
+		var err error
+		if files[i], files[i+1], err = os.Pipe(); err != nil {
+			breakf("%v", err)
+		}
+		defer files[i].Close()
+		defer files[i+1].Close()
+	}
+	alive, inherited, nothing, hold := files[0], files[1], files[2], files[3]
+	cmd.ExtraFiles = []*os.File{inherited, nothing}
+	if sc.patience > 0 {
+		letGo := time.AfterFunc(sc.patience, func() { hold.Close() })
+		defer func() {
+			if !letGo.Stop() {
+				run.held = append(run.held, fmt.Errorf("a step had not ended after %v", sc.patience))
+			}
+		}()
+	}
+	printed, err := cmd.CombinedOutput()
+	inherited.Close()
+	if err := alive.SetReadDeadline(time.Now().Add(ciPatience)); err != nil {
+		breakf("%v", err)
+	}
+	if _, err := alive.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		run.held = append(run.held, fmt.Errorf("a step left a process behind: %w", err))
+	}
+	return printed, err
 }
 
 func (m *ciMap) name() string { return m.path[strings.LastIndex(m.path, " ")+1:] }

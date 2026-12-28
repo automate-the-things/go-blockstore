@@ -147,6 +147,7 @@ jobs:
           COMMIT: ${{ github.sha }}   # the merge on GitHub, the head on Gitea
           TOKEN: ${{ github.token }}  # for a private repository
           GIT_TERMINAL_PROMPT: 0
+          FETCH_SECONDS: 60
         run: |
           set -euo pipefail
           # The same as in the step below, which says why.
@@ -154,6 +155,35 @@ jobs:
             local text
             printf -v text '%q' "$2"
             printf '%s: %s\n' "$1" "${text//'##['/'##\['}"
+          }
+          # limited runs a command for FETCH_SECONDS at most, and then answers 124. A
+          # server that stalls would hold back every job that waits for this one. With
+          # `set -m` the command has a process group of its own, so what it started ends
+          # with it, also what ignores the first signal. The second group watches the
+          # time. Until that is over a signal ends it, and it must have no trap for that:
+          # bash would wait for a `sleep` that began after the signal.
+          limited() {
+            local pid watch status=0
+            set -m
+            "$@" &
+            pid=$!
+            {
+              sleep "$FETCH_SECONDS"
+              trap '' TERM
+              kill -TERM -- "-$pid"
+              sleep 2
+              kill -KILL -- "-$pid" || exit 0
+            } > /dev/null 2>&1 &
+            watch=$!
+            set +m
+            wait "$pid" 2> /dev/null || status=$?
+            kill -TERM -- "-$watch" 2> /dev/null || status=$?
+            if wait "$watch" 2> /dev/null; then
+              status=124
+            else  # a `sleep` that was just starting can miss the signal
+              kill -KILL -- "-$watch" 2> /dev/null || return "$status"
+            fi
+            return "$status"
           }
           # git runs this when the server wants to know who asks. The token is in no
           # argument and in no file. The empty helper comes first and drops those of
@@ -169,12 +199,15 @@ jobs:
           status=0
           said=$({
             git init --quiet --bare &&
-            git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            limited git -c credential.helper= -c "credential.$SERVER.helper=$helper" \
               fetch --quiet --no-tags "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
             git update-ref --no-deref HEAD "$COMMIT"
           } 2>&1 < /dev/null) || status=$?
           if [ -n "$said" ]; then
             show "git said" "$said"
+          fi
+          if [ "$status" = 124 ]; then
+            echo "::warning::the fetch did not end in $FETCH_SECONDS seconds and was stopped"
           fi
           exit "$status"
 
