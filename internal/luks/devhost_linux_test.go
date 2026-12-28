@@ -15,11 +15,17 @@
 package luks
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // devProbe is what probeDevTidying does on a host, with a device-mapper target of its own.
@@ -110,6 +116,211 @@ func probeDevTidying(p devProbe) (err error) {
 		return errors.New("the probe's device-mapper target was gone before it was removed, so this host's /dev was not seen tidied")
 	}
 	return nil
+}
+
+// probeTarget is what makeProbeTarget does on a host to make the target whose UUID is uuid.
+type probeTarget struct {
+	uuid string
+	// create makes the target, with no table and suspended.
+	create func() error
+	// send makes one device-mapper request; the argument.Data_size bytes from argument on
+	// are the request's.
+	send func(request uintptr, argument *unix.DmIoctl) error
+	// status gives the target with that UUID, or nil when there is none.
+	status func() (*unix.DmIoctl, error)
+	// cleanup removes the target after a failure; its error says that it could not.
+	cleanup func() error
+}
+
+// makeProbeTarget creates a target, loads its table, resumes it and asks for its status, in
+// that order, and returns its device number. The first step that fails is the last one, and
+// the target is then removed. A create that fails has made nothing, and a target there may be
+// under that UUID is then another's: it is left alone.
+func makeProbeTarget(p probeTarget) (uint64, error) {
+	if err := p.create(); err != nil {
+		return 0, fmt.Errorf("creating it: %w", err)
+	}
+	number, err := func() (uint64, error) {
+		load := zeroTableRequest(p.uuid, probeSectors)
+		if err := p.send(unix.DM_TABLE_LOAD, &load.DmIoctl); err != nil {
+			return 0, fmt.Errorf("loading its table: %w", err)
+		}
+		resume := resumeRequest(p.uuid)
+		if err := p.send(unix.DM_DEV_SUSPEND, &resume); err != nil {
+			return 0, fmt.Errorf("resuming it: %w", err)
+		}
+		status, err := p.status()
+		if err != nil {
+			return 0, err
+		}
+		if status == nil {
+			return 0, errors.New("device-mapper has no target with the UUID " + p.uuid + " after making it")
+		}
+		return status.Dev, nil
+	}()
+	if err != nil {
+		return 0, errors.Join(err, p.cleanup())
+	}
+	return number, nil
+}
+
+// probeSectors is the length of the probe's target, 1 MiB in sectors of 512 bytes.
+const probeSectors = 1 << 20 / 512
+
+// zeroTable is a request to load a table of one zero target: the kernel finds the target's
+// specification Data_start bytes after the request's start, and its parameters after that.
+type zeroTable struct {
+	unix.DmIoctl
+	spec       unix.DmTargetSpec
+	parameters [8]byte // none: the NUL that ends them, filled up to the alignment of a specification
+}
+
+// zeroTableRequest is the request to load, for the target whose UUID is uuid, a read-only
+// table of one zero target that is sectors long.
+func zeroTableRequest(uuid string, sectors uint64) zeroTable {
+	load := zeroTable{DmIoctl: targetRequest(uuid)}
+	load.Data_size = uint32(unsafe.Sizeof(load))
+	load.Data_start = uint32(unsafe.Offsetof(load.spec))
+	load.Target_count = 1
+	load.Flags = unix.DM_READONLY_FLAG
+	load.spec.Length = sectors
+	load.spec.Next = uint32(unsafe.Sizeof(load) - unsafe.Offsetof(load.spec))
+	copy(load.spec.Target_type[:], "zero")
+	return load
+}
+
+// resumeRequest is the request to resume the target whose UUID is uuid: a DM_DEV_SUSPEND
+// without the flag that asks for a suspension.
+func resumeRequest(uuid string) unix.DmIoctl {
+	resume := targetRequest(uuid)
+	resume.Data_start = unix.SizeofDmIoctl
+	resume.Event_nr = udevPrimarySource
+	return resume
+}
+
+func TestMakeProbeTarget(t *testing.T) {
+	const (
+		uuid   = "BSIT-PROBE-1"
+		number = 252<<8 | 7
+	)
+	errStep := errors.New("device-mapper refused")
+	errCleanup := errors.New("the target may still be live")
+	for name, tc := range map[string]struct {
+		fails   string // the step that fails; none for no failure
+		gone    bool   // the status finds no target
+		cleanup error
+		steps   []string
+		want    []string // what the error says; none for no error
+	}{
+		"every step succeeds": {steps: []string{"create", "load", "resume", "status"}},
+		"the create fails": {fails: "create", steps: []string{"create"},
+			want: []string{"creating it: " + errStep.Error()}},
+		"the load fails": {fails: "load", steps: []string{"create", "load", "cleanup"},
+			want: []string{"loading its table: " + errStep.Error()}},
+		"the resume fails": {fails: "resume", steps: []string{"create", "load", "resume", "cleanup"},
+			want: []string{"resuming it: " + errStep.Error()}},
+		"the status fails": {fails: "status", steps: []string{"create", "load", "resume", "status", "cleanup"},
+			want: []string{errStep.Error()}},
+		"the status finds none": {gone: true, steps: []string{"create", "load", "resume", "status", "cleanup"},
+			want: []string{"no target with the UUID " + uuid}},
+		"the load and the cleanup fail": {fails: "load", cleanup: errCleanup, steps: []string{"create", "load", "cleanup"},
+			want: []string{errStep.Error(), errCleanup.Error()}},
+		"the resume and the cleanup fail": {fails: "resume", cleanup: errCleanup,
+			steps: []string{"create", "load", "resume", "cleanup"}, want: []string{errStep.Error(), errCleanup.Error()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var steps []string
+			step := func(name string) error {
+				steps = append(steps, name)
+				if name == tc.fails {
+					return errStep
+				}
+				return nil
+			}
+			got, err := makeProbeTarget(probeTarget{
+				uuid:   uuid,
+				create: func() error { return step("create") },
+				send: func(request uintptr, argument *unix.DmIoctl) error {
+					if to := unix.ByteSliceToString(argument.Uuid[:]); to != uuid {
+						t.Errorf("the request %#x has the UUID %q, want %q", request, to, uuid)
+					}
+					if argument.Name != ([unix.DM_NAME_LEN]byte{}) || argument.Dev != 0 {
+						t.Errorf("the request %#x names its target by more than the UUID: name %q, device %d",
+							request, unix.ByteSliceToString(argument.Name[:]), argument.Dev)
+					}
+					switch request {
+					case unix.DM_TABLE_LOAD:
+						return step("load")
+					case unix.DM_DEV_SUSPEND:
+						return step("resume")
+					}
+					t.Errorf("the request %#x was sent", request)
+					return nil
+				},
+				status: func() (*unix.DmIoctl, error) {
+					if err := step("status"); err != nil || tc.gone {
+						return nil, err
+					}
+					return &unix.DmIoctl{Dev: number}, nil
+				},
+				cleanup: func() error { return errors.Join(step("cleanup"), tc.cleanup) },
+			})
+			if !slices.Equal(steps, tc.steps) {
+				t.Errorf("the steps were %q, want %q", steps, tc.steps)
+			}
+			if len(tc.want) == 0 {
+				if err != nil || got != number {
+					t.Errorf("makeProbeTarget = %d, %v, want %d and no error", got, err, number)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("makeProbeTarget = %d and no error, want an error that says %q", got, tc.want)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("makeProbeTarget = %v, want an error that says %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// The offsets are those of struct dm_ioctl and struct dm_target_spec in linux/dm-ioctl.h.
+func TestProbeRequestBytes(t *testing.T) {
+	const (
+		uuid     = "BSIT-PROBE-1"
+		header   = 312
+		whole    = header + 40 + 8
+		readOnly = 1 << 0
+	)
+	number := binary.NativeEndian
+	request := func(size, targets, flags, event uint32) []byte {
+		want := make([]byte, size)
+		number.PutUint32(want[0:], 4) // the version, 4.0.0
+		number.PutUint32(want[12:], size)
+		number.PutUint32(want[16:], header) // where the table starts
+		number.PutUint32(want[20:], targets)
+		number.PutUint32(want[28:], flags)
+		number.PutUint32(want[32:], event)
+		copy(want[176:], uuid) // the 128 bytes before it are the name
+		return want
+	}
+
+	load := zeroTableRequest(uuid, 2048)
+	wantLoad := request(whole, 1, readOnly, 0)
+	number.PutUint64(wantLoad[header+8:], 2048)
+	number.PutUint32(wantLoad[header+20:], whole-header) // where a next specification would start
+	copy(wantLoad[header+24:], "zero")
+	if got := unsafe.Slice((*byte)(unsafe.Pointer(&load)), unsafe.Sizeof(load)); !bytes.Equal(got, wantLoad) {
+		t.Errorf("the request to load the table is\n%x, want\n%x", got, wantLoad)
+	}
+
+	resume := resumeRequest(uuid)
+	wantResume := request(header, 0, 0, 0x40<<16)
+	if got := unsafe.Slice((*byte)(unsafe.Pointer(&resume)), unsafe.Sizeof(resume)); !bytes.Equal(got, wantResume) {
+		t.Errorf("the request to resume the target is\n%x, want\n%x", got, wantResume)
+	}
 }
 
 func TestProbeDevTidying(t *testing.T) {

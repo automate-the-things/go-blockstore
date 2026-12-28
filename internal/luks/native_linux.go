@@ -369,17 +369,35 @@ func targetStatus(control, uuid string) (*unix.DmIoctl, error) {
 
 // targetIoctl makes one device-mapper request about the target whose UUID is uuid.
 func targetIoctl(control *os.File, request uintptr, uuid string) (unix.DmIoctl, unix.Errno) {
+	argument := targetRequest(uuid)
+	if request == unix.DM_DEV_REMOVE {
+		argument.Event_nr = udevPrimarySource
+	}
+	errno := sendTargetRequest(control, request, &argument)
+	return argument, errno
+}
+
+// udevPrimarySource is DM_UDEV_PRIMARY_SOURCE_FLAG where a request carries it; udev's rules
+// ignore the event of a request without it.
+const udevPrimarySource = 0x40 << 16
+
+// targetRequest is the argument of a request about the target whose UUID is uuid. It gives
+// no name: the kernel refuses a request that has both.
+func targetRequest(uuid string) unix.DmIoctl {
 	argument := unix.DmIoctl{
 		Version:   [3]uint32{4, 0, 0},
 		Data_size: unix.SizeofDmIoctl,
 	}
-	if request == unix.DM_DEV_REMOVE {
-		argument.Event_nr = 0x40 << 16 // DM_UDEV_PRIMARY_SOURCE_FLAG, or udev's rules ignore the event
-	}
 	copy(argument.Uuid[:len(argument.Uuid)-1], uuid)
+	return argument
+}
+
+// sendTargetRequest makes one device-mapper request. The kernel reads and writes the
+// argument.Data_size bytes that start at argument.
+func sendTargetRequest(control *os.File, request uintptr, argument *unix.DmIoctl) unix.Errno {
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, control.Fd(), request,
-		uintptr(unsafe.Pointer(&argument))) // #nosec G103 -- the ioctl's own argument
-	return argument, errno
+		uintptr(unsafe.Pointer(argument))) // #nosec G103 -- the ioctl's own argument
+	return errno
 }
 
 // withCheckedVolume runs op on a container whose header has passed
