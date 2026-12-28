@@ -306,6 +306,8 @@ func TestCIWorkflowStructure(t *testing.T) {
 
 		{name: "a fetch of another commit", job: "changes", step: fetch, old: commit, changed: "          COMMIT: ${{ github.ref }}\n"},
 		{name: "a fetch from another repository", job: "changes", step: fetch, old: repo, changed: "          REPOSITORY: a/b\n"},
+		{name: "changes may fetch a file late", job: "changes", step: classify, old: "GIT_NO_LAZY_FETCH: 1", changed: "GIT_NO_LAZY_FETCH: 0", says: "could fetch a missing file"},
+		{name: "changes may use a protocol", job: "changes", step: classify, old: "GIT_ALLOW_PROTOCOL: none", changed: "GIT_ALLOW_PROTOCOL: file", says: "could fetch a missing file"},
 		{name: "changes fetches with hooks", job: "changes", step: fetch, old: "limited hookless ", changed: "limited git ", says: "with the hooks of the host"},
 		{name: "changes sets HEAD with hooks", job: "changes", step: fetch, old: "hookless update-ref", changed: "git update-ref", says: "with the hooks of the host"},
 		{name: "changes reads the commits with hooks", job: "changes", step: classify, old: "$(hookless merge-base", changed: "$(git merge-base", says: "with the hooks of the host"},
@@ -580,6 +582,14 @@ func checkCIStructure(source string) error {
 		steps = jobs.child("changes").items("steps")
 		if slices.ContainsFunc(steps, func(step *ciMap) bool { return step.has("uses") }) {
 			breakf("changes uses an action, and what it prints passes no `show`")
+		}
+		for i, step := range steps {
+			if got := step.child("env").scalar("GIT_NO_LAZY_FETCH"); got != "1" {
+				wrongf("%s has the GIT_NO_LAZY_FETCH %q, want 1: git could fetch a missing file", step.path, got)
+			}
+			if i > 0 && step.child("env").scalar("GIT_ALLOW_PROTOCOL") != "none" {
+				wrongf("%s lets git use a protocol, and it could fetch a missing file", step.path)
+			}
 		}
 		fetched := steps[0].child("env")
 		for key, want := range map[string]string{
