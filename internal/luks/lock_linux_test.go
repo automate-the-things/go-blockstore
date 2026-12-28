@@ -667,8 +667,10 @@ func TestContainerLockReleaseClosesEverything(t *testing.T) {
 				t.Fatalf("lockContainer: %v", err)
 			}
 			l.file = acquireTestLock(t, dir) // as for a block device
-			// Not by its Close, which release still has to call.
-			if err := unix.Close(int(pick(l).Fd())); err != nil {
+			// Closed through its owner, so that the number cannot be handed to
+			// another file before release runs: Fd then reports -1, and every
+			// step release takes on it fails with EBADF or os.ErrClosed.
+			if err := pick(l).Close(); err != nil {
 				t.Fatalf("closing the descriptor: %v", err)
 			}
 
