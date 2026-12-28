@@ -501,12 +501,14 @@ const ciMountTable = "/proc/self/mountinfo"
 
 // ciHooksName is the scenario of a host that looks for the hooks of git in a directory
 // of the workspace, where the commit has some, and ciHostHooksName the one of a host with
-// a directory of its own for them, given by the environment. ciLookName is the scenario
+// a directory of its own for them, given by the environment. ciHostFileName is the same
+// host with the directory in a file, which every git reads. ciLookName is the scenario
 // of a filter of the host, which git starts for each file that it writes: it looks at the
 // environment of every process above it.
 const (
 	ciHooksName     = "the host looks for hooks in the workspace"
 	ciHostHooksName = "the host has hooks of its own"
+	ciHostFileName  = "the host has hooks of its own, in a file"
 	ciLookName      = "a filter of the host looks for the token"
 )
 
@@ -530,6 +532,7 @@ exec cat
 // must do.
 type ciCheckoutCase struct {
 	name   string
+	git    string // a git to run in place of that of this machine, or empty
 	repo   string // the repository on the host
 	server string // the address of the host; empty for the directory that repo is in
 	commit string // the commit that the host starts the run for
@@ -547,7 +550,7 @@ type ciCheckoutCase struct {
 	env  []string                // more environment
 
 	settings [][2]string // settings for git that the host gives by the environment: name and value
-	unread   bool        // the git of this machine does not read them: see readsSettings
+	unread   bool        // the git of the scenario does not read them: see readsSettings
 	count    string      // their count as the host writes it; empty for the plain number
 
 	looks bool // the host has the filter ciLook
@@ -588,7 +591,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 	t.Parallel()
 	source := readCIWorkflow(t)
 	bare := ciBare(source)
-	cases := ciCheckoutCases(t)
+	cases := ciCheckoutCases(t, "")
 	for name, source := range map[string]string{
 		"the step":                      source,
 		"the step without its comments": bare,
@@ -605,7 +608,82 @@ func TestCIWorkflowCheckout(t *testing.T) {
 			}
 		})
 	}
+	for step, mistakes := range ciCheckoutMistakes(cases) {
+		for _, m := range mistakes {
+			t.Run(m.name, func(t *testing.T) {
+				t.Parallel()
+				checkCIMistake(t, bare, step, m, cases)
+			})
+		}
+	}
+}
 
+// TestCICheckoutOlderGit runs with a git that reads no settings from the environment what
+// is about them: the scenarios that have some, and the mistakes that name one of those. A
+// mistake that nothing but such a setting shows is not for this git, and fails here where
+// ciCheckoutMistakes lists it for every one.
+func TestCICheckoutOlderGit(t *testing.T) {
+	t.Parallel()
+	if !readsSettings(t, "git") {
+		t.Log("the git of this machine is such a git, so TestCIWorkflowCheckout is this test")
+		return
+	}
+	bare := ciBare(readCIWorkflow(t))
+	about := map[string]bool{}
+	for _, c := range ciCheckoutCases(t, "") {
+		about[c.name] = len(c.settings) > 0 || slices.Contains(c.env, ciOthers) ||
+			slices.ContainsFunc(c.env, func(v string) bool { return strings.HasPrefix(v, "GIT_CONFIG_COUNT=") })
+	}
+	cases := ciCheckoutCases(t, ciOlderGit(t))
+	ran := 0
+	for i := range cases {
+		if !about[cases[i].name] {
+			continue
+		}
+		ran++
+		t.Run(cases[i].name, func(t *testing.T) {
+			t.Parallel()
+			if err := checkCICheckout(t, bare, &cases[i]); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if ran == 0 {
+		t.Error("no scenario has settings in the environment")
+	}
+	for step, mistakes := range ciCheckoutMistakes(cases) {
+		for _, m := range mistakes {
+			if !about[m.scenario] {
+				continue
+			}
+			t.Run(m.name, func(t *testing.T) {
+				t.Parallel()
+				checkCIMistake(t, bare, step, m, cases)
+			})
+		}
+	}
+}
+
+// ciMistake is a change to a step. It names the scenario that must fail for it, and what
+// that one must say: a scenario that fails for another reason shows nothing.
+type ciMistake struct{ name, old, broken, scenario, says string }
+
+// checkCIMistake makes the mistake in the step of lint, and wants its scenario to notice.
+func checkCIMistake(t *testing.T, source, step string, m ciMistake, cases []ciCheckoutCase) {
+	t.Helper()
+	i := slices.IndexFunc(cases, func(c ciCheckoutCase) bool { return c.name == m.scenario })
+	if i < 0 {
+		t.Fatalf("no scenario %q", m.scenario)
+	}
+	broken := replaceInCIStep(t, source, "lint", "name: "+step+"\n", m.old, m.broken)
+	if err := checkCICheckout(t, broken, &cases[i]); err == nil || !strings.Contains(err.Error(), m.says) {
+		t.Errorf("%q with %q in place of %q: %v, want an error with %q", m.scenario, m.broken, m.old, err, m.says)
+	}
+}
+
+// ciCheckoutMistakes lists the mistakes in ciFetch and in ciCheckout, by the name of the
+// step, that these scenarios can notice.
+func ciCheckoutMistakes(cases []ciCheckoutCase) map[string][]ciMistake {
 	const (
 		fetch    = `"${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null`
 		checkout = `checkout --quiet --detach "${COMMIT:?}" < /dev/null`
@@ -628,10 +706,7 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		given    = lfs + "          TOKEN: ${{ github.token }}\n"
 		badCount = `echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"` + "\n" + ciStepIndent + "  exit 1\n"
 	)
-	// Each mistake names the scenario that must fail for it, and what that one must
-	// say: a scenario that fails for another reason shows nothing.
-	type mistake struct{ name, old, broken, scenario, says string }
-	mistakes := []mistake{
+	mistakes := []ciMistake{
 		{"no origin", origin, "", ciGoodName, "the addresses of origin"},
 		{"an origin with the token", origin, strings.Replace(origin, "${SERVER%/}", "${SERVER/:\\/\\//://x-access-token:$TOKEN@}", 1), ciGoodName, "files that hold \"" + ciSecret},
 		{"the old files stay", " -delete\n", "\n", ciUsedName, "the files that differ from the commit"},
@@ -660,76 +735,68 @@ func TestCIWorkflowCheckout(t *testing.T) {
 		{"a fetch that fails prints the token", failedFetch, failedFetch + `; echo "$TOKEN"`, ciRetryName, "the log holds the token"},
 		{"a count that is no number is a zero", badCount, "count=0\n", ciCountName, "the step passed"},
 		{"the path for later steps on one line", onePath, `echo "GIT_CONFIG_VALUE_$slot=$workspace"` + "\n", ciBrokenName, `GITHUB_ENV: unexpected line "b\n"`},
-		{"the token reaches a hook of the host", unhooked, "", ciHostHooksName, "git ran a hook"},
+		{"the token reaches a hook that the host names in a file", unhooked, "", ciHostFileName, "git ran a hook"},
 		{"the files written with the token", retried, retried + ciStepIndent + "hookless " + checkout + "\n", ciGoodName, "the step that has the token leaves"},
-		{"no hooks for later steps either", `"${GITHUB_ENV:?}"` + "\n", `"${GITHUB_ENV:?}"` + "\n" + ciStepIndent + `echo "GIT_CONFIG_VALUE_0=/dev/null" >> "$GITHUB_ENV"` + "\n", ciHostHooksName, `the setting "core.hooksPath" of the host in a later step`},
 		{"an empty count is no number", "${GIT_CONFIG_COUNT:-0}", "${GIT_CONFIG_COUNT-0}", ciEmptyName, "the step ended with 1"},
 		{"a count with a zero before it is octal", slot, "slot=$((count))", ciPaddedName, "the step ended with 1"},
 	}
 	has := func(scenario string) bool {
 		return slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == scenario })
 	}
-	if slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == ciSettingsName && !c.unread }) {
+	// What nothing but a setting of the host in the environment shows.
+	reads := slices.ContainsFunc(cases, func(c ciCheckoutCase) bool { return c.name == ciSettingsName && !c.unread })
+	if reads {
 		mistakes = append(mistakes,
-			mistake{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`})
+			ciMistake{"the token reaches a hook of the host", unhooked, "", ciHostHooksName, "git ran a hook"},
+			ciMistake{"no hooks for later steps either", `"${GITHUB_ENV:?}"` + "\n", `"${GITHUB_ENV:?}"` + "\n" + ciStepIndent + `echo "GIT_CONFIG_VALUE_0=/dev/null" >> "$GITHUB_ENV"` + "\n", ciHostHooksName, `the setting "core.hooksPath" of the host in a later step`},
+			ciMistake{"the first setting of the host is replaced", slot, "slot=0", ciSettingsName, `the setting "http.sslCAInfo" of the host in a later step`})
 	}
 	if has(ciEchoSpaceName) {
 		mistakes = append(mistakes,
-			mistake{"the path for later steps written with echo", `printf '%s\n' "$workspace"`, `echo "$workspace"`, ciEchoSpaceName, "later steps trust"})
+			ciMistake{"the path for later steps written with echo", `printf '%s\n' "$workspace"`, `echo "$workspace"`, ciEchoSpaceName, "later steps trust"})
 	}
 	if has(ciPrivateName) {
 		mistakes = append(mistakes,
-			mistake{"no helper", `-c "credential.$SERVER.helper=$helper" `, "", ciPrivateName, "terminal prompts disabled"},
-			mistake{"the token for a helper of the host", "-c credential.helper= ", "", ciPrivateName, "files that hold"})
+			ciMistake{"no helper", `-c "credential.$SERVER.helper=$helper" `, "", ciPrivateName, "terminal prompts disabled"},
+			ciMistake{"the token for a helper of the host", "-c credential.helper= ", "", ciPrivateName, "files that hold"})
 	}
 	if has(ciOthersName) {
 		mistakes = append(mistakes,
 			// An empty value takes back what was trusted before it.
-			mistake{"a fetch in the workspace of another user", "until hookless -c ", "until hookless -c safe.directory= -c ", ciOthersName, "dubious ownership"},
-			mistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=", "GIT_CONFIG_COUNT=", ciOthersName, "dubious ownership"},
-			mistake{"a workspace that later steps do not trust", `"${GITHUB_ENV:?}"`, "/dev/null", ciOthersName, "git status in a later step"},
-			mistake{"every directory is trusted", "workspace=$here\n", "workspace='*'\n", ciOthersName, "a later step trusts a repository elsewhere"},
-			mistake{"the count of the settings is not raised", "$((slot + 1))", "$slot", ciSettingsName, "dubious ownership"},
-			mistake{"later steps do not get the count", ciStepIndent + `  echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"` + "\n", "", ciSettingsName, "git status in a later step"},
-			mistake{"trust in a path without the newline at its end", "workspace=$here\n", "workspace=$(pwd -P)\n", ciBrokenName, "dubious ownership"})
+			ciMistake{"a fetch in the workspace of another user", "until hookless -c ", "until hookless -c safe.directory= -c ", ciOthersName, "dubious ownership"},
+			ciMistake{"a workspace that the step does not trust", "export GIT_CONFIG_COUNT=", "GIT_CONFIG_COUNT=", ciOthersName, "dubious ownership"},
+			ciMistake{"a workspace that later steps do not trust", `"${GITHUB_ENV:?}"`, "/dev/null", ciOthersName, "git status in a later step"},
+			ciMistake{"every directory is trusted", "workspace=$here\n", "workspace='*'\n", ciOthersName, "a later step trusts a repository elsewhere"},
+			ciMistake{"the count of the settings is not raised", "$((slot + 1))", "$slot", ciSettingsName, "dubious ownership"},
+			ciMistake{"later steps do not get the count", ciStepIndent + `  echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"` + "\n", "", ciSettingsName, "git status in a later step"},
+			ciMistake{"trust in a path without the newline at its end", "workspace=$here\n", "workspace=$(pwd -P)\n", ciBrokenName, "dubious ownership"})
 	}
 	inFetch := len(mistakes)
-	mistakes = append(mistakes, []mistake{
+	mistakes = append(mistakes, []ciMistake{
 		{"a checkout that fails is no failure", checkout, checkout + " || :", ciLongName, "the step passed"},
 		{"no stop, and a file that git cannot write", ciStepIndent + ciStop[2] + "\n", "", ciLongName, "the host obeys"},
 		{"a hook out of the commit", "-c core.hooksPath=/dev/null ", "", ciHooksName, "git ran a hook"},
-		{"a monitor of the host", "-c core.fsmonitor=false ", "", ciHostHooksName, "git ran a hook"},
+		{"a monitor that the host names in a file", "-c core.fsmonitor=false ", "", ciHostFileName, "git ran a hook"},
 		{"the token where the files are written", lfs, given, ciLookName, "files that hold \"" + ciSecret},
 	}...)
+	if reads {
+		mistakes = append(mistakes,
+			ciMistake{"a monitor of the host", "-c core.fsmonitor=false ", "", ciHostHooksName, "git ran a hook"})
+	}
 	if _, err := os.Stat("/proc/self/environ"); err == nil {
 		mistakes = append(mistakes,
-			mistake{"the token given and taken back", lfs + "        run: |\n", given + "        run: |\n" + ciStepIndent + "unset TOKEN\n", ciLookName, "files that hold \"" + ciSecret})
+			ciMistake{"the token given and taken back", lfs + "        run: |\n", given + "        run: |\n" + ciStepIndent + "unset TOKEN\n", ciLookName, "files that hold \"" + ciSecret})
 	}
 	if has(ciOthersName) {
 		mistakes = append(mistakes,
-			mistake{"a checkout in the workspace of another user", "hookless checkout", "hookless -c safe.directory= checkout", ciOthersName, "dubious ownership"})
+			ciMistake{"a checkout in the workspace of another user", "hookless checkout", "hookless -c safe.directory= checkout", ciOthersName, "dubious ownership"})
 	}
-	for n, m := range mistakes {
-		step := ciFetch
-		if n >= inFetch {
-			step = ciCheckout
-		}
-		t.Run(m.name, func(t *testing.T) {
-			t.Parallel()
-			i := slices.IndexFunc(cases, func(c ciCheckoutCase) bool { return c.name == m.scenario })
-			if i < 0 {
-				t.Fatalf("no scenario %q", m.scenario)
-			}
-			broken := replaceInCIStep(t, bare, "lint", "name: "+step+"\n", m.old, m.broken)
-			if err := checkCICheckout(t, broken, &cases[i]); err == nil || !strings.Contains(err.Error(), m.says) {
-				t.Errorf("%q with %q in place of %q: %v, want an error with %q", m.scenario, m.broken, m.old, err, m.says)
-			}
-		})
-	}
+	return map[string][]ciMistake{ciFetch: mistakes[:inFetch], ciCheckout: mistakes[inFetch:]}
 }
 
-// ciCheckoutCases builds the repositories and lists what the step must do with them.
-func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
+// ciCheckoutCases builds the repositories and lists what the step must do with them. The
+// steps run the given git, or that of this machine where it is empty.
+func ciCheckoutCases(t *testing.T, git string) []ciCheckoutCase {
 	t.Helper()
 	p := newCIPull(t, nil, nil)
 	r := &ciRepo{t: t, dir: p.dir}
@@ -770,8 +837,8 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 		{name: "the repository is not there", repo: filepath.Join(t.TempDir(), "not-there"), commit: commit, fails: "not-there"},
 		{name: ciHalfFetch, repo: p.dir, commit: commit, fetches: 3, fails: "the connection broke", env: []string{ciFetches, "FAILING=9"}},
 	}
-	reads := readsSettings(t, "git")
-	if !reads {
+	reads := readsSettings(t, cmp.Or(git, "git"))
+	if !reads && git == "" {
 		ciWeaker(t, "this git reads no settings from the environment, so nothing shows that those of the host stay, or that git works for them in the workspace of another user", "install git 2.31 or newer")
 	}
 	hooks := t.TempDir()
@@ -795,6 +862,8 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			env: ciGlobal(t, "[core]\n\thooksPath = hooks\n\tfsmonitor = hooks/fsmonitor\n")},
 		ciCheckoutCase{name: ciHostHooksName, repo: hooked.dir, commit: hooking,
 			settings: [][2]string{{"core.hooksPath", hooks}, {"core.fsmonitor", filepath.Join(hooks, "fsmonitor")}}},
+		ciCheckoutCase{name: ciHostFileName, repo: hooked.dir, commit: hooking,
+			env: ciGlobal(t, "[core]\n\thooksPath = \""+hooks+"\"\n\tfsmonitor = \""+filepath.Join(hooks, "fsmonitor")+"\"\n")},
 		ciCheckoutCase{name: ciLookName, repo: hooked.dir, commit: hooking, looks: true,
 			env: append(ciGlobal(t, "[filter \"look\"]\n\tsmudge = '"+look+"'\n"), "LOOKER="+strconv.Itoa(os.Getpid()))})
 	server := ciPrivate(t, p.dir)
@@ -839,7 +908,7 @@ func ciCheckoutCases(t *testing.T) []ciCheckoutCase {
 			env: append(slices.Clone(distrust), ciEchoOption), dir: `a\tb`})
 	}
 	for i := range cases {
-		cases[i].unread = !reads
+		cases[i].git, cases[i].unread = git, !reads
 	}
 	prepared, weaker := lacksMounts(runtime.GOOS, ciMountTable)
 	if weaker {
@@ -885,6 +954,11 @@ func checkCICheckout(t *testing.T, source string, c *ciCheckoutCase) error {
 	// The pause between two fetches, which takes no time here and leaves a line.
 	if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\necho \"$*\" >> \"$HOME/pauses\"\n"), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	if c.git != "" {
+		if err := os.Symlink(c.git, filepath.Join(bin, "git")); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	if c.used != nil {
@@ -1167,7 +1241,7 @@ func ciStepEnv(source, job, name string, context map[string]any) []string {
 // setting that the host gives, where it reads them.
 func checkCILater(workspace string, c *ciCheckoutCase, env []string) []error {
 	run := func(dir string, args ...string) (string, error) {
-		cmd := exec.Command("git", args...)
+		cmd := exec.Command(cmp.Or(c.git, "git"), args...)
 		cmd.Dir, cmd.Env = dir, env
 		out, err := cmd.CombinedOutput()
 		return string(out), err
@@ -2827,14 +2901,22 @@ func readsSettings(t *testing.T, git ...string) bool {
 // of it what it cannot do.
 func TestCIGitSettings(t *testing.T) {
 	t.Parallel()
-	older := filepath.Join(t.TempDir(), "git")
-	script := "#!/bin/sh\nunset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0\nexec git \"$@\"\n"
-	if err := os.WriteFile(older, []byte(script), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if readsSettings(t, "sh", older) {
+	if readsSettings(t, ciOlderGit(t)) {
 		t.Error("a git that never sees the settings is taken for one that reads them")
 	}
+}
+
+// ciOlderGit is a program that stands in for a git before 2.31: the git of this machine,
+// which never sees the settings in the environment, nor the variable for the global file.
+func ciOlderGit(t *testing.T) string {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := filepath.Join(t.TempDir(), "git")
+	ciProgram(t, older, "#!/bin/sh\nunset GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL\nexec '"+real+"' \"$@\"\n")
+	return older
 }
 
 // startsSessions reports whether this host has setsid, which is not in POSIX.
