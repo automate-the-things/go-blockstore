@@ -55,7 +55,7 @@ var skipMethods = map[string]struct{}{
 // prose, the convention document names it, and the testing
 // guidelines quote it — so a grep-based version would report its own reasons
 // for existing as violations, and the only way to ship it would be to weaken
-// it. Parsing sees calls and nothing else.
+// it. Parsing sees code and nothing else.
 //
 // It also means a skip inside a string literal or a comment is correctly
 // ignored, and a skip in a file excluded by a build tag is correctly FOUND:
@@ -71,6 +71,13 @@ var skipMethods = map[string]struct{}{
 // handle has it with the same signature. A receiver that one build leaves open
 // is reported as unknown, because a helper package can hand out a testing
 // handle.
+//
+// # Why a skip counts where it is not called
+//
+// skip := t.SkipNow; skip() skips as t.SkipNow() does. No assignment is
+// followed: naming the method is reported, whether it is called there, kept or
+// passed on. A field or a method of a type of the package that only shares the
+// name is not a skip.
 func SkipGuards() Scanner {
 	return Scanner{
 		Name: "no-runtime-skip",
@@ -79,18 +86,18 @@ func SkipGuards() Scanner {
 	}
 }
 
-// skipFile is one parsed file and the calls in it that can be a runtime skip.
+// skipFile is one parsed file and the places in it that can be a runtime skip.
 type skipFile struct {
 	rel         string
 	syntax      *ast.File
 	constraints []constraint.Expr
-	calls       []*skipCall
+	references  []*skipReference
 }
 
-// skipCall is a call of a method with a watched name.
-type skipCall struct {
-	call     *ast.CallExpr
+// skipReference is a selector with a watched name, called or not.
+type skipReference struct {
 	selector *ast.SelectorExpr
+	isCalled bool
 	// isTesting: it is the testing package's in at least one build.
 	// isSettled: at least one build tells whose it is.
 	// isOpen: at least one build that can compile does not tell.
@@ -140,7 +147,7 @@ func scanTreeForSkips(root string) (Result, error) {
 	return result, errors.Join(failures...)
 }
 
-// parseSkipFile parses one file and collects its calls with a watched name.
+// parseSkipFile parses one file and collects its selectors with a watched name.
 func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	// #nosec G304 -- rel comes from walk over the repository tree, not from a
 	// caller; the scanner's whole job is to read the repository's own files.
@@ -160,12 +167,14 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	}
 
 	file := &skipFile{rel: rel, syntax: syntax, constraints: constraints}
+	called := map[ast.Expr]bool{}
 	ast.Inspect(syntax, func(node ast.Node) bool {
-		if call, ok := node.(*ast.CallExpr); ok {
-			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
-				if _, watched := skipMethods[selector.Sel.Name]; watched {
-					file.calls = append(file.calls, &skipCall{call: call, selector: selector})
-				}
+		switch node := node.(type) {
+		case *ast.CallExpr: // visited before the selector it calls
+			called[ast.Unparen(node.Fun)] = true
+		case *ast.SelectorExpr:
+			if _, watched := skipMethods[node.Sel.Name]; watched {
+				file.references = append(file.references, &skipReference{selector: node, isCalled: called[node]})
 			}
 		}
 		return true
@@ -173,11 +182,11 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	return file, nil
 }
 
-// resolvePackage marks what the builds of a package tell about its calls. When
+// resolvePackage marks what the builds of a package tell about its references. When
 // there are too many builds, each file is resolved alone and the error is
 // returned.
 func resolvePackage(fset *token.FileSet, files []*skipFile) error {
-	if !slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.calls) > 0 }) {
+	if !slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.references) > 0 }) {
 		return nil
 	}
 	builds, buildsErr := packageBuilds(files)
@@ -187,7 +196,7 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 		}
 	}
 	declared := map[token.Pos]bool{} // the names that some build declares
-	undefined, open := make([][]token.Pos, len(builds)), make([][]*skipCall, len(builds))
+	undefined, open := make([][]token.Pos, len(builds)), make([][]*skipReference, len(builds))
 	for i, build := range builds {
 		uses, missing, err := resolveUses(fset, build)
 		if err != nil {
@@ -198,58 +207,65 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 			declared[name.Pos()] = true
 		}
 		for _, file := range build {
-			for _, call := range file.calls {
-				isTesting, isSettled := isTestingCall(call.selector, uses)
-				call.isTesting = call.isTesting || isTesting
-				call.isSettled = call.isSettled || isSettled
+			for _, reference := range file.references {
+				isTesting, isSettled := isTestingReference(reference.selector, uses)
+				reference.isTesting = reference.isTesting || isTesting
+				reference.isSettled = reference.isSettled || isSettled
 				if !isSettled {
-					open[i] = append(open[i], call)
+					open[i] = append(open[i], reference)
 				}
 			}
 		}
 	}
-	for i, calls := range open {
+	for i, references := range open {
 		// A build that lacks a name which another build declares does not compile, so nothing runs in it.
 		if !slices.ContainsFunc(undefined[i], func(name token.Pos) bool { return declared[name] }) {
-			for _, call := range calls {
-				call.isOpen = true
+			for _, reference := range references {
+				reference.isOpen = true
 			}
 		}
 	}
 	return buildsErr
 }
 
-// findings reports the calls that are a skip and those that a build leaves open.
+// findings reports the references that are a skip and those that a build leaves open.
 func (f *skipFile) findings(fset *token.FileSet) []Finding {
 	var findings []Finding
-	for _, call := range f.calls {
-		if !call.isTesting && call.isSettled && !call.isOpen {
+	for _, reference := range f.references {
+		if !reference.isTesting && reference.isSettled && !reference.isOpen {
 			continue
 		}
-		name := types.ExprString(call.selector)
-		message := name + " makes this test report SUCCESS without having run. " +
+		name := types.ExprString(reference.selector)
+		effect := " makes this test report SUCCESS without having run. "
+		if !reference.isCalled {
+			effect = " is a skip, named here to be called later: it makes a test report SUCCESS without having run. "
+		}
+		message := name + effect +
 			"Fix the environment, or gate the test behind a declared build tag whose tier actually provides " +
 			"what it needs (conventions/testing-guidelines.md §No Skip Guards)."
 		switch {
-		case !call.isTesting:
+		case !reference.isTesting:
 			message = name + ": the scanner cannot tell what the receiver is, and a testing handle would make this " +
 				"test report SUCCESS without having run. Give the value a type declared in this package, or rename " +
 				"the method (conventions/testing-guidelines.md §No Skip Guards)."
-		case call.selector.Sel.Name == "Short":
-			message = "testing.Short() gates a test on a flag, which is a runtime skip by another name. " +
+		case reference.selector.Sel.Name == "Short":
+			if reference.isCalled {
+				name += "()"
+			}
+			message = name + " gates a test on a flag, which is a runtime skip by another name. " +
 				"Gate it behind a declared build tag whose tier provides the dependency, or fix the environment " +
 				"(conventions/testing-guidelines.md §No Skip Guards)."
 		}
 		findings = append(findings, Finding{
-			File: f.rel, Line: fset.Position(call.call.Pos()).Line, Message: message,
+			File: f.rel, Line: fset.Position(reference.selector.Pos()).Line, Message: message,
 		})
 	}
 	return findings
 }
 
-// isTestingCall reports whether a selector with a watched name belongs to the
+// isTestingReference reports whether a selector with a watched name belongs to the
 // testing package, and whether this build settles that.
-func isTestingCall(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object) (isTesting, isSettled bool) {
+func isTestingReference(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object) (isTesting, isSettled bool) {
 	object := uses[selector.Sel]
 	receiver, isIdent := selector.X.(*ast.Ident)
 	switch {

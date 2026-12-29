@@ -253,6 +253,50 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsReadsReferences: a skip needs no call where it is named, since
+// the value can be called under any other name.
+func TestSkipGuardsReadsReferences(t *testing.T) {
+	const (
+		handle  = "package p\n\nimport \"testing\"\n\n"
+		own     = "package p\n\ntype options struct{ Skip, Short bool }\n\ntype reader struct{}\n\nfunc (reader) SkipNow() {}\n\n"
+		helper  = "package p\n\nimport \"example.com/helpers\"\n\n"
+		isSkip  = "makes a test report SUCCESS"
+		unknown = "cannot tell what the receiver is"
+	)
+	for name, tc := range map[string]struct {
+		source, message string
+		want            []string
+	}{
+		"a method value":          {handle + "func use(handle testing.TB) {\n\tskip := handle.SkipNow\n\tskip()\n}\n", isSkip, []string{"use.go:6"}},
+		"an argument":             {handle + "func use(handle *testing.B) { run(handle.SkipNow) }\n\nfunc run(f func()) { f() }\n", isSkip, []string{"use.go:5"}},
+		"a field of a literal":    {handle + "type holder struct{ stop func() }\n\nfunc use(handle *testing.T) holder { return holder{stop: handle.SkipNow} }\n", isSkip, []string{"use.go:7"}},
+		"a field":                 {handle + "type holder struct{ stop func(...any) }\n\nfunc use(h *holder, handle *testing.F) { h.stop = handle.Skip }\n", isSkip, []string{"use.go:7"}},
+		"a method expression":     {handle + "var skip = (*testing.T).SkipNow\n", isSkip, []string{"use.go:5"}},
+		"an interface's method":   {handle + "var skip = testing.TB.Skipf\n", isSkip, []string{"use.go:5"}},
+		"a call in parentheses":   {handle + "func use(handle testing.TB) { (handle.SkipNow)() }\n", "makes this test report SUCCESS", []string{"use.go:5"}},
+		"Short":                   {handle + "var short = testing.Short\n", "testing.Short gates a test on a flag", []string{"use.go:5"}},
+		"a call of Short":         {handle + "var short = testing.Short()\n", "testing.Short() gates a test on a flag", []string{"use.go:5"}},
+		"a value of a helper":     {helper + "var skip = helpers.Handle().SkipNow\n", unknown, []string{"use.go:5"}},
+		"a field of the package":  {own + "func use(o *options) bool {\n\to.Skip = !o.Skip\n\treturn o.Skip || o.Short\n}\n", "", nil},
+		"a method of the package": {own + "var skip = reader.SkipNow\n\nfunc use(r reader) func() { return r.SkipNow }\n", "", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{"use.go": tc.source}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v", got, tc.want)
+			}
+			for _, finding := range result.Findings {
+				if !strings.Contains(finding.Message, tc.message) {
+					t.Errorf("the message does not say %q: %s", tc.message, finding.Message)
+				}
+			}
+		})
+	}
+}
+
 // TestSkipGuardsSaysWhatItCannotTell: a receiver the package does not settle is
 // not called a skip; the message says what is unknown and how to settle it.
 func TestSkipGuardsSaysWhatItCannotTell(t *testing.T) {
