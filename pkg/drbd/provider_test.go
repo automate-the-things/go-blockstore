@@ -916,6 +916,21 @@ func TestMountDoesNotFormatWhenProbingFails(t *testing.T) {
 	assertNoMount(t, m)
 }
 
+// TestMountDoesNotFormatADeviceBlkidCouldNotOpen: that failure has the exit status of an empty device.
+func TestMountDoesNotFormatADeviceBlkidCouldNotOpen(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidCannotOpen(devicePath(0))
+	r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+	assertFailedOpen(t, p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}))
+	r.assertNotRan(t, "mkfs")
+	assertNoMount(t, m)
+}
+
 func TestMountReadOnly(t *testing.T) {
 	p, r, m := newTestProviderWithMounter(t)
 	provision(t, p, r, defaultSpec())
@@ -4228,6 +4243,39 @@ func TestResizeTellsAMissingDeviceFromAnEmptyOne(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestResizeRefusesADeviceBlkidCouldNotOpen: blkid exits as for an empty device, and only its text shows the failure.
+func TestResizeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
+	p, r := newTestProvider(t)
+	provision(t, p, r, defaultSpec())
+	before, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	r.reset()
+
+	newSize := testSize * 2
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.scriptLVS(lvsJSON(lvEntry{
+		Name: testVolume, VG: testVG,
+		Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+	}))
+	r.on(binDRBDAdm, "resize", testVolume).returns("")
+	r.blkidCannotOpen(devicePath(0))
+
+	assertFailedOpen(t, p.Resize(context.Background(), testVolume, newSize))
+	for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs} {
+		r.assertNotRan(t, tool)
+	}
+	after, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	if after.SizeBytes != before.SizeBytes || after.FSGrowPending != before.FSGrowPending || after.FSType != before.FSType {
+		t.Errorf("record after the failure: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+			after.SizeBytes, after.FSGrowPending, after.FSType, before.SizeBytes, before.FSGrowPending, before.FSType)
 	}
 }
 

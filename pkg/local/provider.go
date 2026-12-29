@@ -1042,6 +1042,11 @@ func (p *Provider) reconcileHeaderTag(ctx context.Context, volID string, lv lvIn
 		if len(existing) == 0 {
 			return nil
 		}
+		if fsType == "" {
+			if err := p.requireDevice(ctx, p.lvPath(volID)); err != nil {
+				return err
+			}
+		}
 		return p.deleteHeaderTags(ctx, volID, existing)
 	}
 
@@ -1468,6 +1473,8 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 	// For any other type no tool runs, so where it is mounted must not fail the resize.
 	switch fsType {
 	case "ext2", "ext3", "ext4", "xfs":
+	case "":
+		return p.requireDevice(ctx, device)
 	default:
 		return nil
 	}
