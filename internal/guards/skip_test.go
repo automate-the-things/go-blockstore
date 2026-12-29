@@ -557,6 +557,11 @@ func TestSkipGuardsComparesTheTypesOfOtherPackages(t *testing.T) {
 			map[string]string{"q/suite.go": "package q\n\nimport (\n\t\"testing\"\n\n\t\"example.com/p\"\n)\n\ntype Suite struct {\n\t*testing.T\n\tp.Volume\n}\n"},
 			true,
 		},
+		"one from an interface of the package": {
+			strings.ReplaceAll(plain, "VolumeID", "volumeID") + "\ntype Volume interface{ volumeID() string }\n",
+			map[string]string{"q/suite.go": "package q\n\nimport (\n\t\"testing\"\n\n\t\"example.com/p\"\n)\n\ntype volume struct{ p.Volume }\n\ntype Suite struct {\n\t*testing.T\n\tvolume\n}\n"},
+			true,
+		},
 
 		"a constraint that lists the wrapper": {constraint("*q.Suite"), map[string]string{"q/suite.go": suite + volume}, true},
 		"a constraint that lists its struct":  {constraint("~struct{ *testing.T }"), map[string]string{"q/suite.go": suite + volume}, true},
@@ -665,6 +670,81 @@ func TestSkipGuardsKeepsATypeOfAnotherModuleOpen(t *testing.T) {
 				return
 			}
 			if len(result.Findings) != 1 || !strings.HasPrefix(result.Findings[0].File, "p/") || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+				t.Errorf("findings = %v, want one in p that cannot tell", result.Findings)
+			}
+		})
+	}
+}
+
+// TestSkipGuardsKeepsAnEmbeddedPrivateMethodOpen: another module cannot declare a private
+// method of the package, and has it from a type that it embeds:
+//
+//	type Suite struct {
+//		*testing.T
+//		p.Volume
+//	}
+func TestSkipGuardsKeepsAnEmbeddedPrivateMethodOpen(t *testing.T) {
+	const (
+		outside = "import \"example.org/fixture\"\n\nvar _ fixture.Suite\n\n"
+		private = "type elsewhere interface {\n\tSkipNow()\n\tvolumeID() string\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n\n"
+		two     = "type elsewhere interface {\n\tSkipNow()\n\tvolumeID() string\n\tsize() int\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n\n"
+		use     = "package p\n\n" + outside + private
+		hidden  = "type volume struct{}\n\nfunc (volume) volumeID() string { return \"\" }\n\n"
+		volume  = "type Volume struct{}\n\nfunc (Volume) volumeID() string { return \"\" }\n\n"
+		sized   = "type Sized struct{}\n\nfunc (Sized) size() int { return 0 }\n\n"
+	)
+	for name, tc := range map[string]struct {
+		files     map[string]string
+		isUnknown bool
+	}{
+		"an exported type":                  {map[string]string{"p/use.go": use + volume}, true},
+		"one with the method on a pointer":  {map[string]string{"p/use.go": use + strings.Replace(volume, "(Volume)", "(*Volume)", 1)}, true},
+		"one in another file":               {map[string]string{"p/use.go": use, "p/volume.go": "package p\n\n" + volume}, true},
+		"one that has it by embedding":      {map[string]string{"p/use.go": use + hidden + "type Volume struct{ inner }\n\ntype inner struct{ *volume }\n"}, true},
+		"one that embeds an interface":      {map[string]string{"p/use.go": use + "type identified interface{ volumeID() string }\n\ntype Volume struct{ identified }\n"}, true},
+		"one made of such a struct":         {map[string]string{"p/use.go": use + hidden + "type inner struct{ volume }\n\ntype Volume inner\n"}, true},
+		"one that hides what it embeds":     {map[string]string{"p/use.go": use + hidden + "type Volume struct{ volume }\n\nfunc (Volume) volumeID() int { return 0 }\n"}, true},
+		"a generic type":                    {map[string]string{"p/use.go": use + "type Volume[V any] struct{ value V }\n\nfunc (v Volume[V]) volumeID() V { return v.value }\n"}, true},
+		"an alias":                          {map[string]string{"p/use.go": use + hidden + "type Volume = volume\n"}, true},
+		"a generic alias":                   {map[string]string{"p/use.go": use + "type volume[V any] struct{}\n\nfunc (volume[V]) volumeID() string { return \"\" }\n\ntype Volume[V any] = volume[V]\n"}, true},
+		"an exported interface":             {map[string]string{"p/use.go": use + "type Volume interface{ volumeID() string }\n"}, true},
+		"one that embeds another":           {map[string]string{"p/use.go": use + "type identified interface{ volumeID() string }\n\ntype Volume interface{ identified }\n"}, true},
+		"an alias of an interface":          {map[string]string{"p/use.go": use + "type Volume = interface{ volumeID() string }\n"}, true},
+		"the interface of the call":         {map[string]string{"p/use.go": strings.ReplaceAll(use, "elsewhere", "Elsewhere")}, true},
+		"a method of a type that is unread": {map[string]string{"p/use.go": strings.ReplaceAll(use+volume, "volumeID() string", "volumeID() fixture.ID")}, true},
+		"two methods from one type":         {map[string]string{"p/use.go": "package p\n\n" + outside + two + volume + "func (Volume) size() int { return 0 }\n"}, true},
+		"two methods from two types":        {map[string]string{"p/use.go": "package p\n\n" + outside + two + volume + sized}, true},
+		"a package that imports this one": {map[string]string{
+			"p/use.go": "package p\n\n" + private + volume, "q/q.go": "package q\n\nimport \"example.com/tree/p\"\n\n" + outside + "var _ p.Volume\n",
+		}, true},
+		"a call in a test": {map[string]string{"p/volume.go": "package p\n\n" + volume, "p/use_test.go": use}, true},
+
+		"a type that is not exported":       {map[string]string{"p/use.go": use + hidden}, false},
+		"an interface that is not exported": {map[string]string{"p/use.go": use + "type identified interface{ volumeID() string }\n"}, false},
+		"an exported type with a field":     {map[string]string{"p/use.go": use + hidden + "type Volume struct{ inner volume }\n"}, false},
+		"one of two methods":                {map[string]string{"p/use.go": "package p\n\n" + outside + two + volume}, false},
+		"a method with another result":      {map[string]string{"p/use.go": use + strings.Replace(volume, "string { return \"\" }", "int { return 0 }", 1)}, false},
+		"a field with the name":             {map[string]string{"p/use.go": use + "type Volume struct{ volumeID func() string }\n"}, false},
+		"an alias of a pointer":             {map[string]string{"p/use.go": use + hidden + "type Volume = *volume\n"}, false},
+		"a constraint":                      {map[string]string{"p/use.go": use + "type Volume interface {\n\t~int\n\tvolumeID() string\n}\n"}, false},
+		"a type in a function":              {map[string]string{"p/use.go": use + hidden + "func local() {\n\ttype Volume struct{ volume }\n\tvar _ Volume\n}\n"}, false},
+		"a type in a test":                  {map[string]string{"p/use.go": use, "p/volume_test.go": "package p\n\n" + volume}, false},
+		"a type of a command":               {map[string]string{"p/use.go": strings.Replace(use, "package p", "package main", 1) + volume}, false},
+		"no other module":                   {map[string]string{"p/use.go": "package p\n\n" + private + volume}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.files["go.mod"] = "module example.com/tree\n"
+			result, err := SkipGuards().Scan(newTree(t, tc.files))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if !tc.isUnknown {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || !strings.HasPrefix(result.Findings[0].File, "p/use") || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
 				t.Errorf("findings = %v, want one in p that cannot tell", result.Findings)
 			}
 		})
