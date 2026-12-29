@@ -195,8 +195,9 @@ type resourceMeta struct {
 	// FSGrowPending records that a Resize, or a restore that grew, did the
 	// device half while the filesystem could not be grown from this node's
 	// state: the volume was Secondary, where DRBD will not open the device; an
-	// encrypted volume's container was closed; or the filesystem was an
-	// unmounted XFS, which has no offline grow. The device half is done and
+	// encrypted volume's container was closed; the filesystem was an unmounted
+	// XFS, which has no offline grow; or the device carried nothing this
+	// package manages. The device half is done and
 	// recorded; this says the filesystem half is owed, and the next writable
 	// Mount pays it: once the volume is mounted both filesystems this package
 	// manages grow online, resize2fs without a check and xfs_growfs by its only
