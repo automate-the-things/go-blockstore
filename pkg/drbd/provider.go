@@ -48,7 +48,7 @@ const (
 
 // Exit codes this package interprets rather than treats as failure.
 const (
-	blkidNoSig = 2 // blkid: the device carries no recognized signature.
+	blkidNoSig = 2 // blkid: no recognized signature, or no answer; see probeDevice.
 
 	// e2fsck exit 1: errors found and fixed; with 0 the filesystem can be resized, 2 and above cannot.
 	e2fsckCorrected = 1
@@ -1210,11 +1210,14 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	return err
 }
 
-// probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all; only blkid's nothing-found exit counts as empty.
+// probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all. blkid
+// exits blkidNoSig for a device it could not open as well, and says so only on standard error, so only the silent
+// exit counts as empty. A device that is not there gives the silent one too.
 func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, empty bool, err error) {
 	out, err := p.runner.Run(ctx, binBlkid, "-p", "-o", "export", dev)
 	if err != nil {
-		if code, ok := exitCode(err); ok && code == blkidNoSig {
+		var exit *CommandError
+		if errors.As(err, &exit) && exit.ExitCode == blkidNoSig && exit.Stderr == "" {
 			return "", true, nil
 		}
 		return "", false, &DeviceError{Op: opProbe, Device: dev, Err: err}
