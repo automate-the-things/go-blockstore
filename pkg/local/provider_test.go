@@ -1740,21 +1740,56 @@ func TestResizeReportsAMissingDevice(t *testing.T) {
 	}
 }
 
+// unusableDevices are the answers of a mount table that say the volume's path is there and is no device to use.
+var unusableDevices = map[string]error{
+	"not a block device": &mountinfo.DeviceError{Path: "/dev/vg0/data", Err: mountinfo.ErrNotBlockDevice},
+	"not permitted":      &mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrPermission},
+	"not permitted, from a table outside this module": &fs.PathError{
+		Op: "stat", Path: "/dev/vg0/data", Err: os.ErrPermission,
+	},
+}
+
+// TestResizeReportsAnUnusableDevice: blkid is as silent about a regular file at the path as about a raw volume.
+func TestResizeReportsAnUnusableDevice(t *testing.T) {
+	for name, cause := range unusableDevices {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				failMountTable(cause)
+			p := newTestProvider(t, runner)
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != "/dev/vg0/data" || !errors.Is(err, cause) {
+				t.Errorf("Resize = %v, want an LVMError for /dev/vg0/data with %v", err, cause)
+			}
+		})
+	}
+}
+
 // TestResizeOfARawVolumeNeedsNoMountTable: a table that cannot be read says nothing about the device.
 func TestResizeOfARawVolumeNeedsNoMountTable(t *testing.T) {
-	runner := newFakeRunner().
-		withLVs(lvFixture{
-			Name: "data", SizeBytes: gib, Active: true,
-			Tags: []string{encryptedTagFor(luksHeaderBytes)},
-		}).
-		failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist})
-	p := newTestProvider(t, runner)
+	for name, tableErr := range map[string]error{
+		"missing":      &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist},
+		"not readable": &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: &fs.PathError{Op: "open", Path: mountinfo.ProcPath, Err: os.ErrPermission}},
+		"malformed":    &mountinfo.ParseError{Line: 12, Text: "1 2 8:1 /", Err: mountinfo.ErrTooFewFields},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{
+					Name: "data", SizeBytes: gib, Active: true,
+					Tags: []string{encryptedTagFor(luksHeaderBytes)},
+				}).
+				failMountTable(tableErr)
+			p := newTestProvider(t, runner)
 
-	if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
-		t.Fatalf("Resize: %v", err)
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			assertLine(t, runner, "lvextend --size 2147483648b vg0/data")
+			assertLine(t, runner, "lvchange --deltag blockstore.luks-header=16777216 vg0/data")
+		})
 	}
-	assertLine(t, runner, "lvextend --size 2147483648b vg0/data")
-	assertLine(t, runner, "lvchange --deltag blockstore.luks-header=16777216 vg0/data")
 }
 
 // --- Snapshots -------------------------------------------------------------
@@ -3718,6 +3753,15 @@ func TestTheHeaderTagOutlivesAFailedProbe(t *testing.T) {
 			},
 			cause: func(err error) bool { return errors.Is(err, fs.ErrNotExist) },
 		},
+	}
+	for name, unusable := range unusableDevices {
+		failures[name] = struct {
+			script func(*fakeRunner)
+			cause  func(error) bool
+		}{
+			script: func(r *fakeRunner) { r.failMountTable(unusable) },
+			cause:  func(err error) bool { return errors.Is(err, unusable) },
+		}
 	}
 	for method, call := range calls {
 		for name, failure := range failures {
