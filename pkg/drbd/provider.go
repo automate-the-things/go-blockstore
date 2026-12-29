@@ -211,6 +211,10 @@ func WithMounter(m Mounter) Option {
 
 // WithMountTable replaces the mount table. Tests use it to describe what is
 // mounted without mounting anything.
+//
+// A table that does not implement MountPropagationReader gives no mount IDs, and
+// a mounted XFS filesystem is then not grown: Resize returns an error, and so
+// does the Mount that pays a deferred grow, which stays owed.
 func WithMountTable(m MountTable) Option {
 	return func(p *Provider) { p.mountTable = m; p.injected.mountTable = true }
 }

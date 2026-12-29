@@ -37,7 +37,6 @@ package mountguard
 import (
 	"context"
 	"errors"
-	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -78,7 +77,8 @@ var ErrMountUnidentified = errors.New(
 var ErrMountReplaced = errors.New(
 	"another mount of the volume has taken the place of the one that was at the target")
 
-// ErrNoMountID reports a mount table that found the mount and gave no ID for it.
+// ErrNoMountID reports a mount table that gives no ID for a mount, because it does
+// not implement PropagationOf or answered without one.
 var ErrNoMountID = errors.New("the mount table reports no ID for the mount at the target")
 
 // UnknownID is the identity Verify returns when it could not read one. Unwind
@@ -315,35 +315,32 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 // MountID returns the kernel's ID of the mount of device that is visible at
 // target, for CheckMountID to compare with later.
 //
-// A table that cannot report an ID only confirms that the device is visible
-// there, and the ID is UnknownID with no error.
+// The ID is never UnknownID without an error. A table that reports no IDs is
+// ErrNoMountID: that the device is visible does not tell its mounts apart.
 func (g Guard) MountID(ctx context.Context, device, target string) (uint32, error) {
 	if g.Table == nil {
 		return UnknownID, ErrTableCannotReport
 	}
-	if reader, ok := g.reader(); ok {
-		id, _, _, err := reader.PropagationOf(ctx, device, target)
-		if err != nil {
-			return UnknownID, err
-		}
-		if id == UnknownID {
-			return UnknownID, ErrNoMountID
-		}
-		return id, nil
+	reader, ok := g.reader()
+	if !ok {
+		return UnknownID, ErrNoMountID
 	}
-	visible, err := g.Table.VisibleMountPointsFor(ctx, device)
+	id, _, _, err := reader.PropagationOf(ctx, device, target)
 	if err != nil {
 		return UnknownID, err
 	}
-	if !slices.Contains(visible, target) {
-		return UnknownID, &mountinfo.MountPointError{MountPoint: target, Err: mountinfo.ErrNotVisibleThere}
+	if id == UnknownID {
+		return UnknownID, ErrNoMountID
 	}
-	return UnknownID, nil
+	return id, nil
 }
 
 // CheckMountID confirms that the mount of device at target is still the one
-// MountID returned want for.
+// MountID returned want for. UnknownID matches nothing, not even itself.
 func (g Guard) CheckMountID(ctx context.Context, device, target string, want uint32) error {
+	if want == UnknownID {
+		return ErrNoMountID
+	}
 	current, err := g.MountID(ctx, device, target)
 	if err != nil {
 		return err
