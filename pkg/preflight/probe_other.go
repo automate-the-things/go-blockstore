@@ -46,9 +46,6 @@ func unsupportedProbe(capability Capability, why string) Probe {
 	}
 }
 
-// isSocketUnsupported is false here: no probe on this platform opens a netlink socket.
-func isSocketUnsupported(error) bool { return false }
-
 // The replicated backend's capabilities are Linux-only and refuse here too.
 func init() {
 	platformExtras = map[Capability]string{

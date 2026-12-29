@@ -1322,8 +1322,13 @@ func TestClassifyDRBDControl(t *testing.T) {
 		"the module is not loaded":          {unix.ENOENT, false, CauseKernelUnsupported},
 		"netlink itself is filtered":        {unix.EPERM, false, CauseSyscallBlocked},
 		"netlink is denied":                 {unix.EACCES, false, CauseSyscallBlocked},
-		"the address family is unsupported": {unix.EAFNOSUPPORT, false, CauseKernelUnsupported},
-		"the protocol is unsupported":       {unix.EPROTONOSUPPORT, false, CauseKernelUnsupported},
+		"the address family is unsupported": {&genlSocketError{unix.EAFNOSUPPORT}, false, CauseKernelUnsupported},
+		"the protocol is unsupported":       {&genlSocketError{unix.EPROTONOSUPPORT}, false, CauseKernelUnsupported},
+		"the socket is filtered":            {&genlSocketError{unix.EPERM}, false, CauseSyscallBlocked},
+		"the socket is denied":              {&genlSocketError{unix.EACCES}, false, CauseSyscallBlocked},
+		"no descriptor for the socket":      {&genlSocketError{unix.EMFILE}, false, CauseIndeterminate},
+		"EAFNOSUPPORT from a later step":    {unix.EAFNOSUPPORT, false, CauseIndeterminate},
+		"EPROTONOSUPPORT from a later step": {unix.EPROTONOSUPPORT, false, CauseIndeterminate},
 		"an errno with no row":              {unix.EIO, false, CauseIndeterminate},
 		"a reply too short to interpret":    {errShortNetlinkReply, false, CauseIndeterminate},
 	}
@@ -1368,30 +1373,100 @@ func TestDRBDControlRemedyDoesNotSendAnOperatorAfterPrivileges(t *testing.T) {
 func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
 	notModule := append([]string{"modprobe"}, drbdRemedyModule...)
 	checkDRBDRemedies(t, map[string]drbdRemedyCase{
-		"the address family is missing": {unix.EAFNOSUPPORT, drbdRemedySocket, notModule},
-		"the protocol is missing":       {unix.EPROTONOSUPPORT, drbdRemedySocket, notModule},
-		"a wrapped errno of the socket": {os.NewSyscallError("socket", unix.EAFNOSUPPORT), drbdRemedySocket, notModule},
+		"the address family is missing": {&genlSocketError{unix.EAFNOSUPPORT}, drbdRemedySocket, notModule},
+		"the protocol is missing":       {&genlSocketError{unix.EPROTONOSUPPORT}, drbdRemedySocket, notModule},
+		"a wrapped errno of the socket": {&genlSocketError{os.NewSyscallError("socket", unix.EAFNOSUPPORT)}, drbdRemedySocket, notModule},
+		"a wrapped error of the socket": {errors.Join(errors.New("the lookup failed"), &genlSocketError{unix.EAFNOSUPPORT}), drbdRemedySocket, notModule},
 	})
 }
 
-// TestASocketErrnoChangesOnlyTheDRBDRemedy: the errno picks the text for the family lookup alone.
+// TestALaterStepIsNoRefusedSocket: the errnos of a refused socket, answered by the send, the receive or
+// the kernel's reply, say nothing about the socket and nothing about the drbd module.
+func TestALaterStepIsNoRefusedSocket(t *testing.T) {
+	for name, err := range map[string]error{
+		"the address family":  unix.EAFNOSUPPORT,
+		"the protocol":        unix.EPROTONOSUPPORT,
+		"a wrapped send step": os.NewSyscallError("sendto", unix.EAFNOSUPPORT),
+	} {
+		t.Run(name, func(t *testing.T) {
+			remedy := classifyDRBDControl(err).Remedy()
+			for _, not := range append(append([]string{"modprobe"}, drbdRemedyModule...), drbdRemedySocket...) {
+				if strings.Contains(remedy, not) {
+					t.Errorf("the remedy says %q, which this step does not establish:\n%s", not, remedy)
+				}
+			}
+			if remedy != causeRemedies[CauseIndeterminate] {
+				t.Errorf("the remedy is not the one for an undetermined answer:\n%s", remedy)
+			}
+		})
+	}
+}
+
+// TestTheSocketErrorKeepsItsErrno: a caller matches the errno through every layer of the finding.
+func TestTheSocketErrorKeepsItsErrno(t *testing.T) {
+	refused := &genlSocketError{unix.EPROTONOSUPPORT}
+	for name, err := range map[string]error{
+		"bare":       refused,
+		"wrapped":    errors.Join(errors.New("the lookup failed"), refused),
+		"classified": classifyDRBDControl(refused),
+	} {
+		if !errors.Is(err, unix.EPROTONOSUPPORT) {
+			t.Errorf("%s: errors.Is does not find the errno in %v", name, err)
+		}
+		if errors.Is(err, unix.EAFNOSUPPORT) {
+			t.Errorf("%s: errors.Is finds an errno that is not in %v", name, err)
+		}
+	}
+}
+
+// TestOnlyAFailedSocketIsASocketError drives the live lookup. With no descriptor left the socket
+// cannot be opened; an over-long name fails after it.
+func TestOnlyAFailedSocketIsASocketError(t *testing.T) {
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatalf("reading the descriptor limit: %v", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		t.Fatalf("lowering the descriptor limit: %v", err)
+	}
+	refused := resolveGenlFamily("nlctrl")
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatalf("restoring the descriptor limit: %v", err)
+	}
+	var socketErr *genlSocketError
+	var errno unix.Errno
+	if !errors.As(refused, &socketErr) || !errors.As(refused, &errno) {
+		t.Errorf("a lookup without a socket = %v, want a *genlSocketError with the errno", refused)
+	}
+
+	later := resolveGenlFamily(strings.Repeat("x", genlNameSize))
+	if later == nil {
+		t.Fatal("resolving an over-long name passed")
+	}
+	// Where a policy refuses the socket itself, the lookup never gets to the name.
+	if errors.Is(later, unix.EINVAL) && errors.As(later, &socketErr) {
+		t.Errorf("a failure after the socket = %v, which is reported as the socket's", later)
+	}
+}
+
+// TestASocketErrnoChangesOnlyTheDRBDRemedy: a refused socket picks the text for the family lookup alone.
 func TestASocketErrnoChangesOnlyTheDRBDRemedy(t *testing.T) {
 	for _, key := range []remedyKey{
 		{CapabilityDeviceMapper, CauseKernelUnsupported},
 		{CapabilityDRBDControl, CauseSyscallBlocked},
 	} {
-		remedy := (&CapabilityError{Capability: key.capability, Cause: key.cause, Err: unix.EAFNOSUPPORT}).Remedy()
+		remedy := (&CapabilityError{Capability: key.capability, Cause: key.cause, Err: &genlSocketError{unix.EAFNOSUPPORT}}).Remedy()
 		if remedy != remedies[key] {
-			t.Errorf("%s/%s with a socket errno got another remedy:\n%s", key.capability, key.cause, remedy)
+			t.Errorf("%s/%s with a socket error got another remedy:\n%s", key.capability, key.cause, remedy)
 		}
 	}
 }
 
-// TestTheSocketRemedyDoesNotRecommendPrivileged: the remedy a socket errno selects is in no table.
+// TestTheSocketRemedyDoesNotRecommendPrivileged: the remedy a refused socket selects is in no table.
 func TestTheSocketRemedyDoesNotRecommendPrivileged(t *testing.T) {
 	for _, errno := range []error{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT} {
 		t.Run("drbd without generic netlink/"+errno.Error(), func(t *testing.T) {
-			checkPrivilegedAdvice(t, "the remedy", (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: errno}).Remedy())
+			checkPrivilegedAdvice(t, "the remedy", (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: &genlSocketError{errno}}).Remedy())
 		})
 	}
 }

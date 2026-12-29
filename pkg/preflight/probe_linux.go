@@ -599,16 +599,18 @@ func drbdControlProbe(steps drbdControlSteps) Probe {
 
 // drbdControlCauses maps the family lookup's errno to a cause; ENOENT means the module is not loaded.
 var drbdControlCauses = map[unix.Errno]Cause{
-	unix.ENOENT:          CauseKernelUnsupported,
+	unix.ENOENT: CauseKernelUnsupported,
+	unix.EPERM:  CauseSyscallBlocked,
+	unix.EACCES: CauseSyscallBlocked,
+}
+
+// drbdSocketCauses is the same for the errno of the socket itself, where alone an unsupported
+// address family or protocol says that a policy or the kernel refused it.
+var drbdSocketCauses = map[unix.Errno]Cause{
 	unix.EPERM:           CauseSyscallBlocked,
 	unix.EACCES:          CauseSyscallBlocked,
 	unix.EAFNOSUPPORT:    CauseKernelUnsupported,
 	unix.EPROTONOSUPPORT: CauseKernelUnsupported,
-}
-
-// isSocketUnsupported reports whether the socket itself was refused, by the kernel or by a policy, before any lookup.
-func isSocketUnsupported(err error) bool {
-	return errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)
 }
 
 // classifyDRBDControl turns the family lookup's answer into a typed finding, or
@@ -617,9 +619,14 @@ func classifyDRBDControl(err error) *CapabilityError {
 	if err == nil {
 		return nil
 	}
+	causes := drbdControlCauses
+	var refused *genlSocketError
+	if errors.As(err, &refused) {
+		causes = drbdSocketCauses
+	}
 	return &CapabilityError{
 		Capability: CapabilityDRBDControl,
-		Cause:      causeForErrno(err, drbdControlCauses),
+		Cause:      causeForErrno(err, causes),
 		Probe: "resolving the " + drbdGenlFamily + " generic-netlink family, which is the first thing " +
 			"drbdsetup does and which reads the kernel's own registry without creating anything",
 		Err: err,
@@ -722,10 +729,11 @@ const (
 )
 
 // resolveGenlFamily asks the kernel whether a generic-netlink family is registered; fields are native endian, and ENOENT means absent.
+// Only a failed socket call is a *genlSocketError.
 func resolveGenlFamily(name string) error {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_GENERIC)
 	if err != nil {
-		return err
+		return &genlSocketError{err}
 	}
 	defer func() { _ = unix.Close(fd) }()
 

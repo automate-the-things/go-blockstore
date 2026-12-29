@@ -250,7 +250,8 @@ func (e *CapabilityError) Is(target error) bool {
 // accepts mountPropagation: Bidirectional only on a container with privileged:
 // true, so that remedy names it, for the storage component alone.
 func (e *CapabilityError) Remedy() string {
-	if e.Capability == CapabilityDRBDControl && e.Cause == CauseKernelUnsupported && isSocketUnsupported(e.Err) {
+	var refused *genlSocketError
+	if e.Capability == CapabilityDRBDControl && e.Cause == CauseKernelUnsupported && errors.As(e.Err, &refused) {
 		return genericNetlinkRemedy
 	}
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
@@ -264,6 +265,17 @@ func (e *CapabilityError) Remedy() string {
 
 // genericNetlinkRemedy answers a drbd family lookup that had no generic netlink to ask.
 const genericNetlinkRemedy = "The socket for the lookup was refused. The lookup never reached the registry, so nothing is known about the drbd module, and loading drbd will not fix this. A policy on address families and a kernel without generic netlink give the same error, which does not say which of them it is. Check the policy first: allow AF_NETLINK in RestrictAddressFamilies= of the systemd unit, or in the policy of the container runtime. If the policy allows it, run the node on a kernel with networking and generic netlink."
+
+// genlSocketError is a failure to open the socket of the drbd family lookup. The errno alone cannot say so,
+// because a later step can answer with the same one. It is declared here because Remedy builds everywhere.
+type genlSocketError struct{ err error }
+
+func (e *genlSocketError) Error() string {
+	return "opening the generic netlink socket: " + e.err.Error()
+}
+
+// Unwrap exposes the errno.
+func (e *genlSocketError) Unwrap() error { return e.err }
 
 // remedyKey identifies the most specific remedy: the pair of capability and
 // cause. A map rather than nested switches, so adding a capability is adding
