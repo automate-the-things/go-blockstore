@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -25,6 +26,9 @@ import (
 // which `go run` does not pass on.
 func TestTheBuiltBinaryTellsTheOutcomesApart(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "guards")
+	if runtime.GOOS == "windows" {
+		binary += ".exe" // Windows runs no file without the suffix.
+	}
 	// #nosec G204 -- the arguments are constants and a path of this test.
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
