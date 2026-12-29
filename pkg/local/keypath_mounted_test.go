@@ -314,10 +314,6 @@ func TestAKeyPathRefusalUnmountsOnlyItsOwnMount(t *testing.T) {
 			},
 			want: []error{mountguard.ErrTargetTakenOver, mountinfo.ErrNotVisibleThere},
 		},
-		"a table without IDs": {
-			arrange: func(p *Provider, runner *fakeRunner, _ string) { p.mountTable = plainMountTable{runner} },
-			want:    []error{mountguard.ErrMountUnidentified, mountguard.ErrNoMountID},
-		},
 		"the ID could not be read": {
 			arrange: func(p *Provider, runner *fakeRunner, _ string) {
 				p.mountTable = &onceUnreadableTable{fakeRunner: runner, err: unreadable}
@@ -377,7 +373,6 @@ func TestAKeyPathRefusalIsUnwoundWhenTheCallerGaveUp(t *testing.T) {
 // TestAnUnreadableMountIDAloneDoesNotFailAMount: without required propagation the ID is needed for a rollback only.
 func TestAnUnreadableMountIDAloneDoesNotFailAMount(t *testing.T) {
 	for name, table := range map[string]func(*fakeRunner) MountTable{
-		"a table without IDs": func(runner *fakeRunner) MountTable { return plainMountTable{runner} },
 		"the ID could not be read": func(runner *fakeRunner) MountTable {
 			return &onceUnreadableTable{fakeRunner: runner, err: &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}}
 		},
@@ -398,6 +393,78 @@ func TestAnUnreadableMountIDAloneDoesNotFailAMount(t *testing.T) {
 				t.Errorf("unmounted %v: an accepted mount must be left standing", got)
 			}
 		})
+	}
+}
+
+// TestAKeyFileNeedsATableWithMountIDs: a table that can never identify a refused mount is refused before mount(2), wherever the key is.
+func TestAKeyFileNeedsATableWithMountIDs(t *testing.T) {
+	for name, build := range map[string]func(t *testing.T) (*Provider, *fakeRunner, string){
+		"the key is inside the volume": keyInsideTheMount,
+		"the key is outside the volume": func(t *testing.T) (*Provider, *fakeRunner, string) {
+			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+			p, runner := mountable(t, func(o *Options) {
+				o.KeyProvider = FileKeyProvider(keyFile)
+				o.luksKeyFile = keyFile
+			})
+			runner.OnMount(func() { runner.withMounts(map[string][]string{"/dev/vg0/data": {target}}) })
+			return p, runner, target
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, runner, target := build(t)
+			p.mountTable = plainMountTable{runner}
+
+			err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+			var refused *KeyPathError
+			if !errors.As(err, &refused) || refused.Path != p.keyFile {
+				t.Fatalf("Mount = %v, want a *KeyPathError for %s", err, p.keyFile)
+			}
+			for _, want := range []error{ErrKeyFileUnresolvable, mountguard.ErrNoMountID} {
+				if !errors.Is(err, want) {
+					t.Errorf("Mount = %v, want it to report %v", err, want)
+				}
+			}
+			for _, want := range []string{"MountTable does not implement MountPropagationReader", "could not be removed"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Mount = %v, want it to say %q", err, want)
+				}
+			}
+			if got := runner.mountCalls(); len(got) != 0 {
+				t.Errorf("mount calls = %v, want none", got)
+			}
+			if got := runner.lines(); len(got) != 0 {
+				t.Errorf("Mount ran %v before the refusal, want nothing run", got)
+			}
+			if got, readErr := runner.MountPointsFor(context.Background(), "/dev/vg0/data"); readErr != nil || len(got) != 0 {
+				t.Errorf("mounted at %v, %v; want nothing mounted", got, readErr)
+			}
+
+			// Only Mount needs the ID.
+			if _, err := p.Attach(context.Background(), "data", ""); err != nil {
+				t.Errorf("Attach = %v, want nil", err)
+			}
+			if err := p.Unmount(context.Background(), "data", target); err != nil {
+				t.Errorf("Unmount = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestATableWithoutIDsMountsWithoutAKeyFile: without a key file there is no refusal after the mount that needs an ID.
+func TestATableWithoutIDsMountsWithoutAKeyFile(t *testing.T) {
+	target := t.TempDir()
+	p, runner := mountable(t)
+	p.mountTable = plainMountTable{runner}
+	runner.OnMount(func() { runner.withMounts(map[string][]string{"/dev/vg0/data": {target}}) })
+
+	if err := p.Mount(context.Background(), "data", target, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount = %v, want nil", err)
+	}
+	if got := runner.mountCalls(); len(got) != 1 {
+		t.Errorf("mount calls = %v, want exactly one", got)
+	}
+	if got := runner.unmountCalls(); len(got) != 0 {
+		t.Errorf("unmounted %v: an accepted mount must be left standing", got)
 	}
 }
 

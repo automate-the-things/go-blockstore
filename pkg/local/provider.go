@@ -132,7 +132,9 @@ type MountTable = mountinfo.Table
 // a guard it never turns on.
 //
 // It also gives the ID that tells two mounts of one volume apart. Without it,
-// Resize refuses to grow a mounted XFS filesystem; ext4 does not need it.
+// Resize refuses to grow a mounted XFS filesystem; ext4 does not need it. Mount
+// refuses without it when a LUKS key file is set, because a mount that exposes
+// the key could not be removed.
 type MountPropagationReader = mountinfo.PropagationReader
 
 // LivenessOracle is the seam through which the provider asks whether an
@@ -187,8 +189,9 @@ type Options struct {
 	// MountTable answers what is mounted. It defaults to reading
 	// /proc/self/mountinfo; tests substitute a fake.
 	//
-	// A table that does not implement MountPropagationReader gives no mount IDs,
-	// and Resize then refuses to grow a mounted XFS filesystem.
+	// A table that does not implement MountPropagationReader gives no mount IDs.
+	// Resize then refuses to grow a mounted XFS filesystem, and Mount refuses
+	// every volume when a LUKS key file is set.
 	MountTable MountTable
 
 	// BlockDevices copies and zeroes block devices. It defaults to the real
@@ -1161,6 +1164,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return err
 	}
 	if err := validateMountFlags(opts.ReadOnly, opts.Flags); err != nil {
+		return err
+	}
+	// Before anything on the host is touched: the key-file check after the mount could not undo it.
+	if err := p.requireRemovableMount(); err != nil {
 		return err
 	}
 
