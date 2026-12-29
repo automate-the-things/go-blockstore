@@ -3904,6 +3904,60 @@ func TestMountPaysADeferredGrowForTheFilesystemOnTheDevice(t *testing.T) {
 	}
 }
 
+// TestMountGrowsOnlyAFilesystemItEstablished: the type a caller asks for is a guess about
+// the device, so it neither picks the grow tool nor reaches the record.
+func TestMountGrowsOnlyAFilesystemItEstablished(t *testing.T) {
+	for name, tc := range map[string]struct {
+		probe string
+		grows bool
+	}{
+		"a filesystem this package does not manage": {probe: "TYPE=ext3\n"},
+		"no name in the probe's answer":             {probe: "TYPE=\n"},
+		"ext4 recorded as xfs":                      {probe: "TYPE=ext4\n", grows: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = "xfs"
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.on(binBlkid, "-p", "-o", "export", devicePath(0)).returns(tc.probe)
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "ext4"}); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			assertMounted(t, m, devicePath(0), testMountPoint, "ext4", 0, "")
+			assertNoUnmount(t, m)
+			r.assertNotRan(t, "mkfs")
+			r.assertNotRan(t, "xfs_growfs")
+
+			wantRecord := "xfs"
+			if tc.grows {
+				wantRecord = "ext4"
+				r.assertRan(t, "resize2fs "+devicePath(0))
+			} else {
+				r.assertNotRan(t, "resize2fs")
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSGrowPending == tc.grows {
+				t.Errorf("grow owed = %v, want %v", meta.FSGrowPending, !tc.grows)
+			}
+			if meta.FSType != wantRecord {
+				t.Errorf("recorded FSType = %q, want %q", meta.FSType, wantRecord)
+			}
+		})
+	}
+}
+
 // TestMountReadOnlyLeavesTheDeferredGrowOwed: a filesystem mounted read-only cannot be grown, so the next writable mount pays.
 func TestMountReadOnlyLeavesTheDeferredGrowOwed(t *testing.T) {
 	for _, fsType := range []string{"ext4", "xfs"} {
