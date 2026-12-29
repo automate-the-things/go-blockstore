@@ -16,6 +16,7 @@ package guards
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -239,5 +240,36 @@ func TestFailOpenEndsAContinuedWord(t *testing.T) {
 				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
 			}
 		})
+	}
+}
+
+// TestFailOpenReadsPastAClosingQuote: a line that closes a quote can have a comment
+// behind it. Read by itself, the line has its quotes inside out.
+func TestFailOpenReadsPastAClosingQuote(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text string // with QUOTE for each quote
+		want []string
+	}{
+		"a comment":                       {"echo QUOTEone\ndoneQUOTE # example: || true\n", nil},
+		"a comment after a continuation":  {"echo QUOTEone \\\ndoneQUOTE # example: || true\n", nil},
+		"a swallow":                       {"echo QUOTEone\ndoneQUOTE || true\n", []string{"a.sh:2"}},
+		"a swallow behind a quoted sign":  {"echo QUOTEone\ndoneQUOTE QUOTE# textQUOTE || true\n", []string{"a.sh:2"}},
+		"a swallow before the comment":    {"echo QUOTEone\ndoneQUOTE || true # why\n", []string{"a.sh:2"}},
+		"a swallow in the quote":          {"echo QUOTEone\ncmd || trueQUOTE # why\n", []string{"a.sh:2"}},
+		"a comment, then a real swallow":  {"echo QUOTEone\ndoneQUOTE # || true\ncmd || true\n", []string{"a.sh:3"}},
+		"a line that ends in a new quote": {"echo QUOTEone\ndoneQUOTE QUOTE# || true\nQUOTE\n", []string{"a.sh:2"}},
+	} {
+		for kind, quote := range map[string]string{"double": `"`, "single": `'`} {
+			t.Run(name+", "+kind, func(t *testing.T) {
+				text := strings.ReplaceAll(tc.text, "QUOTE", quote)
+				result, err := FailOpenShell().Scan(newTree(t, map[string]string{"a.sh": text}))
+				if err != nil {
+					t.Fatalf("Scan: %v", err)
+				}
+				if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+					t.Errorf("findings = %v, want %v in %q", got, tc.want, text)
+				}
+			})
+		}
 	}
 }
