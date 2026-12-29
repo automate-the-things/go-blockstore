@@ -16,6 +16,7 @@ package guards
 import (
 	"errors"
 	"fmt"
+	"go/token"
 	"slices"
 	"strings"
 	"testing"
@@ -112,6 +113,9 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				"b.go":   tagged("x", "package p\n\nfunc (elsewhere) SkipNow() {}\n"),
 			}, []string{reported},
 		},
+		"one test file with a method of its own": {
+			map[string]string{"own_test.go": ownType + "\nfunc use(handle elsewhere) { handle.SkipNow() }\n"}, nil,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, err := SkipGuards().Scan(newTree(t, tc.files))
@@ -122,6 +126,13 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				t.Errorf("findings = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestResolveUsesWithoutFiles: a build can be empty, and that is not a failure.
+func TestResolveUsesWithoutFiles(t *testing.T) {
+	if uses, err := resolveUses(token.NewFileSet(), nil); err != nil || len(uses) != 0 {
+		t.Errorf("resolveUses = %v, %v; want no uses and no error", uses, err)
 	}
 }
 

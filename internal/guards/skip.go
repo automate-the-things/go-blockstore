@@ -273,14 +273,18 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (map[*ast.Ident]types.O
 		Error:       func(error) {},
 	}
 	var typeError types.Error
-	if _, err := config.Check(syntax[0].Name.Name, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
+	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
 		return nil, err
 	}
 	return info.Uses, nil
 }
 
-// testingPath is the import path of the testing package.
-const testingPath = "testing"
+// testingPath is the import path of the testing package, and scannedPath stands
+// for that of every package the scanner resolves.
+const (
+	testingPath = "testing"
+	scannedPath = "scanned"
+)
 
 // testingSource declares what the scanner has to know of the testing package,
 // so that a scan does not load the standard library.
