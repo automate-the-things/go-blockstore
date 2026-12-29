@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 )
 
 // lvFields is the -o column list requested from lvs. The parser below reads
@@ -452,14 +454,16 @@ func (p *Provider) removeLV(ctx context.Context, name string) error {
 	return nil
 }
 
-// blkidNoSignature is blkid's exit status for no signature or no device; other non-zero statuses are failures.
+// blkidNoSignature is blkid's exit status for no signature, no device, and a device it could not open; the last
+// comes with text on standard error. Other non-zero statuses are failures.
 const blkidNoSignature = 2
 
-// probeFSType returns blkid's TYPE for a device, "" only for blkid's no-signature status, and an error otherwise.
+// probeFSType returns blkid's TYPE for a device, "" only for a silent blkidNoSignature, and an error otherwise.
+// "" does not show that the device is there; see requireDevice.
 func (p *Provider) probeFSType(ctx context.Context, device string) (string, error) {
 	out, err := p.runner.Run(ctx, nil, "blkid", "-o", "export", device)
 	if err != nil {
-		if exitErr, ok := asExitError(err); ok && exitErr.Code == blkidNoSignature {
+		if exitErr, ok := asExitError(err); ok && exitErr.Code == blkidNoSignature && exitErr.Stderr == "" {
 			return "", nil
 		}
 		return "", &LVMError{Op: opProbe, Ref: device, Err: err}
@@ -480,6 +484,15 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 	default:
 		return "", &LVMReportError{Tool: toolBlkid, Field: fieldType, Values: types, Ref: device}
 	}
+}
+
+// requireDevice reports a device that is not there, for a caller about to act on probeFSType's "". The mount table
+// identifies the device first; any other failure of it says nothing about the device and is left out.
+func (p *Provider) requireDevice(ctx context.Context, device string) error {
+	if _, err := p.mountpointsFor(ctx, device); mountinfo.IsMissingDevice(err, device) {
+		return &LVMError{Op: opProbe, Ref: device, Err: err}
+	}
+	return nil
 }
 
 // dmName composes LVM's device-mapper name, doubling hyphens in each component ("bs-p9"/"my-vol" -> "bs--p9-my--vol").
