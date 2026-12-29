@@ -99,8 +99,10 @@ var skipMethods = map[string]struct{}{
 // methods of the interface: all are exported, and the skip has the signature of the testing
 // package. A constraint that lists types must list one that is not read.
 //
-// A type of another module stays unseen when no such import leads to it, as when a package
-// that imports the one of the call passes it in.
+// A package of the tree that imports the one of the call can pass such a value in. So the
+// receiver is as unknown when one that does, directly or through others, reaches another
+// module. Its tests and commands count, in all builds together. Whether it does pass a
+// value is not looked at.
 //
 // # Why a skip counts where it is not called
 //
@@ -160,7 +162,10 @@ func scanTreeForSkips(root string) (Result, error) {
 		keys     []packageKey
 		packages = map[packageKey][]*skipFile{}
 		resolved = map[packageKey][]*skipBuild{}
-		imports  = treeImports{module: modulePath(root), files: map[string][]*skipFile{}, leading: map[string]bool{}, outside: map[string]bool{}}
+		imports  = treeImports{
+			module: modulePath(root), files: map[string][]*skipFile{}, all: map[string][]*skipFile{},
+			importers: map[string][]*skipFile{}, leading: map[string]bool{}, outside: map[string]bool{},
+		}
 	)
 	for _, rel := range names {
 		file, err := parseSkipFile(fset, root, rel)
@@ -184,9 +189,10 @@ func scanTreeForSkips(root string) (Result, error) {
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", key.dir, err))
 		}
+		isHanded := len(builds) > 0 && imports.importersLeaveTree(key.dir, key.name)
 		for _, build := range builds {
 			build.handles.isRead = imports.isRead
-			build.handles.importsOutside = imports.leaveTree(build.files)
+			build.handles.reachesOutside = isHanded || imports.leaveTree(build.files)
 		}
 		resolved[key] = builds
 	}
@@ -229,6 +235,8 @@ type treeImports struct {
 	module string
 	// files has, for each directory with a Go file, those that an import of it brings in.
 	files map[string][]*skipFile
+	// all has every file of each directory, and importers every file that imports it.
+	all, importers map[string][]*skipFile
 	// leading has the directories whose files lead to another module, and outside has for
 	// each import path that is not in the tree whether it is one of another module.
 	leading, outside map[string]bool
@@ -237,11 +245,17 @@ type treeImports struct {
 // add adds a parsed file. An import brings in no test and no command.
 func (i treeImports) add(file *skipFile) {
 	dir := path.Dir(file.rel)
+	i.all[dir] = append(i.all[dir], file)
 	brought := i.files[dir]
-	if !strings.HasSuffix(file.rel, "_test.go") && file.syntax.Name.Name != "main" {
+	if file.isImportable() {
 		brought = append(brought, file)
 	}
 	i.files[dir] = brought
+}
+
+// isImportable reports whether an import of the directory brings the file in.
+func (f *skipFile) isImportable() bool {
+	return !strings.HasSuffix(f.rel, "_test.go") && f.syntax.Name.Name != "main"
 }
 
 // directory returns the directory of the tree that an import path names, if there is one.
@@ -261,9 +275,23 @@ func (i treeImports) isRead(imported string) bool {
 	return isRead
 }
 
-// follow finds the directories whose files lead to another module. It goes on until no
-// more are found, because files of different builds can import each other in a circle.
+// follow finds who imports each directory, and the directories whose files lead to another
+// module. It goes on until no more are found, because files of different builds can import
+// each other in a circle.
 func (i treeImports) follow() {
+	for _, files := range i.all {
+		for _, file := range files {
+			for _, spec := range file.syntax.Imports {
+				imported, err := strconv.Unquote(spec.Path.Value)
+				if err != nil {
+					continue
+				}
+				if dir, isRead := i.directory(imported); isRead {
+					i.importers[dir] = append(i.importers[dir], file)
+				}
+			}
+		}
+	}
 	for isSettled := false; !isSettled; {
 		isSettled = true
 		for dir, files := range i.files {
@@ -295,6 +323,36 @@ func (i treeImports) leaveTree(files []*skipFile) bool {
 			return isOutside
 		})
 	})
+}
+
+// importersLeaveTree reports whether a package that imports the one of that name in dir,
+// directly or through others, leads to another module, and so can hand it a value from
+// there. Tests and commands count, but nothing imports them in turn.
+func (i treeImports) importersLeaveTree(dir, name string) bool {
+	isImportable := func(file *skipFile) bool { return file.syntax.Name.Name == name && file.isImportable() }
+	if strings.HasSuffix(name, "_test") && !slices.ContainsFunc(i.files[dir], isImportable) {
+		return false // no package imports a test
+	}
+	seen := map[string]bool{dir: true}
+	for pending := []string{dir}; len(pending) > 0; pending = pending[1:] {
+		for _, importer := range i.importers[pending[0]] {
+			from := path.Dir(importer.rel)
+			// A package and the test beside it hand values to each other. The files of
+			// the package itself are left out, because each of its builds is judged alone.
+			beside := func(file *skipFile) bool {
+				return strings.TrimSuffix(file.syntax.Name.Name, "_test") == strings.TrimSuffix(importer.syntax.Name.Name, "_test") &&
+					(from != dir || file.syntax.Name.Name != name)
+			}
+			if slices.ContainsFunc(i.all[from], func(file *skipFile) bool { return beside(file) && i.leaveTree([]*skipFile{file}) }) {
+				return true
+			}
+			if importer.isImportable() && !seen[from] {
+				seen[from] = true
+				pending = append(pending, from)
+			}
+		}
+	}
+	return false
 }
 
 // modulePath returns the import path of the module at root, or nothing when no go.mod
@@ -682,7 +740,7 @@ func (h *skipHandles) callThrough(receiver *types.Interface, name string) skipAn
 // every method of an interface and get to this package. It depends on nothing that is found
 // later, so an answer still only rises.
 func (h *skipHandles) canComeFromOutside(of *types.Interface, name string) bool {
-	if !h.importsOutside {
+	if !h.reachesOutside {
 		return false
 	}
 	for method := range of.Methods() {
@@ -847,9 +905,9 @@ type skipHandles struct {
 	standard map[types.Type]bool
 	// isRead reports whether a package is in the tree, so that its types are judged there.
 	isRead func(imported string) bool
-	// importsOutside: the files of the build import a package of another module, by
-	// themselves or through packages of the tree.
-	importsOutside bool
+	// reachesOutside: the files of the build, or a package that imports this one, import a
+	// package of another module, by themselves or through packages of the tree.
+	reachesOutside bool
 }
 
 // heldSkip is a skip method of a type, given as in the wrappers.
