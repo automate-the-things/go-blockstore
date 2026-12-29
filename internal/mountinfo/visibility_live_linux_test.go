@@ -34,22 +34,32 @@ import (
 // is hidden only where a mount beside its chain covers it, and the kernel says whether one does.
 func TestVisibilityDoesNotHideAMountWithNoDuplicateOnItsChain(t *testing.T) {
 	entries, reached := liveTable(t)
-	if _, err := reached.at("/"); err != nil {
-		t.Fatalf("the kernel did not say which mount / is on, so it can answer for no path: %v", err)
+	must, err := recordsToCheck(entries, reached, liveMountIDAt)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	visible := visibility(entries)
-	must := mustBeVisible(entries, reached.at)
 	for _, i := range must {
 		if !visible[i] {
 			t.Errorf("mount %d at %q is reported hidden, but no mount point on its chain is named twice and nothing covers it",
 				entries[i].ID, entries[i].MountPoint)
 		}
 	}
-	if len(must) == 0 {
-		t.Fatal("no record on this host had an unshared chain, so the property was never exercised — the test proved nothing")
-	}
 	t.Logf("checked %d of %d live records with no duplicated mount point on their chain", len(must), len(entries))
+}
+
+// recordsToCheck returns the records that must be visible, and an error where a check of them would prove nothing.
+// It asks the kernel about / itself: in a chroot at an ordinary directory, no record of the table is for /.
+func recordsToCheck(entries []Entry, reached reachedMounts, askKernel func(path string) (uint32, error)) ([]int, error) {
+	if _, err := askKernel("/"); err != nil {
+		return nil, fmt.Errorf("the kernel did not say which mount / is on, so it can answer for no path: %w", err)
+	}
+	must := mustBeVisible(entries, reached.at)
+	if len(must) == 0 {
+		return nil, errors.New("no record on this host had an unshared chain, so the property was never exercised — the test proved nothing")
+	}
+	return must, nil
 }
 
 // mustBeVisible returns the records no correct answer may hide: every mount point on the chain is unique, and the
@@ -248,6 +258,52 @@ func TestMustBeVisibleLeavesOutACoveredMount(t *testing.T) {
 			slices.Sort(got)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("records that must be visible = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRecordsToCheck: a table with no record for / is checked like any other, and a check of nothing is an error.
+func TestRecordsToCheck(t *testing.T) {
+	const (
+		proc   = "61 30 0:22 / /proc rw - proc proc rw\n"
+		volume = "62 30 0:87 / /data rw - ext4 /dev/vol rw\n"
+		upper  = "63 62 0:88 / /data rw - tmpfs upper rw\n"
+	)
+	answers := func(string) (uint32, error) { return 30, nil }
+	refuses := func(string) (uint32, error) { return 0, unix.EACCES }
+	noRoot := reachedMounts{"/proc": {id: 61}, "/data": {id: 62}}
+
+	for name, tc := range map[string]struct {
+		table     string
+		reached   reachedMounts
+		askKernel func(string) (uint32, error)
+		want      []uint32
+		wantErr   bool
+	}{
+		"no record for /":                      {proc + volume, noRoot, answers, []uint32{61, 62}, false},
+		"no record for /, no answer for it":    {proc + volume, noRoot, refuses, nil, true},
+		"no record for /, no record to check":  {volume + upper, reachedMounts{"/data": {id: 63}}, answers, nil, true},
+		"a record for /":                       {"30 1 252:1 / / rw - ext4 /dev/root rw\n", reachedMounts{"/": {id: 30}}, answers, []uint32{30}, false},
+		"a record for /, no answer for it now": {"30 1 252:1 / / rw - ext4 /dev/root rw\n", reachedMounts{"/": {id: 30}}, refuses, nil, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entries := mustParse(t, tc.table)
+			must, err := recordsToCheck(entries, tc.reached, tc.askKernel)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want one: %t", err, tc.wantErr)
+			}
+			visible := visibility(entries)
+			var got []uint32
+			for _, i := range must {
+				got = append(got, entries[i].ID)
+				if !visible[i] {
+					t.Errorf("mount %d is one the check insists on, and it is hidden", entries[i].ID)
+				}
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("records to check = %v, want %v", got, tc.want)
 			}
 		})
 	}
