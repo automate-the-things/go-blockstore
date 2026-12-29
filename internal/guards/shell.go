@@ -91,7 +91,7 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 }
 
 // shellReader follows the shell text of one file from line to line. It is no
-// shell parser. Inside "$( )" within double quotes the quoting starts afresh. Where the
+// shell parser. Inside "$( )" the quoting starts afresh. Where the
 // end of such a substitution is not sure, no comment is taken away any more until the
 // script, the block or the recipes end. So a swallow is reported there, and so is a
 // comment that mentions one. That is the case behind a "case", whose patterns have a
@@ -99,7 +99,7 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //
 // It does not see:
 //
-//   - a quote inside "` `" within double quotes, nor \' within $' ' outside a quoted
+//   - a quote inside "` `" within double quotes, nor \' within $' ' outside a
 //     substitution. Each can turn inside and outside round until the next quote, or
 //     the block, ends.
 //   - a quote that spans lines of a here-document, or lines of YAML outside a
@@ -109,6 +109,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //     keeps it open. In a recipe the shell does not get that tab.
 //   - a swallow behind a "#" that starts a word in a quote which the line opens,
 //     closed or not, when a quote is wrongly taken as open where the line starts.
+//   - that a word goes on behind the ")" of an array or of a pattern, as in "a=(b)#c"
+//     and "!(a)#b" outside a substitution.
 //   - in a Makefile, what .RECIPEPREFIX changes, nor that a line with a tab is no
 //     recipe when no rule is open. Such a line is read as a recipe.
 type shellReader struct {
@@ -412,7 +414,7 @@ func (d openDocument) isEndedBy(line string) bool {
 
 // These are what shellState.open can have besides the two quotes.
 const (
-	substitution = '$' // "$( )"
+	substitution = '$' // "$( )", and "<( )" and ">( )"
 	arithmetic   = '+' // "$(( ))"
 	subshell     = '(' // any other "( )" in a substitution
 	group        = '-' // "( )" in arithmetic
@@ -422,18 +424,21 @@ const (
 // shellState is what a line of shell text leaves open for the next one.
 type shellState struct {
 	// open has the quotes and brackets that are open, the outer one first. Brackets are
-	// followed only inside a double quote, so the first one is always a quote.
+	// followed only from a substitution on, so the first one is a quote or a substitution.
 	open []byte
 	// inWord: the line ends within an unquoted word, which the next one carries on.
 	inWord bool
 	// documents has the here-documents whose end is still to come.
 	documents []openDocument
+	// reference has the text of a reference of Make that goes on in the next line.
+	reference string
 	// isLost: what is open is no longer known.
 	isLost bool
 	// isMake: the text is a recipe, where "$$" stands for "$", and "$(x)" is Make's own.
 	isMake bool
 	// isPlain: the text is a line by itself that need not be shell, as in YAML, whose
-	// double quote is no quote of the shell. No substitution is followed in it.
+	// double quote is no quote of the shell. A substitution in it is followed only to see
+	// where it ends.
 	isPlain bool
 }
 
@@ -449,8 +454,10 @@ func (s *shellState) push(opened byte) { s.open = append(s.open, opened) }
 
 func (s *shellState) pop() { s.open = s.open[:len(s.open)-1] }
 
-// inSubstitution reports whether the text is inside a "$( )" within double quotes.
-func (s *shellState) inSubstitution() bool { return len(s.open) > 1 }
+// inSubstitution reports whether the text is inside a substitution, quoted or not.
+func (s *shellState) inSubstitution() bool {
+	return len(s.open) > 1 || len(s.open) == 1 && s.open[0] != '\'' && s.open[0] != '"'
+}
 
 // isCode reports whether a command, and so a comment, can stand here.
 func (s *shellState) isCode() bool {
@@ -468,9 +475,10 @@ func stripLineComment(line string) string {
 // "${#list[@]}" or a quoted string, is part of the command. state is what is open where
 // the line starts, and is changed to what is open where it ends.
 func stripShellComment(line string, state *shellState) string {
-	wordStart := !state.inWord
+	start := state.endReference(line)
+	wordStart := !state.inWord && start == 0
 	state.inWord = false
-	for i := 0; i < len(line); i++ {
+	for i := start; i < len(line); i++ {
 		if state.losesTrack(line, i, wordStart) {
 			state.isLost = true
 			return line
@@ -487,10 +495,7 @@ func stripShellComment(line string, state *shellState) string {
 				state.inWord = state.isCode() && !wordStart
 				return line
 			}
-			i++ // the next character is literal
-			if state.isMake && strings.HasPrefix(line[i:], "$$") {
-				i++
-			}
+			i = state.escapedEnd(line, i) - 1
 			wordStart = false
 			continue
 		case c == '#' && wordStart && state.isCode():
@@ -501,17 +506,53 @@ func stripShellComment(line string, state *shellState) string {
 				wordStart = line[i] == '('
 				continue
 			}
+		case c == '(' && state.startsProcess(line[:i]):
+			state.push(substitution)
 		default:
 			state.readMark(c)
 		}
 		if top == arithmetic && c == ')' {
 			i++ // the second one of "))"
 		}
-		// "$(a)#b" is one word.
 		wordStart = state.isCode() && strings.IndexByte(" \t;&|()<>", c) >= 0 &&
-			(c != ')' || top != substitution && top != arithmetic)
+			(c != ')' || !state.carriesOn(line[:i], top))
 	}
 	return line
+}
+
+// escapedEnd returns where the character ends that the backslash at start escapes. A
+// reference of Make is read as one, because the backslash escapes what Make puts there.
+func (s *shellState) escapedEnd(line string, start int) int {
+	rest := line[start+1:]
+	switch {
+	case !s.isMake || !strings.HasPrefix(rest, "$"):
+		return start + 2
+	case strings.HasPrefix(rest, "$$"):
+		return start + 3
+	}
+	return start + 1
+}
+
+// startsProcess reports whether a "(" behind before starts a process substitution.
+func (s *shellState) startsProcess(before string) bool {
+	return !s.isPlain && s.isCode() && (strings.HasSuffix(before, "<") || strings.HasSuffix(before, ">"))
+}
+
+// substitutionStart is what starts a substitution.
+var substitutionStart = regexp.MustCompile(`[$<>]\(`)
+
+// carriesOn reports whether the word goes on behind a ")", as in "$(a)#b": it ends a
+// substitution, and no subshell. before is the text in front of it, and closed is what was
+// open there. What is not clear carries the word on.
+func (s *shellState) carriesOn(before string, closed byte) bool {
+	if !s.isPlain {
+		return closed == substitution || closed == arithmetic
+	}
+	return slices.ContainsFunc(substitutionStart.FindAllStringIndex(before, -1), func(start []int) bool {
+		inner := shellState{}
+		stripShellComment(before[start[0]:], &inner)
+		return inner.isLost || len(inner.open) == 1 && inner.open[0] == substitution
+	})
 }
 
 // readMark opens or closes what the quote or bracket c stands for.
@@ -536,10 +577,10 @@ func (s *shellState) readMark(c byte) {
 	}
 }
 
-// readDollar reads what the "$" at start begins within double quotes, and returns where
+// readDollar reads what the "$" at start begins outside single quotes, and returns where
 // the text goes on. It returns start for a "$" that is like any other character.
 func (s *shellState) readDollar(line string, start int) int {
-	if s.isPlain || len(s.open) == 0 || s.open[0] != '"' {
+	if s.isPlain || len(s.open) == 1 && s.open[0] == '\'' {
 		return start
 	}
 	dollar, rest := "$", line[start:]
@@ -549,10 +590,15 @@ func (s *shellState) readDollar(line string, start int) int {
 	next := start + len(dollar)
 	switch {
 	case !strings.HasPrefix(rest, dollar):
-		if s.inSubstitution() { // the shell does not see the text of a reference
-			return referenceEnd(line, start)
+		if s.top() == '"' && !s.inSubstitution() {
+			return start
 		}
-		return start
+		// The shell does not see the text of a reference.
+		end := referenceEnd(line, start)
+		if end == len(line) && strings.HasSuffix(line, `\`) {
+			s.reference = line[start:]
+		}
+		return end
 	case s.top() == '\'':
 	case strings.HasPrefix(rest, dollar+dollar): // the number of the process
 		return next + len(dollar)
@@ -567,6 +613,21 @@ func (s *shellState) readDollar(line string, start int) int {
 		return next + 1
 	}
 	return next
+}
+
+// endReference returns where the text goes on behind the reference of Make that the last
+// line left open, or 0 when there is none.
+func (s *shellState) endReference(line string) int {
+	if s.reference == "" {
+		return 0
+	}
+	whole, behind := s.reference+line, len(s.reference)
+	s.reference = ""
+	end := referenceEnd(whole, 0)
+	if end == len(whole) && strings.HasSuffix(whole, `\`) {
+		s.reference = whole
+	}
+	return end - behind
 }
 
 // losesTrack reports whether the text from at on, inside a substitution, is something

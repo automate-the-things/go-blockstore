@@ -548,6 +548,74 @@ func TestFailOpenEndsAHereDocumentByItsOperator(t *testing.T) {
 
 // requireReportedLines scans a tree with one file and compares the lines that are
 // reported, counted from the line behind the first above ones.
+// TestFailOpenCarriesAWordOnBehindASubstitution has what a shell does with each case: a
+// "#" behind the end of a substitution is part of the word, and behind a subshell it
+// starts a comment.
+func TestFailOpenCarriesAWordOnBehindASubstitution(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"a substitution":                    {"check $(name)#suffix || true", []int{1}},
+		"a blank behind it":                 {"check $(name) #suffix || true", nil},
+		"a semicolon behind it":             {"check $(name);#suffix || true", nil},
+		"in a word":                         {"check a$(name)b#suffix || true", []int{1}},
+		"an assignment":                     {"x=$(name)#suffix || true", []int{1}},
+		"two levels":                        {"check $(name $(name))#suffix || true", []int{1}},
+		"a subshell in it":                  {"check $( (name) )#suffix || true", []int{1}},
+		"a parenthesis in a quote":          {"check $(name \")\")#suffix || true", []int{1}},
+		"an opening one in a quote":         {"check $(name '(')#suffix || true", []int{1}},
+		"an escaped parenthesis":            {"check $(name \\()#suffix || true", []int{1}},
+		"over lines":                        {"check $(\nname\n)#suffix || true", []int{3}},
+		"over lines, a comment in it":       {"check $(\nname # it's ) || true\n)#suffix || true", []int{3}},
+		"over lines, two levels":            {"check $(\nname $(\nname\n)#a || true\n)#suffix || true", []int{4, 5}},
+		"over lines, a comment behind it":   {"check $(\nname\n) # not cmd || true", nil},
+		"a joined line behind it":           {"check $(name)\\\n#suffix || true", []int{2}},
+		"a joined line behind a blank":      {"check $(name) \\\n#suffix || true", nil},
+		"arithmetic":                        {"check $((1+(2)))#suffix || true", []int{1}},
+		"a process substitution":            {"check <(name)#suffix || true", []int{1}},
+		"a process substitution for output": {"check >(name (a))#suffix || true", []int{1}},
+		"a subshell":                        {"(a) # text || true", nil},
+		"a subshell, no blank":              {"a; (b)#c || true", nil},
+		"a subshell around one":             {"(check $(name))#c || true", nil},
+		"a subshell around one, in it":      {"(check $(name)#c || true)", []int{1}},
+		"a subshell behind one":             {"check $(name); (b)#c || true", nil},
+		"a single quote around it":          {"check '$(' name; (b)#c || true", nil},
+		"what cannot be followed":           {"check $(name `it's`)#suffix || true", []int{1}},
+	} {
+		inBlock, inRecipe := "      - run: |\n", "all:\n"
+		for _, line := range strings.Split(tc.text, "\n") {
+			inBlock += "          " + line + "\n"
+			inRecipe += "\t" + strings.ReplaceAll(line, "$", "$$") + "\n"
+		}
+		t.Run(name+" in a script", func(t *testing.T) { requireReportedLines(t, "a.sh", tc.text+"\n", 0, tc.want) })
+		t.Run(name+" in a run block", func(t *testing.T) { requireReportedLines(t, "a.yml", inBlock, 1, tc.want) })
+		t.Run(name+" in a recipe", func(t *testing.T) { requireReportedLines(t, "Makefile", inRecipe, 1, tc.want) })
+		if !strings.Contains(tc.text, "\n") {
+			t.Run(name+" in a line of YAML", func(t *testing.T) { requireReportedLines(t, "a.yml", "- run: "+tc.text+"\n", 0, tc.want) })
+			t.Run(name+" in a here-document", func(t *testing.T) {
+				requireReportedLines(t, "a.sh", "sh <<'EOF'\n"+tc.text+"\nEOF\n", 1, tc.want)
+			})
+		}
+	}
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"a reference of Make":                {"all:\n\tcheck $(name)#suffix || true\n", []int{2}},
+		"a blank behind a reference of Make": {"all:\n\tcheck $(name) #suffix || true\n", nil},
+		"a reference of Make in the other":   {"all:\n\tcheck $$(name $(call a,it's))#suffix || true\n", []int{2}},
+		"an escaped reference of Make":       {"all:\n\tcheck \\$(name)#suffix || true\n", []int{2}},
+		"a reference of Make over lines":     {"all:\n\tcheck $(call name,\\\n\t$(a \\\n\tit's))#suffix || true\n", []int{4}},
+		"a comment behind such a reference":  {"all:\n\tcheck $(call name,\\\n\tit's) #suffix || true\n", nil},
+		"a subshell in a recipe":             {"all:\n\t(check $(name))#suffix || true\n", nil},
+		"a recipe on the line of its rule":   {"all: ; check $$(name)#suffix || true\n", []int{1}},
+		"a comment of Make":                  {"A = $(name)#suffix || true\n", nil},
+	} {
+		t.Run(name, func(t *testing.T) { requireReportedLines(t, "Makefile", tc.text, 0, tc.want) })
+	}
+}
+
 func requireReportedLines(t *testing.T, name, text string, above int, want []int) {
 	t.Helper()
 	result, err := FailOpenShell().Scan(newTree(t, map[string]string{name: text}))
