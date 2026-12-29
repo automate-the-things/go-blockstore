@@ -44,8 +44,10 @@ var (
 
 	// warningAfter is a statement about the flag that follows it.
 	warningAfter = regexp.MustCompile(`^\s+(?:(?:is|are)\s+(?:not|never)\s+(?:(?:the|a|an)\s+)?` +
-		`(?:fix|remedy|solution|answer|needed|required|used|allowed|recommended)\b|appears\s+nowhere\b)` +
-		`|^[^.!?]*\b(?:do not|dont|never)\s+use\s+(?:it|this)\b`)
+		`(?:fix|remedy|solution|answer|needed|required|used|allowed|recommended)\b|appears\s+nowhere\b)`)
+
+	// refusedAfter is "do not use it" in the sentence that the flag stands in.
+	refusedAfter = regexp.MustCompile(`^[^.!?]*?\b(?:do not|dont|never)\s+use\s+(?:it|this)\b`)
 
 	// clauseStart is the end of a text after which the flag begins a clause.
 	clauseStart = regexp.MustCompile(`(?:^|[.!?;:,(—]|\s(?:because|since|as))\s*$`)
@@ -137,7 +139,7 @@ func mentionsWithoutWarning(previous, text string) bool {
 	for i, after := range parts[1:] {
 		before := parts[i]
 		switch {
-		case warnsBefore(before) || warningAfter.MatchString(after):
+		case warnsBefore(before) || warnsAfter(before, after):
 			warned = true
 		case !clauseStart.MatchString(before) || !harmAfter.MatchString(after):
 			return true
@@ -166,6 +168,23 @@ func warnsBefore(before string) bool {
 		return !negation.MatchString(clause[:rejected[0]])
 	}
 	return prohibitedBefore.MatchString(clause)
+}
+
+// warnsAfter reports whether the text behind the flag refuses it. "Do not use it" in
+// a later clause can limit an offer, as in "use X for this, but do not use it for
+// that". There it counts only behind a harm that the flag itself is said to do.
+func warnsAfter(before, after string) bool {
+	if warningAfter.MatchString(after) {
+		return true
+	}
+	refused := refusedAfter.FindStringIndex(after)
+	if refused == nil {
+		return false
+	}
+	if !clauseBreak.MatchString(after[:refused[1]]) {
+		return true
+	}
+	return clauseStart.MatchString(before) && harmAfter.MatchString(after)
 }
 
 // These recognize where a block starts, so that a warning does not reach past
