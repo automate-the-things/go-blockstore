@@ -1743,13 +1743,13 @@ func openInetSocket() error {
 	return unix.Close(fd)
 }
 
-// refusedInetSocketFinding returns what the net-admin probe owes a refused socket. It reads only EPERM as a refusal
-// that can be a filter; the others name no mechanism.
+// refusedInetSocketFinding returns what the net-admin probe owes a refused socket. EPERM and EACCES are the refusals
+// of a policy; the others name no mechanism.
 func refusedInetSocketFinding(err error) (error, bool) {
 	switch {
-	case errors.Is(err, unix.EPERM):
+	case errors.Is(err, unix.EPERM), errors.Is(err, unix.EACCES):
 		return ErrSyscallBlocked, true
-	case errors.Is(err, unix.EACCES), errors.Is(err, unix.EAFNOSUPPORT), errors.Is(err, unix.EPROTONOSUPPORT):
+	case errors.Is(err, unix.EAFNOSUPPORT), errors.Is(err, unix.EPROTONOSUPPORT):
 		return ErrIndeterminate, true
 	}
 	return nil, false
@@ -1759,7 +1759,7 @@ func refusedInetSocketFinding(err error) (error, bool) {
 func TestOnlyAKnownRefusalExcusesTheNetAdminProbe(t *testing.T) {
 	for errno, want := range map[unix.Errno]error{
 		unix.EPERM:           ErrSyscallBlocked,
-		unix.EACCES:          ErrIndeterminate,
+		unix.EACCES:          ErrSyscallBlocked,
 		unix.EAFNOSUPPORT:    ErrIndeterminate,
 		unix.EPROTONOSUPPORT: ErrIndeterminate,
 		unix.EMFILE:          nil,
@@ -1813,6 +1813,125 @@ func TestTheLiveChecksAcceptARefusedSocket(t *testing.T) {
 				}
 				check(t)
 			})
+		}
+	}
+}
+
+// TestAnEthtoolSocketThatCannotBeOpenedIsReportedAsSuch drives the live steps while a filter answers the
+// socket call. No ioctl is issued then, so neither the driver nor the capability has said anything.
+func TestAnEthtoolSocketThatCannotBeOpenedIsReportedAsSuch(t *testing.T) {
+	live := liveNetAdminSteps()
+	for read, steps := range map[string]netAdminSteps{
+		"the first read":  live,
+		"the second read": {privileged: func(string) error { return unix.EPERM }, witness: live.witness},
+	} {
+		for errno, want := range map[unix.Errno]struct {
+			cause  Cause
+			remedy []string
+		}{
+			unix.EPERM:           {CauseSyscallBlocked, []string{"Allow socket (AF_INET)", "seccomp"}},
+			unix.EACCES:          {CauseSyscallBlocked, []string{"Allow socket (AF_INET)", "seccomp"}},
+			unix.EAFNOSUPPORT:    {CauseIndeterminate, []string{"AF_INET in RestrictAddressFamilies=", "on a kernel with"}},
+			unix.EPROTONOSUPPORT: {CauseIndeterminate, []string{"AF_INET in RestrictAddressFamilies=", "on a kernel with"}},
+			unix.EMFILE:          {CauseIndeterminate, []string{causeRemedies[CauseIndeterminate]}},
+			// From the ioctl this one means that the driver was reached.
+			unix.EOPNOTSUPP: {CauseIndeterminate, []string{causeRemedies[CauseIndeterminate]}},
+		} {
+			t.Run(read+"/"+unix.ErrnoName(errno), func(t *testing.T) {
+				// Never unlocked: the filter cannot be removed, so its thread ends with the subtest.
+				runtime.LockOSThread()
+				if err := refuseSockets(errno); err != nil {
+					t.Fatalf("installing the filter: %v", err)
+				}
+				err := netAdminProbe(steps)(context.Background())
+
+				var finding *CapabilityError
+				if !errors.As(err, &finding) {
+					t.Fatalf("the probe = %v, want a *CapabilityError", err)
+				}
+				if finding.Cause != want.cause {
+					t.Errorf("Cause = %q, want %q", finding.Cause, want.cause)
+				}
+				if !errors.Is(err, errno) {
+					t.Errorf("the finding lost the errno of the socket: %v", err)
+				}
+				if !strings.Contains(err.Error(), "opening the ethtool socket: "+errno.Error()) {
+					t.Errorf("the finding does not say that the socket failed: %v", err)
+				}
+				if strings.Contains(err.Error(), "\n") {
+					t.Errorf("the finding is not one line: %q", err)
+				}
+				for _, wrong := range []string{"points to a filter on the ioctl", "reached the driver", "did not reach the driver"} {
+					if strings.Contains(finding.Probe, wrong) {
+						t.Errorf("the finding says %q, which no ioctl has shown: %q", wrong, finding.Probe)
+					}
+				}
+				remedy := finding.Remedy()
+				if strings.Contains(remedy, "NET_ADMIN") {
+					t.Errorf("the remedy names the capability:\n%s", remedy)
+				}
+				for _, text := range want.remedy {
+					if !strings.Contains(remedy, text) {
+						t.Errorf("the remedy does not say %q:\n%s", text, remedy)
+					}
+				}
+				checkPrivilegedAdvice(t, "the remedy", remedy)
+			})
+		}
+	}
+}
+
+// TestAnEthtoolIoctlErrnoKeepsItsMeaning: the errnos that a socket can give as well are read as before when
+// the ioctl gives them.
+func TestAnEthtoolIoctlErrnoKeepsItsMeaning(t *testing.T) {
+	for name, tc := range map[string]struct {
+		privileged, witness error
+		want                Cause
+	}{
+		"the first read, EPERM":         {unix.EPERM, unix.EOPNOTSUPP, CausePrivilegeMissing},
+		"the first read, EACCES":        {unix.EACCES, unix.EOPNOTSUPP, CauseIndeterminate},
+		"the first read, EAFNOSUPPORT":  {unix.EAFNOSUPPORT, unix.EOPNOTSUPP, CauseIndeterminate},
+		"the first read, EMFILE":        {unix.EMFILE, unix.EOPNOTSUPP, CauseIndeterminate},
+		"the second read, EPERM":        {unix.EPERM, unix.EPERM, CauseSyscallBlocked},
+		"the second read, EACCES":       {unix.EPERM, unix.EACCES, CauseSyscallBlocked},
+		"the second read, EAFNOSUPPORT": {unix.EPERM, unix.EAFNOSUPPORT, CauseIndeterminate},
+		"the second read, EMFILE":       {unix.EPERM, unix.EMFILE, CauseIndeterminate},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := classifyNetAdmin(tc.privileged, func() error { return tc.witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin reported a pass")
+			}
+			if got.Cause != tc.want {
+				t.Errorf("Cause = %q, want %q", got.Cause, tc.want)
+			}
+			want, ok := remedies[remedyKey{CapabilityNetAdmin, tc.want}]
+			if !ok {
+				want = causeRemedies[tc.want]
+			}
+			if got.Remedy() != want {
+				t.Errorf("the finding got another remedy than that of its cause:\n%s", got.Remedy())
+			}
+			if strings.Contains(got.Error(), "opening the ethtool socket") {
+				t.Errorf("the finding blames the socket: %v", got)
+			}
+		})
+	}
+}
+
+// TestOnlyAFailedSocketIsAnEthtoolSocketError drives the ioctls against an interface that does not exist: they
+// fail behind the socket, and the errno is the ioctl's own.
+func TestOnlyAFailedSocketIsAnEthtoolSocketError(t *testing.T) {
+	socketErr := openInetSocket()
+	steps := liveNetAdminSteps()
+	for name, read := range map[string]func(string) error{"the first read": steps.privileged, "the second read": steps.witness} {
+		err := read("absent0")
+		if err == nil {
+			t.Errorf("%s of an absent interface passed", name)
+		}
+		var unopened *ethtoolSocketError
+		if isSocket := errors.As(err, &unopened); isSocket != (socketErr != nil) {
+			t.Errorf("%s = %v, which is reported as the socket's = %v; the socket itself gives %v", name, err, isSocket, socketErr)
 		}
 	}
 }

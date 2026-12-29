@@ -512,7 +512,7 @@ func netAdminProbe(steps netAdminSteps) Probe {
 }
 
 // netAdminWitnessCauses maps the unprivileged read's errno to a cause. Only a refusal shows a filter:
-// any other errno, such as a full descriptor table or an I/O error, shows none.
+// any other errno, such as an I/O error, shows none. A socket that could not be opened goes by socketCauses.
 var netAdminWitnessCauses = map[unix.Errno]Cause{
 	unix.EPERM:  CauseSyscallBlocked,
 	unix.EACCES: CauseSyscallBlocked,
@@ -539,13 +539,35 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	const probe = "issuing the read-only ETHTOOL_GWOL ioctl on " + probeInterface +
 		", which the kernel gates on CAP_NET_ADMIN and which configures nothing"
 
+	// Only the ioctl's own error says anything about the driver or the capability.
+	var unopened *ethtoolSocketError
+	if errors.As(err, &unopened) {
+		return &CapabilityError{
+			Capability: CapabilityNetAdmin,
+			Cause:      causeForErrno(err, socketCauses),
+			Probe: "opening the socket for the read-only ETHTOOL_GWOL ioctl on " + probeInterface +
+				", which was never issued, so nothing is known about the driver or the capability",
+			Err: err,
+		}
+	}
+
 	// The driver was reached; loopback has no wake-on-LAN, so EOPNOTSUPP is success.
 	if isEthtoolReachable(err) {
 		return nil
 	}
 
 	if errors.Is(err, unix.EPERM) {
-		if witnessErr := witness(); !isEthtoolReachable(witnessErr) {
+		witnessErr := witness()
+		if errors.As(witnessErr, &unopened) {
+			return &CapabilityError{
+				Capability: CapabilityNetAdmin,
+				Cause:      causeForErrno(witnessErr, socketCauses),
+				Probe: probe + ", and the socket for an UNPRIVILEGED ethtool read could not be opened, " +
+					"so that read was never issued and cannot tell a filter on the ioctl from an absent capability",
+				Err: &netAdminReadsError{privileged: err, witness: witnessErr},
+			}
+		}
+		if !isEthtoolReachable(witnessErr) {
 			cause := causeForErrno(witnessErr, netAdminWitnessCauses)
 			// Only a refusal says how far the read got; an EIO can be the driver's own answer.
 			reading := ", and an UNPRIVILEGED ethtool read failed as well, " +
@@ -604,9 +626,9 @@ var drbdControlCauses = map[unix.Errno]Cause{
 	unix.EACCES: CauseSyscallBlocked,
 }
 
-// drbdSocketCauses is the same for the errno of the socket itself. An unsupported address family or
+// socketCauses does so for the errno of a socket that could not be opened. An unsupported address family or
 // protocol comes from a policy as well as from the kernel, so it establishes neither.
-var drbdSocketCauses = map[unix.Errno]Cause{
+var socketCauses = map[unix.Errno]Cause{
 	unix.EPERM:           CauseSyscallBlocked,
 	unix.EACCES:          CauseSyscallBlocked,
 	unix.EAFNOSUPPORT:    CauseIndeterminate,
@@ -622,7 +644,7 @@ func classifyDRBDControl(err error) *CapabilityError {
 	causes := drbdControlCauses
 	var refused *genlSocketError
 	if errors.As(err, &refused) {
-		causes = drbdSocketCauses
+		causes = socketCauses
 	}
 	return &CapabilityError{
 		Capability: CapabilityDRBDControl,
@@ -647,7 +669,7 @@ func liveNetAdminSteps() netAdminSteps {
 			// x/sys/unix's own helper, which builds the ifreq correctly and is
 			// maintained upstream. Using it here means only ONE hand-rolled
 			// ethtool path exists in this package instead of two.
-			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+			fd, err := openEthtoolSocket()
 			if err != nil {
 				return err
 			}
@@ -686,13 +708,23 @@ type ifreqData struct {
 // checked by the compiler rather than by the next reader.
 var _ [1]struct{} = [unsafe.Sizeof(ifreqData{}) - ifreqTotalBytes + 1]struct{}{}
 
+// openEthtoolSocket opens the socket that an ethtool ioctl is issued on. A failure is an *ethtoolSocketError,
+// because the ioctl can answer with the same errno.
+func openEthtoolSocket() (int, error) {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, &ethtoolSocketError{err: err, policyOrKernel: isPolicyOrKernel(err)}
+	}
+	return fd, nil
+}
+
 // ethtoolIoctl issues one ethtool command against an interface.
 func ethtoolIoctl(ifname string, data unsafe.Pointer) error {
 	if len(ifname) >= unix.IFNAMSIZ {
 		return unix.EINVAL
 	}
 
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := openEthtoolSocket()
 	if err != nil {
 		return err
 	}
@@ -730,10 +762,13 @@ const (
 
 // newGenlSocketError reports a refused socket call and marks the errnos that do not say who refused it.
 func newGenlSocketError(err error) *genlSocketError {
-	return &genlSocketError{
-		err:            err,
-		policyOrKernel: errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT),
-	}
+	return &genlSocketError{err: err, policyOrKernel: isPolicyOrKernel(err)}
+}
+
+// isPolicyOrKernel reports whether an address-family policy and a kernel without the family both refuse a
+// socket with this errno.
+func isPolicyOrKernel(err error) bool {
+	return errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)
 }
 
 // resolveGenlFamily asks the kernel whether a generic-netlink family is registered; fields are native endian, and ENOENT means absent.
