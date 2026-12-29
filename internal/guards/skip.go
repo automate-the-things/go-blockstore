@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -87,9 +88,10 @@ func SkipGuards() Scanner {
 
 // skipFile is one parsed file and the calls in it that can be a runtime skip.
 type skipFile struct {
-	rel    string
-	syntax *ast.File
-	calls  []*skipCall
+	rel         string
+	syntax      *ast.File
+	constraints []constraint.Expr
+	calls       []*skipCall
 }
 
 // skipCall is a call of a method with a watched name.
@@ -156,7 +158,12 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 		return nil, err
 	}
 
-	file := &skipFile{rel: rel, syntax: syntax}
+	constraints, err := buildConstraints(rel, syntax)
+	if err != nil {
+		return nil, err
+	}
+
+	file := &skipFile{rel: rel, syntax: syntax, constraints: constraints}
 	ast.Inspect(syntax, func(node ast.Node) bool {
 		if call, ok := node.(*ast.CallExpr); ok {
 			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
