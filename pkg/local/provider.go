@@ -1248,6 +1248,15 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 			Err:        idErr,
 		})
 	}
+	// A check that passed without an ID may have passed for another mount; the first ID still tells whether to remove this one.
+	if id != mountguard.UnknownID && verifiedID == mountguard.UnknownID && p.mountGuard().Policy == mountguard.Shared {
+		return p.unwindUnverifiedMount(ctx, device, target, id, &preflight.CapabilityError{
+			Capability: preflight.CapabilityMountPropagation,
+			Cause:      preflight.CauseIndeterminate,
+			Probe:      "identifying the mount of " + device + " at " + target + " that passed the propagation check, to tell it from another mount there",
+			Err:        mountguard.ErrNoMountID,
+		})
+	}
 	// The check passed for the mount at the target, which has to be the one made here.
 	if id != mountguard.UnknownID && verifiedID != mountguard.UnknownID && verifiedID != id {
 		return &VolumeError{
