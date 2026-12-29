@@ -15,6 +15,7 @@ package guards
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -35,6 +36,12 @@ const (
 		`acceptable|fine|ok|(?:the|a|an)\s+(?:only\s+)?(?:fix|remedy|solution|answer|way))`
 )
 
+// These are parts of the patterns that find a prohibition in front of the flag.
+const (
+	prohibition = `\b(?:do not|dont|never|(?:must|should) not)`
+	offering    = `(?:use|run|start|pass|add|set|grant|give|enable|recommend|suggest|offer)\s+(?:\S+\s+){0,6}`
+)
+
 // These recognize a warning that applies to the flag. They match lower-case
 // text without quotes or emphasis, split at the flag: "before" patterns end
 // where the flag starts and "after" patterns begin where it ends.
@@ -43,8 +50,15 @@ var (
 	clauseBreak = regexp.MustCompile(`[.!?;:,—]\s|\s(?:but|and|then|unless|until)\s`)
 
 	// prohibitedBefore is "do not use", "never" or "no", up to the flag.
-	prohibitedBefore = regexp.MustCompile(`\b(?:(?:do not|dont|never|(?:must|should) not)\s+(?:ever\s+)?` +
-		`(?:(?:use|run|start|pass|add|set|grant|give|enable|recommend|suggest|offer)\s+(?:\S+\s+){0,6})?|no\s+)$`)
+	prohibitedBefore = regexp.MustCompile(`(?:` + prohibition + `\s+(?:ever\s+)?(?:` + offering + `)?|\bno\s+)$`)
+
+	// aside is "on any node" in "do not ever, on any node, use", whose commas do not
+	// end the reach of the prohibition.
+	aside = regexp.MustCompile(prohibition + `(?:\s+ever)?(,\s+(?:on|in|at|for|under|during)\s[^.!?;:,—]*,)\s+` + offering + `$`)
+
+	// condition is what keeps an aside from being skipped: "if they do not, on old
+	// nodes, use" is an instruction.
+	condition = regexp.MustCompile(`\b(?:if|when|whenever|where|while)\b`)
 
 	// rejectedBefore is the flag named as the choice not to make.
 	rejectedBefore = regexp.MustCompile(`\b(?:(?:avoid|without|instead of|rather than)\s+` +
@@ -178,40 +192,53 @@ func privilegedFinding(rel string, line int) Finding {
 	}
 }
 
-// mentionsWithoutWarning reports whether a line offers the flag at least once
-// rather than warning against it. previous is the text the line continues, if any.
+// mentionsWithoutWarning returns the lines of a block that offer the flag at least once
+// rather than warning against it, as indexes into the block.
+//
+// The lines are joined first, so where the text is wrapped does not change the answer.
+// The patterns then judge by sentence.
 //
 // Each mention is judged by the text on both sides of it, so a warning excuses
 // its own mention only. A sentence that names the flag twice, as in "do not use
 // X; X is dangerous", is one warning: the mention that only states the harm needs
-// no second one. "X is required" states no harm and is an offer.
-//
-// next is the text that carries the line on, if any. It is read only for what makes the
-// line an offer; see needBehind and takenBack.
-func mentionsWithoutWarning(previous, text, next string) bool {
-	if !strings.Contains(text, privilegedFlag) {
-		return false
+// no second one, whichever comes first. A warning in a later sentence does not
+// excuse it. "X is required" states no harm and is an offer.
+func mentionsWithoutWarning(block []string) []int {
+	var text strings.Builder
+	var lineOf []int // the line of each mention
+	for i, line := range block {
+		prose := normalizeProse(line)
+		for range strings.Count(prose, privilegedFlag) {
+			lineOf = append(lineOf, i)
+		}
+		text.WriteString(" " + prose)
 	}
-	parts := strings.Split(normalizeProse(text), privilegedFlag)
-	parts[0] = normalizeProse(previous) + " " + parts[0]
+	if len(lineOf) == 0 {
+		return nil
+	}
+	parts := strings.Split(text.String(), privilegedFlag)
 
-	warned, unexplained := false, false
-	for i, after := range parts[1:] {
-		before, behind := parts[i], after
-		if i == len(parts)-2 {
-			carriedOn, _, _ := strings.Cut(normalizeProse(next), privilegedFlag)
-			behind += " " + carriedOn
-		}
+	var offers, unexplained []int
+	warned := false
+	for i, line := range lineOf {
+		before, behind := parts[i], parts[i+1]
 		switch {
-		case warnsBefore(before, behind) || warnsAfter(before, after, behind):
+		case warnsBefore(before, behind) || warnsAfter(before, behind):
 			warned = true
-		case !clauseStart.MatchString(before) || !harmAfter.MatchString(after) || takenBack(behind):
-			return true
+		case !clauseStart.MatchString(before) || !harmAfter.MatchString(behind) || takenBack(behind):
+			offers = append(offers, line)
 		default:
-			unexplained = true
+			unexplained = append(unexplained, line)
+		}
+		if i == len(lineOf)-1 || sentenceEnd.MatchString(behind) {
+			if !warned {
+				offers = append(offers, unexplained...)
+			}
+			unexplained = nil
 		}
 	}
-	return unexplained && !warned
+	slices.Sort(offers)
+	return slices.Compact(offers)
 }
 
 // normalizeProse puts a line in the form the warning patterns match.
@@ -228,9 +255,11 @@ func warnsBefore(before, behind string) bool {
 	if nothingOffersBefore.MatchString(before) {
 		return true
 	}
-	clause := before
-	if breaks := clauseBreak.FindAllStringIndex(before, -1); len(breaks) > 0 {
-		clause = before[breaks[len(breaks)-1][1]:]
+	clause := lastClause(before)
+	if at := aside.FindStringSubmatchIndex(before); at != nil {
+		if joined := lastClause(before[:at[2]] + before[at[3]:]); !condition.MatchString(joined) {
+			clause = joined
+		}
 	}
 	if rejected := rejectedBefore.FindStringIndex(clause); rejected != nil {
 		lead := clause[:rejected[0]]
@@ -242,9 +271,17 @@ func warnsBefore(before, behind string) bool {
 	return prohibitedBefore.MatchString(clause)
 }
 
+// lastClause returns the end of text that a negation in it can reach.
+func lastClause(text string) string {
+	if breaks := clauseBreak.FindAllStringIndex(text, -1); len(breaks) > 0 {
+		return text[breaks[len(breaks)-1][1]:]
+	}
+	return text
+}
+
 // needBehind reports whether the sentence that a leading "without" begins says that
 // something fails, as in "without X, the mount fails". That tells the reader to use the
-// flag. The sentence is read to the end of the line after the flag's, and no further.
+// flag.
 func needBehind(behind string) bool {
 	return failureBehind.MatchString(noFailure.ReplaceAllString(restOfSentence(behind), ""))
 }
@@ -258,8 +295,8 @@ func restOfSentence(text string) string {
 }
 
 // takenBack reports whether the sentence goes on, behind its warning, to ask for the
-// flag again, as in "X is not required for reads but is required for writes". It is
-// read as far as needBehind reads. What is not clear counts as asking.
+// flag again, as in "X is not required for reads but is required for writes".
+// What is not clear counts as asking.
 func takenBack(behind string) bool {
 	rest := restOfSentence(behind)
 	if exceptionBehind.MatchString(rest) || withoutIt.MatchString(rest) && needBehind(rest) {
@@ -272,72 +309,68 @@ func takenBack(behind string) bool {
 // warnsAfter reports whether the text behind the flag refuses it. "Do not use it" in
 // a later clause can limit an offer, as in "use X for this, but do not use it for
 // that". There it counts only behind a harm that the flag itself is said to do.
-// behind is after with the line that carries it on.
-func warnsAfter(before, after, behind string) bool {
-	if warning := warningAfter.FindStringIndex(after); warning != nil {
+func warnsAfter(before, behind string) bool {
+	if warning := warningAfter.FindStringIndex(behind); warning != nil {
 		return !takenBack(behind[warning[1]:])
 	}
-	refused := refusedAfter.FindStringIndex(after)
+	refused := refusedAfter.FindStringIndex(behind)
 	if refused == nil {
 		return false
 	}
 	if takenBack(behind[refused[1]:]) {
 		return false
 	}
-	if !clauseBreak.MatchString(after[:refused[1]]) {
+	if !clauseBreak.MatchString(behind[:refused[1]]) {
 		return true
 	}
-	return clauseStart.MatchString(before) && harmAfter.MatchString(after)
+	return clauseStart.MatchString(before) && harmAfter.MatchString(behind)
 }
 
 // These recognize where a block starts, so that a warning does not reach past
-// it. A heading or a table row is a block by itself. A list item is not: the
-// lines after its first one can carry it on.
+// it. A heading, a table row, a code fence, a rule or a line that is only markup is
+// a block by itself. A list item is not: the lines after its first one can carry it on.
 var (
-	wholeBlock = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|\|)`)
-	itemStart  = regexp.MustCompile(`^(?:[-*+]|\d+[.)])(?:\s|$)`)
+	wholeBlock = regexp.MustCompile("^(?:#{1,6}(?:\\s|$)|\\||```|~~~|" +
+		`(?:=+|-{2,}|\*{3,}|_{3,}|<!--(?:.*-->)?|-->|</?[a-zA-Z][^>:]*>)\s*$)`)
+	itemStart = regexp.MustCompile(`^(?:[-*+]|\d+[.)])(?:\s|$)`)
 )
 
-// continuedText returns previous when line carries on its prose: both are
-// comments, or both are document text, and no new block starts between them. A
-// comment above a command is neither.
-func continuedText(rel, previous, line string) string {
+// carriesOn reports whether line carries on the prose of previous: both are
+// comments, or both are document text, neither is empty, and no new block starts
+// between them. A comment above a command is neither.
+func carriesOn(rel, previous, line string) bool {
 	isComment := func(text string) bool { return strings.HasPrefix(strings.TrimSpace(text), "#") }
 	isDocument := hasExt(rel, ".md")
 	if isComment(previous) != isComment(line) || !isComment(line) && !isDocument {
-		return ""
+		return false
 	}
 	content := func(text string) string {
 		if isDocument {
-			return strings.TrimLeft(text, " \t>") // a "#" is a heading here
+			return strings.TrimSpace(strings.TrimLeft(text, " \t>")) // a "#" is a heading here
 		}
 		return strings.TrimLeft(strings.TrimLeft(strings.TrimSpace(text), "#"), " \t>")
 	}
 	before, after := content(previous), content(line)
-	if wholeBlock.MatchString(before) || wholeBlock.MatchString(after) || itemStart.MatchString(after) {
-		return ""
-	}
-	return previous
+	return before != "" && after != "" &&
+		!wholeBlock.MatchString(before) && !wholeBlock.MatchString(after) && !itemStart.MatchString(after)
 }
 
-// scanTextForPrivileged reads a documentation, shell or YAML file line by line.
+// scanTextForPrivileged reads a documentation, shell or YAML file block by block.
 func scanTextForPrivileged(root, rel string) ([]Finding, error) {
 	var lines []string
 	if err := scanLines(root, rel, func(_ int, _, line string) { lines = append(lines, line) }); err != nil {
 		return nil, err
 	}
 	var findings []Finding
-	for i, line := range lines {
-		previous, next := "", ""
-		if i > 0 {
-			previous = continuedText(rel, lines[i-1], line)
+	for start := 0; start < len(lines); {
+		end := start + 1
+		for end < len(lines) && carriesOn(rel, lines[end-1], lines[end]) {
+			end++
 		}
-		if i+1 < len(lines) && continuedText(rel, line, lines[i+1]) != "" {
-			next = lines[i+1]
+		for _, offer := range mentionsWithoutWarning(lines[start:end]) {
+			findings = append(findings, privilegedFinding(rel, start+offer+1))
 		}
-		if mentionsWithoutWarning(previous, line, next) {
-			findings = append(findings, privilegedFinding(rel, i+1))
-		}
+		start = end
 	}
 	return findings, nil
 }
