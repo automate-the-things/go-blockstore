@@ -461,7 +461,7 @@ func (p *Provider) removeLV(ctx context.Context, name string) error {
 const blkidNoSignature = 2
 
 // probeFSType returns blkid's TYPE for a device, "" only for a silent blkidNoSignature, and an error otherwise.
-// "" does not show that the device is there; see requireDevice.
+// "" does not show that the device is there; see settledFSType.
 func (p *Provider) probeFSType(ctx context.Context, device string) (string, error) {
 	out, err := p.runner.Run(ctx, nil, "blkid", "-o", "export", device)
 	if err != nil {
@@ -488,14 +488,34 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 	}
 }
 
-// requireDevice reports a device that is missing or cannot be used, for a caller about to act on probeFSType's "".
-// The mount table identifies the device before it reads its records, so a failure to read or parse them comes from a
-// device that is there, and is left out.
+// requireDevice reports a device that is missing or cannot be used, for settledFSType, and a lookup that was
+// canceled or ran out of time, which ends before the device is looked at. After that the mount table identifies the
+// device before it reads its records, so a failure to read or parse them comes from a device that is there, and is
+// left out.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
-	if _, err := p.mountpointsFor(ctx, device); isUnidentified(err, device) {
+	_, err := p.mountpointsFor(ctx, device)
+	if isUnidentified(err, device) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &LVMError{Op: opProbe, Ref: device, Err: err}
 	}
 	return nil
+}
+
+// settledFSType is probeFSType for a caller that acts on "": that answer counts only when a probe after the device
+// was identified gives it too. A node that was late for the first probe is read by the second.
+func (p *Provider) settledFSType(ctx context.Context, device string) (string, error) {
+	fsType, err := p.probeFSType(ctx, device)
+	if err != nil || fsType != "" {
+		return fsType, err
+	}
+	if deviceErr := p.requireDevice(ctx, device); deviceErr != nil {
+		return "", deviceErr
+	}
+	fsType, err = p.probeFSType(ctx, device)
+	if err != nil || fsType != "" {
+		return fsType, err
+	}
+	// The node can go away again before the second probe.
+	return "", p.requireDevice(ctx, device)
 }
 
 // isUnidentified reports whether err, from a mount-table lookup of device, is about the device and not about the
