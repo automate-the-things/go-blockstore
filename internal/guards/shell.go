@@ -128,23 +128,58 @@ type shellReader struct {
 	defines int
 }
 
-// isFailOpen reports whether the next line of the file swallows an exit status.
-func (r *shellReader) isFailOpen(line string) bool {
-	if !hasExt(r.rel, ".sh", ".yml", ".yaml") {
-		return r.isFailOpenInMake(line)
-	}
-	return r.readText(r.shellText(line))
+// reading is a part of a line as the shell or Make takes it.
+type reading struct {
+	// command is what is run or set.
+	command string
+	// comment is what stands behind the command, with its "#".
+	comment string
 }
 
-// readText reports whether a line swallows an exit status. Shell is judged by what is
-// left without its comment. Reading that once more with no quote open could only take
-// more away, so it is not done.
-func (r *shellReader) readText(text string, isShell bool) bool {
+// behindCommand returns the reading of text whose command is the start of it.
+func behindCommand(text, command string) reading {
+	return reading{command: command, comment: text[len(command):]}
+}
+
+// isFailOpen reports whether the next line of the file swallows an exit status.
+func (r *shellReader) isFailOpen(line string) bool {
+	return slices.ContainsFunc(r.read(line), func(part reading) bool { return swallowsExit(part.command) })
+}
+
+// read returns the parts of the next line of the file.
+func (r *shellReader) read(line string) []reading {
+	if !hasExt(r.rel, ".sh", ".yml", ".yaml") {
+		return r.readMake(line)
+	}
+	return []reading{r.readText(r.shellText(line))}
+}
+
+// readEachWay is read for a guard that a comment must not mislead. Where it is not sure
+// what is open, or the text can be a script by itself, as in "bash -c '" and in a
+// "$(shell )", it adds the command that each quote, and none, leaves.
+func (r *shellReader) readEachWay(line string) []reading {
+	isOpen := func() bool { return r.shell.isLost || len(r.shell.open) > 0 || len(r.shell.documents) > 0 }
+	isUnsure := isOpen()
+	parts := r.read(line)
+	isMakeText := !hasExt(r.rel, ".sh", ".yml", ".yaml") && !r.inBlock
+	if isUnsure || isOpen() || isMakeText {
+		for _, open := range []string{"", `"`, "'"} {
+			command := stripShellComment(line, &shellState{open: []byte(open), isPlain: true})
+			parts = append(parts, reading{command: command})
+		}
+	}
+	return parts
+}
+
+// readText reads a line of shell, or of text that can hold some. Reading what is left
+// without the comment once more with no quote open could only take more away, so it is
+// not done.
+func (r *shellReader) readText(text string, isShell bool) reading {
 	switch {
 	case !isShell:
 		r.closeShell()
 	case r.shell.isLost:
-		return swallowsExit(text)
+		return reading{command: text}
 	case len(r.shell.documents) > 0:
 		r.shell.inWord = false
 		// The body has no quotes.
@@ -153,9 +188,10 @@ func (r *shellReader) readText(text string, isShell bool) bool {
 		}
 	default:
 		r.shell.isMake = !hasExt(r.rel, ".sh", ".yml", ".yaml")
-		return swallowsExit(stripShellComment(text, &r.shell))
+		return behindCommand(text, stripShellComment(text, &r.shell))
 	}
-	return isFailOpen(text)
+	// Text that a line only prints counts, because another file can run it.
+	return behindCommand(text, stripLineComment(text))
 }
 
 // closeShell forgets what the shell text so far leaves open.
@@ -179,9 +215,9 @@ var (
 	defineEnd    = regexp.MustCompile(`^ *endef(?:[\s#]|$)`)
 )
 
-// isFailOpenInMake is isFailOpen for a Makefile. A recipe and the body of a define are
-// read as shell, and every other line by the rules of Make.
-func (r *shellReader) isFailOpenInMake(line string) bool {
+// readMake is read for a Makefile. A recipe and the body of a define are read as shell,
+// and every other line by the rules of Make.
+func (r *shellReader) readMake(line string) []reading {
 	continues := r.isContinued
 	// Of two backslashes the first one escapes the second.
 	r.isContinued = (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1
@@ -194,13 +230,13 @@ func (r *shellReader) isFailOpenInMake(line string) bool {
 			r.defines--
 		}
 		if r.defines == 0 {
-			return r.isFailOpenOutsideRecipe(line, false)
+			return r.readOutsideRecipe(line, false)
 		}
 	}
 	// A line with a tab that continues a line of Make is no recipe.
 	r.inBlock = strings.HasPrefix(line, "\t") && !continues || r.inBlock && continues
 	if !r.inBlock && r.defines == 0 {
-		return r.isFailOpenOutsideRecipe(line, continues)
+		return r.readOutsideRecipe(line, continues)
 	}
 
 	if continues { // Make takes one tab of a continued line away
@@ -208,18 +244,19 @@ func (r *shellReader) isFailOpenInMake(line string) bool {
 	} else {
 		line = withoutRecipePrefixes(line)
 	}
-	if r.readText(line, true) {
-		return true
-	}
+	parts := []reading{r.readText(line, true)}
 	// The lines of a define can be one script or a recipe, where no quote goes over a
 	// line end. Which one is not known here, so both are read.
-	return r.defines > 0 && !continues && isFailOpen(line)
+	if r.defines > 0 && !continues {
+		parts = append(parts, reading{command: stripLineComment(line)})
+	}
+	return parts
 }
 
-// isFailOpenOutsideRecipe reads a line by the rules of Make: a "#" starts a comment
+// readOutsideRecipe reads a line by the rules of Make: a "#" starts a comment
 // wherever it stands, also between quotes. A comment that ends in a backslash goes on
 // in the next line, so the lines that are joined are read as one.
-func (r *shellReader) isFailOpenOutsideRecipe(line string, continues bool) bool {
+func (r *shellReader) readOutsideRecipe(line string, continues bool) []reading {
 	r.closeShell()
 	r.inBlock = false
 	if !continues {
@@ -239,12 +276,12 @@ func (r *shellReader) isFailOpenOutsideRecipe(line string, continues bool) bool 
 	end := makeCodeEnd(masked)
 	code := whole[min(start, end):end]
 	if end == len(whole) || whole[end] == '#' {
-		return swallowsExit(code)
+		return []reading{{command: code, comment: whole[max(start, end):]}}
 	}
 	// Behind the ";" of a rule is a recipe, which the next lines can carry on.
 	r.inBlock = true
 	recipe := strings.TrimLeft(whole[end+1:], "\t @-+")
-	return r.readText(recipe, true) || swallowsExit(code)
+	return []reading{{command: code}, r.readText(recipe, true)}
 }
 
 // makeCodeEnd returns where the comment of a line starts, or, in a line that can be a
@@ -347,12 +384,6 @@ func withoutRecipePrefixes(line string) string {
 		return line
 	}
 	return strings.TrimLeft(line, "\t @-+")
-}
-
-// isFailOpen reports whether a line swallows an exit status outside a comment.
-// Text that a line only prints counts, because another file can run it.
-func isFailOpen(line string) bool {
-	return swallowsExit(stripLineComment(line))
 }
 
 // swallowsExit reports whether code has one of the failOpenPatterns.

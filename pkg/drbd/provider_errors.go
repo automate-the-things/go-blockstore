@@ -71,6 +71,9 @@ const (
 	opGrowXFS      = "growing the xfs filesystem at"
 	opConfirmEmpty = "looking for a filesystem before formatting"
 
+	// opListSignatures is asking wipefs for every signature on a device.
+	opListSignatures = "listing the signatures on"
+
 	// opCopy is copying one device onto another; worded with both.
 	opCopy = "copying"
 
@@ -93,6 +96,10 @@ func opMakeFilesystem(fsType string) string {
 // ErrDeviceMounted is returned where a device would be formatted that blkid finds nothing on and the mount
 // table reports as mounted: it carries a filesystem that blkid does not know.
 var ErrDeviceMounted = errors.New("the device is mounted, so it is not empty")
+
+// ErrDeviceHasSignatures is returned where a device would be formatted that blkid names nothing on and wipefs
+// lists signatures on, such as those of two filesystems: it can hold data, so whoever knows which has to decide.
+var ErrDeviceHasSignatures = errors.New("wipefs lists signatures on the device, so it is not empty")
 
 // VolumeError reports an operation that was refused, or a step that failed, on
 // one volume.
