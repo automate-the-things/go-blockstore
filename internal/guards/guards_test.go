@@ -553,6 +553,38 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 		{"repeated with its harm", "a.md", "Do not use --privileged; --privileged is dangerous", false},
 		{"harm, then the warning", "a.md", "--privileged grants everything, so do not use --privileged", false},
 
+		{"needed to start", "a.md", "Without --privileged the service will not start", true},
+		{"needed, past a comma", "a.md", "Without --privileged, the mount fails", true},
+		{"needed by the reader", "a.md", "Without --privileged you cannot mount a volume", true},
+		{"needed, short forms", "a.md", "Without `--privileged` it won't start", true},
+		{"needed, a curly apostrophe", "a.md", "Without --privileged the plugin doesn’t work", true},
+		{"needed, denied", "a.md", "Without --privileged, access to the device is denied", true},
+		{"needed, not possible", "a.md", "Without --privileged a mount is not possible", true},
+		{"needed, breaks", "a.md", "Without the --privileged flag, replication breaks", true},
+		{"needed, second sentence", "a.md", "The plugin mounts disks. Without --privileged it can't", true},
+		{"needed, second clause", "a.md", "The plugin mounts disks, and without --privileged it fails", true},
+		{"needed, in an item", "a.md", "- Without --privileged the mount fails", true},
+		{"needed, in a numbered item", "a.md", "2) Without --privileged the mount fails", true},
+		{"needed, in a cell", "a.md", "| Without --privileged | the mount fails |", true},
+		{"needed, in a comment", "a.sh", "# Without --privileged the mount fails", true},
+		{"needed, on the next line", "a.md", "Without --privileged the mount\nfails on every node", true},
+		{"needed, on the next line of a comment", "a.sh", "# Without --privileged the service\n# will not start", true},
+
+		{"without, not needed", "a.md", "Run the container without --privileged; it is not needed", false},
+		{"without, one capability", "a.md", "Without --privileged the container runs with one capability", false},
+		{"without, not every capability", "a.md", "Without --privileged the container does not get every capability", false},
+		{"without, nothing fails", "a.md", "Without --privileged nothing fails", false},
+		{"without, no failure", "a.md", "Without --privileged the mount does not fail", false},
+		{"without, a failure in the next sentence", "a.md", "Without --privileged the container is confined. A mount fails if the path is absent", false},
+		{"without, a failure behind an instruction", "a.md", "Run the container without --privileged, or the review fails", false},
+		{"without, a failure in the next item", "a.md", "- Without --privileged\n- The mount fails if the path is absent", false},
+		{"without, a failure in the next block", "a.md", "Without --privileged the container is confined\n\nThe mount fails if the path is absent", false},
+		{"without, a failure in the next command", "a.sh", "# Without --privileged\nmount /dev/sdb /mnt || echo fails", false},
+		{"without, a failure behind the next line's sentence", "a.md", "Without --privileged the container\nis confined. A mount fails if the path is absent", false},
+
+		// The limit that needBehind states: only one more line is read.
+		{"needed, two lines on", "a.md", "Without --privileged the mount\nof a volume on any node of the cluster\nfails", false},
+
 		{"wrapped prose", "a.md", "no script that\noffers `--privileged` as a fix", false},
 		{"wrapped comment", "a.sh", "# Do not use\n# --privileged here", false},
 

@@ -39,6 +39,23 @@ var (
 	// negation turns rejectedBefore round: "does not start without" needs the flag.
 	negation = regexp.MustCompile(`\b(?:no|not|never|cannot|cant|dont|doesnt|wont|fails?|breaks?|broken|impossible)\b`)
 
+	// leadsClause is what may stand in a clause before a "without" that begins it: a
+	// mark of an item or a cell, or a conjunction.
+	leadsClause = regexp.MustCompile(`(?:^|\||\b(?:because|since|as|that|so|and|but|then))[\s(+-]*(?:\d+\)\s+)?$`)
+
+	// sentenceEnd ends the text that a leading "without" is read with.
+	sentenceEnd = regexp.MustCompile(`[.!?](?:\s|$)`)
+
+	// failureBehind is what goes wrong without the flag, and so a need for it.
+	failureBehind = regexp.MustCompile(`\b(?:(?:will|would|does|do|did|can|could) not|cannot|cant|wont|doesnt|dont|` +
+		`fail(?:s|ed)?|breaks?|broken|denied|refused|impossible|unable|(?:is|are) not (?:possible|permitted|allowed))\b`)
+
+	// noFailure is what failureBehind must not take for one: "does not fail", and "does
+	// not get every capability", which only says that a grant is bounded.
+	noFailure = regexp.MustCompile(`\b(?:(?:nothing|never|no\s+\S+|(?:will|does|do|can) not|cannot|cant|wont|doesnt|dont)\s+` +
+		`(?:fails?|breaks?)|(?:(?:will|does|do) not|wont|doesnt|dont)\s+` +
+		`(?:(?:get|have|receive|gain)\s+(?:every|all)|need|require))\b`)
+
 	// nothingOffersBefore is "no document that offers", whose list may hold commas.
 	nothingOffersBefore = regexp.MustCompile(`\bno\s[^.!?;:]*\sthat\s+(?:offers|recommends|suggests)\s+$`)
 
@@ -128,7 +145,10 @@ func privilegedFinding(rel string, line int) Finding {
 // its own mention only. A sentence that names the flag twice, as in "do not use
 // X; X is dangerous", is one warning: the mention that only states the harm needs
 // no second one. "X is required" states no harm and is an offer.
-func mentionsWithoutWarning(previous, text string) bool {
+//
+// next is the text that carries the line on, if any. It is read only for what fails
+// without the flag; see needBehind.
+func mentionsWithoutWarning(previous, text, next string) bool {
 	if !strings.Contains(text, privilegedFlag) {
 		return false
 	}
@@ -137,9 +157,13 @@ func mentionsWithoutWarning(previous, text string) bool {
 
 	warned, unexplained := false, false
 	for i, after := range parts[1:] {
-		before := parts[i]
+		before, behind := parts[i], after
+		if i == len(parts)-2 {
+			carriedOn, _, _ := strings.Cut(normalizeProse(next), privilegedFlag)
+			behind += " " + carriedOn
+		}
 		switch {
-		case warnsBefore(before) || warnsAfter(before, after):
+		case warnsBefore(before, behind) || warnsAfter(before, after):
 			warned = true
 		case !clauseStart.MatchString(before) || !harmAfter.MatchString(after):
 			return true
@@ -155,8 +179,9 @@ func normalizeProse(text string) string {
 	return unquote.Replace(strings.ToLower(strings.TrimLeft(text, " \t#>")))
 }
 
-// warnsBefore reports whether the text that leads up to the flag refuses it.
-func warnsBefore(before string) bool {
+// warnsBefore reports whether the text that leads up to the flag refuses it. behind is
+// the text that follows the flag.
+func warnsBefore(before, behind string) bool {
 	if nothingOffersBefore.MatchString(before) {
 		return true
 	}
@@ -165,9 +190,23 @@ func warnsBefore(before string) bool {
 		clause = before[breaks[len(breaks)-1][1]:]
 	}
 	if rejected := rejectedBefore.FindStringIndex(clause); rejected != nil {
-		return !negation.MatchString(clause[:rejected[0]])
+		lead := clause[:rejected[0]]
+		if strings.HasPrefix(clause[rejected[0]:], "without") && leadsClause.MatchString(lead) && needBehind(behind) {
+			return false
+		}
+		return !negation.MatchString(lead)
 	}
 	return prohibitedBefore.MatchString(clause)
+}
+
+// needBehind reports whether the sentence that a leading "without" begins says that
+// something fails, as in "without X, the mount fails". That tells the reader to use the
+// flag. The sentence is read to the end of the line after the flag's, and no further.
+func needBehind(behind string) bool {
+	if end := sentenceEnd.FindStringIndex(behind); end != nil {
+		behind = behind[:end[0]]
+	}
+	return failureBehind.MatchString(noFailure.ReplaceAllString(behind, ""))
 }
 
 // warnsAfter reports whether the text behind the flag refuses it. "Do not use it" in
@@ -219,14 +258,22 @@ func continuedText(rel, previous, line string) string {
 
 // scanTextForPrivileged reads a documentation, shell or YAML file line by line.
 func scanTextForPrivileged(root, rel string) ([]Finding, error) {
-	var findings []Finding
-	err := scanLines(root, rel, func(number int, previous, line string) {
-		if mentionsWithoutWarning(continuedText(rel, previous, line), line) {
-			findings = append(findings, privilegedFinding(rel, number))
-		}
-	})
-	if err != nil {
+	var lines []string
+	if err := scanLines(root, rel, func(_ int, _, line string) { lines = append(lines, line) }); err != nil {
 		return nil, err
+	}
+	var findings []Finding
+	for i, line := range lines {
+		previous, next := "", ""
+		if i > 0 {
+			previous = continuedText(rel, lines[i-1], line)
+		}
+		if i+1 < len(lines) && continuedText(rel, line, lines[i+1]) != "" {
+			next = lines[i+1]
+		}
+		if mentionsWithoutWarning(previous, line, next) {
+			findings = append(findings, privilegedFinding(rel, i+1))
+		}
 	}
 	return findings, nil
 }
