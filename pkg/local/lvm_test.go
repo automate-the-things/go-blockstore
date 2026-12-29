@@ -396,9 +396,10 @@ func TestProbeFSTypeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
 
 // TestProbeFSTypeOnlyAcceptsTheNotFoundStatus checks that "no filesystem here"
 // is read from blkid's one status that means it, not from any failure at all.
-// Exit 8 is the dangerous one: it means low-level probing found an ambivalent
-// result — two signatures on one device — and reporting that as a raw device
-// would let Attach hand back an encrypted volume as though it were plain.
+// Exit 8 is what the manual page gives for an ambivalent result of the low-level
+// probe, such as two signatures on one device. util-linux 2.41 exits with 2 there
+// and says nothing, so settledFSType asks wipefs as well; a version that does
+// exit with 8 must not have it read as a raw device.
 func TestProbeFSTypeOnlyAcceptsTheNotFoundStatus(t *testing.T) {
 	for _, code := range []int{1, 4, 8} {
 		runner := newFakeRunner()

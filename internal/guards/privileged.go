@@ -414,42 +414,109 @@ var (
 	itemStart = regexp.MustCompile(`^(?:[-*+]|\d+[.)])(?:\s|$)`)
 )
 
+// pageLine is a line of a file, with what a script makes of it.
+type pageLine struct {
+	text string
+	// isScript: the line is not prose, but in a script, a workflow, a Makefile or a fence.
+	isScript bool
+	// parts has the readings of a line of a script.
+	parts []reading
+}
+
+// isComment reports whether a line of a script has a comment only. A "#" is a heading in
+// prose, where the answer only keeps it apart from other text.
+func (l pageLine) isComment() bool { return strings.HasPrefix(strings.TrimSpace(l.text), "#") }
+
+// offers returns whether a line of a script offers the flag. The command and the comment
+// are judged apart, so that "# never use it" does not excuse the command in front of it.
+func (l pageLine) offers() bool {
+	return slices.ContainsFunc(l.parts, func(part reading) bool {
+		return len(mentionsWithoutWarning([]string{part.command})) > 0 ||
+			len(mentionsWithoutWarning([]string{part.comment})) > 0
+	})
+}
+
+// fenceMark is the line that starts or ends a fence. It can stand in a quote or an item.
+var fenceMark = regexp.MustCompile("^([ \\t>]*)((?:(?:[-*+]|\\d+[.)])[ \\t]+)*)(`{3,}|~{3,})([^`]*)$")
+
+// pageReader reads a page line by line. What stands in a fence is there to be copied, so
+// it is read as a script, whatever language the fence names.
+type pageReader struct {
+	// fence is the mark that opened the fence, or empty outside of one.
+	fence string
+	// isQuoted: the fence stands in a quote, whose marks are no part of the script.
+	isQuoted bool
+	shell    shellReader
+}
+
+// read returns the next line of the page.
+func (r *pageReader) read(line string) pageLine {
+	mark := fenceMark.FindStringSubmatch(line)
+	switch {
+	case r.fence == "" && mark != nil:
+		*r = pageReader{fence: mark[3], isQuoted: strings.Contains(mark[1], ">"), shell: shellReader{rel: ".sh"}}
+		return pageLine{text: line}
+	case r.fence == "":
+		return pageLine{text: line}
+	case len(mark) > 4 && mark[2] == "" && strings.HasPrefix(mark[3], r.fence) && strings.TrimSpace(mark[4]) == "":
+		r.fence = ""
+		return pageLine{text: line}
+	}
+	if r.isQuoted {
+		line = strings.TrimLeft(line, " \t>")
+	}
+	return pageLine{text: line, isScript: true, parts: r.shell.readEachWay(line)}
+}
+
 // carriesOn reports whether line carries on the prose of previous: both are
 // comments, or both are document text, neither is empty, and no new block starts
 // between them. A comment above a command is neither.
-func carriesOn(rel, previous, line string) bool {
-	isComment := func(text string) bool { return strings.HasPrefix(strings.TrimSpace(text), "#") }
-	isDocument := hasExt(rel, ".md")
-	if isComment(previous) != isComment(line) || !isComment(line) && !isDocument {
+func carriesOn(previous, line pageLine) bool {
+	if previous.isScript != line.isScript || previous.isComment() != line.isComment() || !line.isComment() && line.isScript {
 		return false
 	}
 	content := func(text string) string {
-		if isDocument {
+		if !line.isScript {
 			return strings.TrimSpace(strings.TrimLeft(text, " \t>")) // a "#" is a heading here
 		}
 		return strings.TrimLeft(strings.TrimLeft(strings.TrimSpace(text), "#"), " \t>")
 	}
-	before, after := content(previous), content(line)
+	before, after := content(previous.text), content(line.text)
 	return before != "" && after != "" &&
 		!wholeBlock.MatchString(before) && !wholeBlock.MatchString(after) && !itemStart.MatchString(after)
 }
 
-// scanTextForPrivileged reads a documentation, shell or YAML file block by block.
+// scanTextForPrivileged reads a documentation, shell or YAML file block by block. A
+// command is a block by itself.
 func scanTextForPrivileged(root, rel string) ([]Finding, error) {
-	var lines []string
-	if err := scanLines(root, rel, func(_ int, _, line string) { lines = append(lines, line) }); err != nil {
+	var lines []pageLine
+	page, script := pageReader{}, shellReader{rel: rel}
+	if err := scanLines(root, rel, func(_ int, _, line string) {
+		if hasExt(rel, ".md") {
+			lines = append(lines, page.read(line))
+			return
+		}
+		lines = append(lines, pageLine{text: line, isScript: true, parts: script.readEachWay(line)})
+	}); err != nil {
 		return nil, err
 	}
 	var findings []Finding
 	for start := 0; start < len(lines); {
-		end := start + 1
-		for end < len(lines) && carriesOn(rel, lines[end-1], lines[end]) {
-			end++
+		if line := lines[start]; line.isScript && !line.isComment() {
+			if line.offers() {
+				findings = append(findings, privilegedFinding(rel, start+1))
+			}
+			start++
+			continue
 		}
-		for _, offer := range mentionsWithoutWarning(lines[start:end]) {
+		block := []string{lines[start].text}
+		for end := start + 1; end < len(lines) && carriesOn(lines[end-1], lines[end]); end++ {
+			block = append(block, lines[end].text)
+		}
+		for _, offer := range mentionsWithoutWarning(block) {
 			findings = append(findings, privilegedFinding(rel, start+offer+1))
 		}
-		start = end
+		start += len(block)
 	}
 	return findings, nil
 }

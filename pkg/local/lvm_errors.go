@@ -34,6 +34,10 @@ var (
 	errPercentTooLarge = errors.New("above 100")
 )
 
+// ErrDeviceHasSignatures reports a device that is not empty although blkid finds no type on it, such as one
+// with the signatures of two filesystems. What it holds has to be settled by hand: "wipefs --no-act" lists it.
+var ErrDeviceHasSignatures = errors.New("the device carries signatures that blkid gives no type for")
+
 // The values of LVMError.Op.
 const (
 	opList       = "listing logical volumes in"

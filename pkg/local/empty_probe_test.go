@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -56,7 +57,7 @@ func (f *fakeRunner) silenceProbes(device string, nth ...int) *fakeRunner {
 func (f *fakeRunner) probesOf(device string) int {
 	var n int
 	for _, line := range f.lines() {
-		if line == "blkid -o export "+device {
+		if line == "blkid -p -o export "+device {
 			n++
 		}
 	}
@@ -72,6 +73,19 @@ func luksVolume(active bool, nth ...int) *fakeRunner {
 		}).
 		withBlkid(map[string]string{dataDevice: fsTypeLUKS, dataMapping: "ext4"}).
 		silenceProbes(dataDevice, nth...)
+}
+
+// extAndJFS is what wipefs lists for a device with both signatures, where blkid is silent.
+const extAndJFS = "data  0x438   ext2 0b51a4a6-3f1c-4a1e-9a5e-6f4c2f0d1b11\ndata  0x8000  jfs  7d8f7a0e-52f7-4a0b-8a4e-2d3b8a0c6e55"
+
+// withSignatures makes wipefs list these for device, and nothing for any other.
+func (f *fakeRunner) withSignatures(device, listed string) *fakeRunner {
+	return f.on("wipefs", func(args []string, _ []byte) ([]byte, error) {
+		if args[len(args)-1] == device {
+			return []byte(listed), nil
+		}
+		return nil, nil
+	})
 }
 
 // assertTagKept fails when the header tag was written or removed.
@@ -217,6 +231,99 @@ func TestStatusOfAVolumeDeletedUnderneathIsNotFound(t *testing.T) {
 	}
 }
 
+// statusSteps are the lookups of Status that fail when the volume is detached after it was listed as active.
+var statusSteps = map[string]struct {
+	script func(*fakeRunner)
+	cause  func(error) bool
+}{
+	"device": {
+		script: func(r *fakeRunner) {
+			r.failMountTable(&mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist})
+		},
+		cause: func(err error) bool { return errors.Is(err, os.ErrNotExist) },
+	},
+	"signatures": {
+		script: func(r *fakeRunner) { r.fail("wipefs", 1, "No such file or directory") },
+		cause:  func(err error) bool { exit, ok := asExitError(err); return ok && exit.Name == "wipefs" },
+	},
+	"header": {
+		script: func(r *fakeRunner) {
+			r.withBlkid(map[string]string{dataDevice: fsTypeLUKS}).withOpenMappings("bs-vg0_data").withLUKSDumpFailure(dataDevice)
+		},
+		cause: func(err error) bool { return strings.Contains(err.Error(), "LUKS header") },
+	},
+	"tag": {
+		script: func(r *fakeRunner) { r.withBlkid(map[string]string{dataDevice: "ext4"}) },
+		cause:  func(err error) bool { var header *HeaderError; return errors.As(err, &header) },
+	},
+	"mounts": {
+		script: func(r *fakeRunner) {
+			r.withBlkid(map[string]string{dataDevice: fsTypeLUKS}).withOpenMappings("bs-vg0_data").
+				failMountTable(&mountinfo.DeviceError{Path: dataMapping, Err: os.ErrNotExist})
+		},
+		cause: func(err error) bool { return errors.Is(err, os.ErrNotExist) },
+	},
+}
+
+// TestStatusOfAVolumeThatMovesDuringTheCall: whichever lookup notices it, the answer is that of the volume as it is now.
+func TestStatusOfAVolumeThatMovesDuringTheCall(t *testing.T) {
+	volume := func(active bool) []lvFixture {
+		return []lvFixture{{Name: "data", SizeBytes: gib, Active: active, Tags: []string{encryptedTagFor(luksHeaderBytes)}}}
+	}
+	for step, tc := range statusSteps {
+		status := func(t *testing.T, then []lvFixture) (common.VolumeStatus, error) {
+			t.Helper()
+			runner := newFakeRunner().withLVsThen(volume(true), then)
+			tc.script(runner)
+			return newTestProvider(t, runner, withKey).Status(context.Background(), "data")
+		}
+		t.Run(step+"/inactive", func(t *testing.T) {
+			got, err := status(t, volume(false))
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			want := common.VolumeStatus{ID: "data", State: common.VolumeStateAvailable, SizeBytes: gib - luksHeaderBytes}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("Status = %+v, want %+v", got, want)
+			}
+		})
+		t.Run(step+"/deleted", func(t *testing.T) {
+			if _, err := status(t, nil); !errors.Is(err, common.ErrNotFound) {
+				t.Errorf("Status = %v, want ErrNotFound", err)
+			}
+		})
+		t.Run(step+"/still active", func(t *testing.T) {
+			if _, err := status(t, volume(true)); err == nil || errors.Is(err, common.ErrNotFound) || !tc.cause(err) {
+				t.Errorf("Status = %v, want the error of the lookup", err)
+			}
+		})
+	}
+}
+
+// TestStatusKeepsTheCauseWhenTheSecondListingFails: neither error tells the whole story alone.
+func TestStatusKeepsTheCauseWhenTheSecondListingFails(t *testing.T) {
+	for step, tc := range statusSteps {
+		t.Run(step, func(t *testing.T) {
+			listing := lvsJSON(lvFixture{Name: "data", SizeBytes: gib, Active: true, Tags: []string{encryptedTagFor(luksHeaderBytes)}})
+			errListing := errors.New("the volume group cannot be listed")
+			listed := false
+			runner := newFakeRunner().on("lvs", func([]string, []byte) ([]byte, error) {
+				if listed {
+					return nil, errListing
+				}
+				listed = true
+				return listing, nil
+			})
+			tc.script(runner)
+
+			_, err := newTestProvider(t, runner, withKey).Status(context.Background(), "data")
+			if err == nil || !errors.Is(err, errListing) || !tc.cause(err) {
+				t.Errorf("Status = %v, want the error of the lookup and that of the listing", err)
+			}
+		})
+	}
+}
+
 // TestAnEmptyDeviceStaysARawVolume: a device that is there and silent twice is raw, and a tag on it is wrong.
 func TestAnEmptyDeviceStaysARawVolume(t *testing.T) {
 	ctx := context.Background()
@@ -295,6 +402,148 @@ func TestSettledFSType(t *testing.T) {
 				t.Errorf("%d probes, want %d", n, tc.probes)
 			}
 		})
+	}
+}
+
+// TestTheProbeAsksWipefsOnlyAboutAnEmptyAnswer pins the commands: the low-level probe of blkid, which uses no
+// cached answer, and the listing that tells an empty device from one with conflicting signatures.
+func TestTheProbeAsksWipefsOnlyAboutAnEmptyAnswer(t *testing.T) {
+	const blkid, wipefs = "blkid -p -o export " + dataDevice, "wipefs --no-act --noheadings " + dataDevice
+	for name, tc := range map[string]struct {
+		runner *fakeRunner
+		want   []string
+	}{
+		"known":               {luksVolume(true), []string{blkid}},
+		"known by the second": {luksVolume(true, 1), []string{blkid, blkid}},
+		"empty":               {newFakeRunner(), []string{blkid, blkid, wipefs}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := newTestProvider(t, tc.runner).settledFSType(context.Background(), dataDevice); err != nil {
+				t.Fatalf("settledFSType: %v", err)
+			}
+			if got := tc.runner.lines(); !slices.Equal(got, tc.want) {
+				t.Errorf("commands = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAVolumeWithUnidentifiedContentIsNotRaw: taken for raw, an encrypted volume would lose its tag and be handed
+// out or restored as plaintext.
+func TestAVolumeWithUnidentifiedContentIsNotRaw(t *testing.T) {
+	ctx := context.Background()
+	calls := map[string]struct {
+		device string
+		call   func(*Provider) error
+	}{
+		"Attach":  {dataDevice, func(p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err }},
+		"Detach":  {dataDevice, func(p *Provider) error { return p.Detach(ctx, "data", "node-a") }},
+		"Resize":  {dataDevice, func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) }},
+		"restore": {snapDevice, func(p *Provider) error { _, err := p.Provision(ctx, restoreSpec); return err }},
+	}
+	hasExit := func(name string, code int) func(error) bool {
+		return func(err error) bool {
+			exit, ok := asExitError(err)
+			return ok && exit.Name == name && exit.Code == code
+		}
+	}
+	for name, tc := range map[string]struct {
+		script func(r *fakeRunner, device string)
+		cause  func(error) bool
+	}{
+		"signatures listed": {
+			script: func(r *fakeRunner, device string) { r.withSignatures(device, extAndJFS) },
+			cause:  func(err error) bool { return errors.Is(err, ErrDeviceHasSignatures) },
+		},
+		"blkid exits with 8": {
+			script: func(r *fakeRunner, _ string) { r.fail("blkid", 8, "") },
+			cause:  hasExit("blkid", 8),
+		},
+		"wipefs failed": {
+			script: func(r *fakeRunner, device string) {
+				r.fail("wipefs", 1, "wipefs: error: "+device+": probing initialization failed: Permission denied")
+			},
+			cause: hasExit("wipefs", 1),
+		},
+	} {
+		for method, c := range calls {
+			t.Run(method+"/"+name, func(t *testing.T) {
+				fixtures := []lvFixture{{
+					Name: "data", SizeBytes: gib, Active: true, Tags: []string{encryptedTagFor(luksHeaderBytes)},
+				}}
+				if c.device == snapDevice {
+					fixtures = snapshotFixtures()
+				}
+				runner := newFakeRunner().withLVs(fixtures...)
+				tc.script(runner, c.device)
+
+				err := c.call(newTestProvider(t, runner, withKey))
+				var failed *LVMError
+				if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != c.device || !tc.cause(err) {
+					t.Errorf("%s = %v, want an LVMError for %s with its cause", method, err, c.device)
+				}
+				assertTagKept(t, runner)
+				assertNothingCopied(t, runner)
+				runner.mustNotRun(t, "lvextend")
+				runner.mustNotRun(t, "lvcreate")
+			})
+		}
+	}
+}
+
+// errNoLookup is a mount table that fails before it looks at the device.
+var errNoLookup = errors.New("the mount table is not available")
+
+// TestAMissingDeviceIsNotRawWhenTheMountTableFails: a table that never looked at the device does not show that it is
+// there, and blkid is silent about a missing one.
+func TestAMissingDeviceIsNotRawWhenTheMountTableFails(t *testing.T) {
+	ctx := context.Background()
+	for method, tc := range map[string]struct {
+		device string
+		call   func(*Provider) error
+	}{
+		"Attach":  {dataDevice, func(p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err }},
+		"Detach":  {dataDevice, func(p *Provider) error { return p.Detach(ctx, "data", "node-a") }},
+		"Resize":  {dataDevice, func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) }},
+		"restore": {snapDevice, func(p *Provider) error { _, err := p.Provision(ctx, restoreSpec); return err }},
+	} {
+		t.Run(method, func(t *testing.T) {
+			fixtures := []lvFixture{{
+				Name: "data", SizeBytes: gib, Active: true, Tags: []string{encryptedTagFor(luksHeaderBytes)},
+			}}
+			if tc.device == snapDevice {
+				fixtures = snapshotFixtures()
+			}
+			runner := newFakeRunner().withLVs(fixtures...).failMountTable(errNoLookup).
+				fail("wipefs", 1, "wipefs: error: "+tc.device+": probing initialization failed: No such file or directory")
+
+			err := tc.call(newTestProvider(t, runner, withKey))
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != tc.device {
+				t.Errorf("%s = %v, want an LVMError for %s", method, err, tc.device)
+			}
+			assertTagKept(t, runner)
+			assertNothingCopied(t, runner)
+			runner.mustNotRun(t, "lvextend")
+			runner.mustNotRun(t, "lvcreate")
+		})
+	}
+}
+
+// TestMountRefusesAMappingWithUnidentifiedContent: the volume is a known container, and what is inside is not.
+func TestMountRefusesAMappingWithUnidentifiedContent(t *testing.T) {
+	runner := luksVolume(true).withOpenMappings("bs-vg0_data").
+		withBlkid(map[string]string{dataDevice: fsTypeLUKS}).
+		withSignatures(dataMapping, extAndJFS)
+	p := newTestProvider(t, runner, withKey)
+
+	err := p.Mount(context.Background(), "data", "/mnt/data", common.MountOptions{})
+	var failed *LVMError
+	if !errors.As(err, &failed) || failed.Ref != dataMapping || !errors.Is(err, ErrDeviceHasSignatures) {
+		t.Errorf("Mount = %v, want an LVMError for %s with ErrDeviceHasSignatures", err, dataMapping)
+	}
+	if calls := runner.mountCalls(); len(calls) != 0 {
+		t.Errorf("mounts = %+v, want none", calls)
 	}
 }
 
