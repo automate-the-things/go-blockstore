@@ -142,8 +142,9 @@ func (p *Provider) checkKeyFileOutsideOurVolumes(ctx context.Context, lvs []lvIn
 		for _, device := range []string{p.lvPath(name), p.cryptPath(name)} {
 			mounts, err := p.mountpointsFor(ctx, device)
 			if err != nil {
-				// A missing device has no mounts; any other error is an unreadable table.
-				if errors.Is(err, os.ErrNotExist) {
+				// Only a missing device has no mounts; an absent mount table wraps the same error.
+				var deviceErr *mountinfo.DeviceError
+				if errors.As(err, &deviceErr) && errors.Is(err, os.ErrNotExist) {
 					continue
 				}
 				return &KeyPathError{

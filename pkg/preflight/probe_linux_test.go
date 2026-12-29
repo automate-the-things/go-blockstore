@@ -1364,6 +1364,38 @@ func TestDRBDControlRemedyDoesNotSendAnOperatorAfterPrivileges(t *testing.T) {
 	}
 }
 
+// TestDRBDRemedyCoversAKernelWithoutGenericNetlink: a refused socket never gets the module's remedy.
+func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
+	notModule := append([]string{"modprobe"}, drbdRemedyModule...)
+	checkDRBDRemedies(t, map[string]drbdRemedyCase{
+		"the address family is missing": {unix.EAFNOSUPPORT, drbdRemedySocket, notModule},
+		"the protocol is missing":       {unix.EPROTONOSUPPORT, drbdRemedySocket, notModule},
+		"a wrapped errno of the socket": {os.NewSyscallError("socket", unix.EAFNOSUPPORT), drbdRemedySocket, notModule},
+	})
+}
+
+// TestASocketErrnoChangesOnlyTheDRBDRemedy: the errno picks the text for the family lookup alone.
+func TestASocketErrnoChangesOnlyTheDRBDRemedy(t *testing.T) {
+	for _, key := range []remedyKey{
+		{CapabilityDeviceMapper, CauseKernelUnsupported},
+		{CapabilityDRBDControl, CauseSyscallBlocked},
+	} {
+		remedy := (&CapabilityError{Capability: key.capability, Cause: key.cause, Err: unix.EAFNOSUPPORT}).Remedy()
+		if remedy != remedies[key] {
+			t.Errorf("%s/%s with a socket errno got another remedy:\n%s", key.capability, key.cause, remedy)
+		}
+	}
+}
+
+// TestTheSocketRemedyDoesNotRecommendPrivileged: the remedy a socket errno selects is in no table.
+func TestTheSocketRemedyDoesNotRecommendPrivileged(t *testing.T) {
+	for _, errno := range []error{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT} {
+		t.Run("drbd without generic netlink/"+errno.Error(), func(t *testing.T) {
+			checkPrivilegedAdvice(t, "the remedy", (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: errno}).Remedy())
+		})
+	}
+}
+
 // TestDRBDControlProbeWithInjectedSteps drives the probe and its cancellation.
 func TestDRBDControlProbeWithInjectedSteps(t *testing.T) {
 	t.Run("the family resolves", func(t *testing.T) {
