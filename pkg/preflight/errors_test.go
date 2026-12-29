@@ -185,11 +185,15 @@ func TestMountRemedyDoesNotOverstateTheWitness(t *testing.T) {
 	}
 }
 
-// TestDRBDRemedyCoversAKernelWithoutGenericNetlink: the errors the probe reports as an unsupported
-// kernel have two fixes, and each remedy gives only its own.
+// TestDRBDRemedyCoversAKernelWithoutGenericNetlink: an absent family and a refused socket are one
+// cause with different fixes, and each remedy gives only its own.
 func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
 	module := []string{"drbd kernel module is not loaded", "modprobe drbd"}
-	socket := []string{"offers no generic netlink to this process", "never reached the registry", "loading drbd will not fix"}
+	socket := []string{
+		"never reached the registry", "nothing is known about the drbd module", "loading drbd will not fix this",
+		"does not say which", "AF_NETLINK", "RestrictAddressFamilies=", "container runtime",
+		"kernel with networking and generic netlink",
+	}
 	for name, tc := range map[string]struct {
 		err       error
 		want, not []string
@@ -218,6 +222,20 @@ func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
 }
 
 // TestASocketErrnoChangesOnlyTheDRBDRemedy: the errno picks the text for the family lookup alone.
+// TestTheSocketRemedyNamesThePolicyBeforeTheKernel: a policy and a kernel refuse the socket with the
+// same errno, and the policy is the cheaper one to check.
+func TestTheSocketRemedyNamesThePolicyBeforeTheKernel(t *testing.T) {
+	remedy := genericNetlinkRemedy
+	policy := strings.Index(remedy, "RestrictAddressFamilies=")
+	kernel := strings.Index(remedy, "on a kernel with")
+	if policy < 0 || kernel < 0 || policy > kernel {
+		t.Errorf("the remedy does not name the policy first and the kernel second:\n%s", remedy)
+	}
+	if strings.Contains(remedy, "This kernel offers no") {
+		t.Errorf("the remedy blames the kernel, which the errno does not establish:\n%s", remedy)
+	}
+}
+
 func TestASocketErrnoChangesOnlyTheDRBDRemedy(t *testing.T) {
 	for _, key := range []remedyKey{
 		{CapabilityDeviceMapper, CauseKernelUnsupported},
