@@ -213,8 +213,9 @@ func WithMounter(m Mounter) Option {
 // mounted without mounting anything.
 //
 // A table that does not implement MountPropagationReader gives no mount IDs, and
-// a mounted XFS filesystem is then not grown: Resize returns an error, and so
-// does the Mount that pays a deferred grow, which stays owed.
+// a mounted XFS filesystem is then not grown: Resize returns an error. A writable
+// Mount of a volume that owes a grow, ext4 or XFS, returns an error too; the
+// volume stays mounted and the grow stays owed.
 func WithMountTable(m MountTable) Option {
 	return func(p *Provider) { p.mountTable = m; p.injected.mountTable = true }
 }
@@ -1107,22 +1108,56 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Check propagation now, when it is set; off unless configured (MountPropagationPolicy), and a refusal unwinds the mount.
-	if id, finding := p.verifyMountPropagation(ctx, dev, target); finding != nil {
+	id, finding := p.verifyMountPropagation(ctx, dev, target)
+	if finding != nil {
 		return p.unwindUnverifiedMount(ctx, dev, target, id, finding)
 	}
 
 	// Pay a deferred grow after mounting, where ext4 and XFS both grow online; see FSGrowPending.
 	// A read-only mount cannot be grown, so the grow stays owed to the next writable one.
 	if meta.FSGrowPending && !opts.ReadOnly {
-		if err := p.payDeferredGrow(ctx, &meta, target); err != nil {
+		if id == mountguard.UnknownID {
+			// Read before the grow: afterwards another mount may be at the target.
+			if id, err = p.identifyOwnMount(ctx, &meta, target); err != nil {
+				return err
+			}
+		}
+		if err := p.payDeferredGrow(ctx, &meta, target, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// payDeferredGrow grows the just-mounted filesystem and clears the debt; on error it unmounts on its own context and leaves the debt.
-func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, target string) error {
+// identifyOwnMount returns the ID of the mount just made at target. Without one no
+// rollback could tell it from another mount, so the error leaves it in place.
+func (p *Provider) identifyOwnMount(ctx context.Context, meta *resourceMeta, target string) (uint32, error) {
+	// On a context of its own, so the mount of a caller who gave up can still be removed.
+	lookupCtx, cancel := mountguard.UnwindContext(ctx)
+	defer cancel()
+
+	id, err := p.mountGuard().MountID(lookupCtx, p.fsDevice(meta), target)
+	if err != nil {
+		return mountguard.UnknownID, &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because its mount at %q could not be identified", meta.Name, target),
+			Err:    errors.Join(markTakenOver(err), mountguard.ErrMountUnidentified),
+		}
+	}
+	return id, nil
+}
+
+// markTakenOver adds ErrTargetTakenOver to a mount table's finding that the volume is not what is visible at the target.
+func markTakenOver(err error) error {
+	if errors.Is(err, mountinfo.ErrNotVisibleThere) || errors.Is(err, mountinfo.ErrNotMounted) {
+		return errors.Join(mountguard.ErrTargetTakenOver, err)
+	}
+	return err
+}
+
+// payDeferredGrow grows the just-mounted filesystem and clears the debt; on error it leaves the debt and unmounts only the mount with the given ID.
+func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, target string, id uint32) error {
 	grown, err := p.growFilesystemAt(ctx, meta, target)
 	if err == nil && grown {
 		meta.FSGrowPending = false
@@ -1139,28 +1174,11 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, mountguard.ErrMountReplaced) {
-		// unmountOwn goes by device and would detach the other mount of the volume.
-		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: mountguard.ErrTargetTakenOver})
-	}
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	if unmountErr := p.unmountOwn(cleanupCtx, p.fsDevice(meta), target); unmountErr != nil {
-		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: unmountErr})
+	// Unwind gets no finding, so that what it returns is the failure of the rollback alone.
+	if unwindErr := p.mountGuard().Unwind(ctx, p.fsDevice(meta), target, id, nil, p.mounter.Unmount); unwindErr != nil {
+		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: markTakenOver(unwindErr)})
 	}
 	return err
-}
-
-// unmountOwn unmounts target only while dev is what is visible there; umount(2) would detach another mount on top of it.
-func (p *Provider) unmountOwn(ctx context.Context, dev, target string) error {
-	visible, err := p.mountedAt(ctx, dev, target)
-	if err != nil {
-		return err
-	}
-	if !visible {
-		return mountguard.ErrTargetTakenOver
-	}
-	return p.mounter.Unmount(ctx, target)
 }
 
 // probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all; only blkid's nothing-found exit counts as empty.

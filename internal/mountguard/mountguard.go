@@ -65,7 +65,8 @@ var ErrTargetTakenOver = errors.New(
 	"the refused mount was left in place: the mount visible at the target is no longer the one this call made, and unmounting the path would detach that one instead")
 
 // ErrMountUnidentified reports a rollback that did not happen because the
-// identity of the refused mount was never read.
+// identity of the refused mount was never read. pkg/drbd also reports it for a
+// deferred grow it did not try, because it could not have rolled it back.
 //
 // Nothing read later can supply it: a mount that took the place of the refused
 // one looks the same. The mount may still be there, so an operator has to look.

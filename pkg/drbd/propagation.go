@@ -78,7 +78,7 @@ const (
 // a guard it never turns on.
 //
 // It also gives the ID that tells two mounts of one volume apart. Without it, a
-// mounted XFS filesystem is not grown.
+// mounted XFS filesystem is not grown, and Mount cannot pay a deferred grow.
 type MountPropagationReader = mountinfo.PropagationReader
 
 // mountGuard is this provider's policy over its mount table, built at each call site.
