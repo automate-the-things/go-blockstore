@@ -460,14 +460,22 @@ func (p *Provider) removeLV(ctx context.Context, name string) error {
 // not open; only the last comes with text on standard error. Other non-zero statuses are failures.
 const blkidNoSignature = 2
 
+// blkidAmbivalent is the exit status that blkid's manual page gives for conflicting signatures; the versions measured
+// exit with blkidNoSignature.
+const blkidAmbivalent = 8
+
 // probeFSType returns blkid's TYPE for a device, "" only for a silent blkidNoSignature, and an error otherwise.
 // "" does not show that the device is there, nor that it is empty; see settledFSType. The low-level probe (-p) reads
 // the device itself: without it, blkid can answer from its cache, and is silent about a device it may not read.
 func (p *Provider) probeFSType(ctx context.Context, device string) (string, error) {
 	out, err := p.runner.Run(ctx, nil, "blkid", "-p", "-o", "export", device)
 	if err != nil {
-		if exitErr, ok := asExitError(err); ok && exitErr.Code == blkidNoSignature && exitErr.Stderr == "" {
+		exitErr, ok := asExitError(err)
+		if ok && exitErr.Code == blkidNoSignature && exitErr.Stderr == "" {
 			return "", nil
+		}
+		if ok && exitErr.Code == blkidAmbivalent {
+			err = errors.Join(ErrDeviceHasSignatures, err)
 		}
 		return "", &LVMError{Op: opProbe, Ref: device, Err: err}
 	}

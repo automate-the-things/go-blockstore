@@ -603,6 +603,36 @@ func TestAVolumeWithUnidentifiedContentIsNotRaw(t *testing.T) {
 	}
 }
 
+// TestAnAmbivalentProbeMatchesErrDeviceHasSignatures: the manual page of blkid gives exit 8 for signatures that
+// conflict, with or without a text. No other failure of blkid says that.
+func TestAnAmbivalentProbeMatchesErrDeviceHasSignatures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		exit      ExitError
+		conflicts bool
+	}{
+		"ambivalent":             {ExitError{Name: "blkid", Code: 8}, true},
+		"ambivalent with a text": {ExitError{Name: "blkid", Code: 8, Stderr: "ambivalent result"}, true},
+		"usage error":            {ExitError{Name: "blkid", Code: 4}, false},
+		"could not open":         {ExitError{Name: "blkid", Code: blkidNoSignature, Stderr: "Permission denied"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().fail("blkid", tc.exit.Code, tc.exit.Stderr)
+
+			_, err := newTestProvider(t, runner).settledFSType(context.Background(), dataDevice)
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != dataDevice {
+				t.Fatalf("settledFSType = %v, want an LVMError for %s", err, dataDevice)
+			}
+			if got := errors.Is(err, ErrDeviceHasSignatures); got != tc.conflicts {
+				t.Errorf("%v matches ErrDeviceHasSignatures: %t, want %t", err, got, tc.conflicts)
+			}
+			if exit, ok := asExitError(err); !ok || exit.Code != tc.exit.Code || exit.Stderr != tc.exit.Stderr {
+				t.Errorf("%v does not keep the ExitError of blkid", err)
+			}
+		})
+	}
+}
+
 // errNoLookup is a mount table that fails before it looks at the device.
 var errNoLookup = errors.New("the mount table is not available")
 
