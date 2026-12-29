@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
@@ -386,6 +387,43 @@ func TestARefusedMountReportsAnUnreadableTableDuringUnwind(t *testing.T) {
 	}
 	if got := runner.unmountCalls(); len(got) != 0 {
 		t.Errorf("unmounted %v without knowing what was at the target", got)
+	}
+}
+
+// onceUnreadableTable fails its first propagation read only.
+type onceUnreadableTable struct {
+	*fakeRunner
+	err error
+}
+
+func (o *onceUnreadableTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	if err := o.err; err != nil {
+		o.err = nil
+		return 0, false, "", err
+	}
+	return o.fakeRunner.PropagationOf(ctx, device, target)
+}
+
+// TestAnUnidentifiedRefusedMountStaysUntilUnmount: nothing is unmounted without the mount's identity, and Unmount clears it.
+func TestAnUnidentifiedRefusedMountStaysUntilUnmount(t *testing.T) {
+	p, runner := mountable(t, requireShared)
+	runner.withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
+	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}
+	p.mountTable = &onceUnreadableTable{fakeRunner: runner, err: unreadable}
+
+	err := p.Mount(context.Background(), "data", "/mnt/data", common.MountOptions{})
+	if !errors.Is(err, unreadable) || !errors.Is(err, mountguard.ErrMountUnidentified) {
+		t.Fatalf("Mount = %v, want the failed read and ErrMountUnidentified", err)
+	}
+	if got := runner.unmountCalls(); len(got) != 0 {
+		t.Fatalf("unmounted %v without knowing whose mount it is", got)
+	}
+
+	if err := p.Unmount(context.Background(), "data", "/mnt/data"); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if got := runner.unmountCalls(); len(got) != 1 || got[0] != "/mnt/data" {
+		t.Errorf("unmounted %v, want the volume unmounted from its target", got)
 	}
 }
 
