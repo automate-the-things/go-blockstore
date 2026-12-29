@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -139,6 +140,29 @@ func TestProbeDeviceTellsAFailedOpenFromAnEmptyDevice(t *testing.T) {
 		t.Error("a device that could not be opened counts as empty")
 	}
 	assertFailedOpen(t, err)
+}
+
+// argvRunner keeps the last command and answers it with nothing.
+type argvRunner struct{ argv []string }
+
+func (r *argvRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.argv = append([]string{name}, args...)
+	return nil, nil
+}
+
+// TestHasSignaturesErasesNothing: wipefs is a program that erases, and --no-act is what makes it list.
+func TestHasSignaturesErasesNothing(t *testing.T) {
+	r := &argvRunner{}
+	signed, err := (&Provider{runner: r}).hasSignatures(context.Background(), devicePath(0))
+	if signed || err != nil {
+		t.Errorf("hasSignatures of a listing without a line = %v, %v, want false and no error", signed, err)
+	}
+	if want := []string{"wipefs", "--no-act", "--noheadings", devicePath(0)}; !slices.Equal(r.argv, want) {
+		t.Errorf("ran %q, want %q", r.argv, want)
+	}
+	if _, ok := allowedBinaries[binWipefs]; !ok {
+		t.Error("the production runner refuses wipefs")
+	}
 }
 
 // TestExecRunnerCommandThatCannotStart covers the other failure shape: not a
