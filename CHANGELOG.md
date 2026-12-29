@@ -5,13 +5,6 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Version headings are **unprefixed** (`0.3.1-alpha`), matching the `VERSION` file;
-the corresponding git tag carries the `v` (`v0.3.1-alpha`). That split is the
-portfolio convention, not an oversight — `conventions/release-versioning.md` §2.
-
-Pre-1.0, **MINOR is where breakage lives**: an added API and a breaking change
-both bump MINOR, and PATCH is reserved for fixes that move no API.
-
 ## [Unreleased]
 
 ## [0.6.0-alpha] - 2026-12-06
@@ -180,7 +173,7 @@ and open what go-luks2 writes. `v0.2.0-alpha` also rides out the transient
   side of the request `pkg/local` has always put its header on; the two
   backends now agree.
 
-- **`key-material-custody`, the fifth whole-tree guard (#37, closing the #29
+- **`key-material-custody`, the fourth whole-tree guard (#37, closing the #29
   umbrella).** The key-material custody model — a LUKS passphrase lives in a
   go-enclave `MemoryEnclave`, becomes a `[]byte` only inside
   `internal/luks.(*Manager).withKey` for one `Backend` call, and never crosses
@@ -218,7 +211,7 @@ and open what go-luks2 writes. `v0.2.0-alpha` also rides out the transient
   cannot be discovered after a mount has already happened.
 
 - **`pkg/drbd.Provider.Posture()`**, which the package had no equivalent of. It
-  names every guard this provider knows about — the four startup capability
+  names every guard this provider knows about — the five startup capability
   checks, mount propagation, peer authentication and the delete-time wipe —
   reporting each as `checked` or `NOT CHECKED` with the setting that changes it.
   An off-by-default guard with no way to see that it is off is a guard that is
@@ -267,9 +260,7 @@ and open what go-luks2 writes. `v0.2.0-alpha` also rides out the transient
   mapping-ownership check is gone too, replaced by `stat(2)` and a sysfs read of
   `/sys/dev/block/<major>:<minor>/slaves`; the integration suite attaches its
   loop device with the loop ioctls instead of forking `losetup`. **A host
-  running this provider no longer needs `cryptsetup` installed.** Owner ruling
-  2026-08-29: everything is done in pure Go unless there is absolutely no other
-  way.
+  running this provider no longer needs `cryptsetup` installed.**
 
   The container layout is unchanged and was re-measured rather than assumed: the
   pinned FIPS parameters (PBKDF2-SHA-512, AES-256-XTS, 512-bit key, 512-byte
