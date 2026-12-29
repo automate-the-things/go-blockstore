@@ -33,6 +33,7 @@ import (
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // The system tooling this provider execs, beyond the LVM binaries in lvm.go.
@@ -1130,7 +1131,16 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	// Without an established type there is no telling which tool grows it, so it stays owed too.
 	if meta.FSGrowPending && !opts.ReadOnly && onDisk != "" {
 		if id == mountguard.UnknownID {
-			// Read before the grow: afterwards another mount may be at the target.
+			// A later read can give the ID of another mount, one that never passed the check.
+			if p.mountGuard().Policy == mountguard.Shared {
+				return p.unwindUnverifiedMount(ctx, dev, target, mountguard.UnknownID, &preflight.CapabilityError{
+					Capability: preflight.CapabilityMountPropagation,
+					Cause:      preflight.CauseIndeterminate,
+					Probe:      "identifying the mount of " + dev + " at " + target + " that passed the propagation check, to grow its filesystem and no other mount's",
+					Err:        mountguard.ErrNoMountID,
+				})
+			}
+			// Nothing was checked, so no ID was read yet. Read it before the grow: afterwards another mount may be at the target.
 			if id, finding = p.identifyOwnMount(ctx, &meta, target); finding != nil {
 				return finding
 			}
@@ -1144,6 +1154,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 // identifyOwnMount returns the ID of the mount just made at target. Without one no
 // rollback could tell it from another mount, so the error leaves it in place.
+// Only for a mount whose propagation is not checked: a check that ran read the mount
+// it passed, and an ID read after it can be another mount's.
 func (p *Provider) identifyOwnMount(ctx context.Context, meta *resourceMeta, target string) (uint32, error) {
 	// On a context of its own, so the mount of a caller who gave up can still be removed.
 	lookupCtx, cancel := mountguard.UnwindContext(ctx)
