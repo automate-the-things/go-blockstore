@@ -4109,8 +4109,12 @@ func TestMountCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 			if replaced && !errors.Is(err, mountguard.ErrTargetTakenOver) {
 				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
 			}
-			if tc.plain && !errors.Is(err, mountguard.ErrMountUnidentified) {
-				t.Errorf("Mount = %v, want it to say that the mount could not be identified", err)
+			if tc.plain {
+				// Refused before the mount, so no mount was left in place.
+				if errors.Is(err, mountguard.ErrMountUnidentified) {
+					t.Errorf("Mount = %v, which says that a mount was left in place", err)
+				}
+				assertNoMount(t, m)
 			}
 			assertNoUnmount(t, m)
 		})
@@ -4205,13 +4209,21 @@ func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
 
 // TestMountDoesNotGrowAMountItCannotIdentify: a rollback could not tell the mount from
 // another one, so the grow is not tried and the mount stays.
+// noIDTable can report propagation and answers without a mount ID.
+type noIDTable struct{ *fakeRunner }
+
+func (n noIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	_, shared, spelling, err := n.fakeRunner.PropagationOf(ctx, device, target)
+	return mountguard.UnknownID, shared, spelling, err
+}
+
 func TestMountDoesNotGrowAMountItCannotIdentify(t *testing.T) {
 	for _, fsType := range []string{"ext4", "xfs"} {
 		for name, tc := range map[string]struct {
 			table func(r *fakeRunner) MountTable
 			cause error
 		}{
-			"a table without IDs": {func(r *fakeRunner) MountTable { return plainMountTable{r} }, mountguard.ErrNoMountID},
+			"a table that answers without an ID": {func(r *fakeRunner) MountTable { return noIDTable{r} }, mountguard.ErrNoMountID},
 			"a failed read": {func(r *fakeRunner) MountTable {
 				return &onceUnreadableTable{fakeRunner: r, err: errGrowTableUnreadable}
 			}, errGrowTableUnreadable},
@@ -4233,6 +4245,85 @@ func TestMountDoesNotGrowAMountItCannotIdentify(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMountRefusesAGrowItCanNeverIdentify: a table without IDs is known before the mount,
+// so the refusal comes before the format and the mount.
+func TestMountRefusesAGrowItCanNeverIdentify(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fsType string
+		blank  bool
+	}{
+		"ext4":              {fsType: "ext4"},
+		"xfs":               {fsType: "xfs"},
+		"nothing on it yet": {fsType: "xfs", blank: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := growOwedProvider(t, tc.fsType, false, func(*Provider, *fakeRunner) {})
+			p.mountTable = plainMountTable{r}
+			if tc.blank {
+				r.on(binBlkid, "-p", "-o", "export", devicePath(0)).fails(blkidNoSig, "")
+				r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+			}
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			var refused *VolumeError
+			if !errors.As(err, &refused) || refused.Op != opGrow || !errors.Is(err, mountguard.ErrNoMountID) {
+				t.Fatalf("Mount = %v, want a *VolumeError of the grow with ErrNoMountID", err)
+			}
+			if errors.Is(err, mountguard.ErrMountUnidentified) {
+				t.Errorf("Mount = %v, which says that a mount was left in place", err)
+			}
+			for _, want := range []string{"nothing was mounted", "read-only mount still works"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Mount = %v, want it to say %q", err, want)
+				}
+			}
+			r.assertNotRan(t, "mkfs")
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoMount(t, m)
+			assertNoUnmount(t, m)
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although nothing grew")
+			}
+		})
+	}
+}
+
+// TestATableWithoutIDsStillMountsWhatNeedsNoGrow: only the grow needs the mount's ID.
+func TestATableWithoutIDsStillMountsWhatNeedsNoGrow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		owed bool
+		opts common.MountOptions
+	}{
+		"read-only with a grow owed": {owed: true, opts: common.MountOptions{ReadOnly: true}},
+		"writable with nothing owed": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			if tc.owed {
+				oweGrow(t, p)
+			}
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "ext4")
+			m.OnMount(func() { r.scriptMounts(devicePath(0), testMountPoint) })
+			p.mountTable = plainMountTable{r}
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, tc.opts); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			if got := m.MountCalls(); len(got) != 1 {
+				t.Errorf("mount calls = %+v, want exactly one", got)
+			}
+			assertNoUnmount(t, m)
+			if got := growIsOwed(t, p); got != tc.owed {
+				t.Errorf("grow owed = %v, want %v", got, tc.owed)
+			}
+		})
 	}
 }
 

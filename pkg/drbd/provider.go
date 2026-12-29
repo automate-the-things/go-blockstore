@@ -214,8 +214,8 @@ func WithMounter(m Mounter) Option {
 //
 // A table that does not implement MountPropagationReader gives no mount IDs, and
 // a mounted XFS filesystem is then not grown: Resize returns an error. A writable
-// Mount of a volume that owes a grow, ext4 or XFS, returns an error too; the
-// volume stays mounted and the grow stays owed.
+// Mount of a volume that owes a grow, ext4 or XFS, returns an error before it
+// mounts anything, and the grow stays owed. A read-only Mount works.
 func WithMountTable(m MountTable) Option {
 	return func(p *Provider) { p.mountTable = m; p.injected.mountTable = true }
 }
@@ -1090,6 +1090,16 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 			return &DeviceError{Op: opCheckTarget, Target: target, Err: targetErr}
 		}
 		return &common.ArgumentError{Name: "mount target", Reason: fmt.Sprintf("mount target %q", target), Err: targetErr}
+	}
+
+	// A table without mount IDs can never identify the mount for the grow below, so refuse before the format.
+	if meta.FSGrowPending && !opts.ReadOnly && !p.mountGuard().CanReport() {
+		return &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q owes a filesystem grow, for which its mount could not be identified: nothing was mounted at %q, and a read-only mount still works", meta.Name, target),
+			Err:    mountguard.ErrNoMountID,
+		}
 	}
 
 	dev := p.fsDevice(&meta)
