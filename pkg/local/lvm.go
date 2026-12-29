@@ -460,14 +460,22 @@ func (p *Provider) removeLV(ctx context.Context, name string) error {
 // not open; only the last comes with text on standard error. Other non-zero statuses are failures.
 const blkidNoSignature = 2
 
+// blkidAmbivalent is the exit status that blkid's manual page gives for conflicting signatures; the versions measured
+// exit with blkidNoSignature.
+const blkidAmbivalent = 8
+
 // probeFSType returns blkid's TYPE for a device, "" only for a silent blkidNoSignature, and an error otherwise.
 // "" does not show that the device is there, nor that it is empty; see settledFSType. The low-level probe (-p) reads
 // the device itself: without it, blkid can answer from its cache, and is silent about a device it may not read.
 func (p *Provider) probeFSType(ctx context.Context, device string) (string, error) {
 	out, err := p.runner.Run(ctx, nil, "blkid", "-p", "-o", "export", device)
 	if err != nil {
-		if exitErr, ok := asExitError(err); ok && exitErr.Code == blkidNoSignature && exitErr.Stderr == "" {
+		exitErr, ok := asExitError(err)
+		if ok && exitErr.Code == blkidNoSignature && exitErr.Stderr == "" {
 			return "", nil
+		}
+		if ok && exitErr.Code == blkidAmbivalent {
+			err = errors.Join(ErrDeviceHasSignatures, err)
 		}
 		return "", &LVMError{Op: opProbe, Ref: device, Err: err}
 	}
@@ -502,10 +510,10 @@ func (p *Provider) requireNoSignature(ctx context.Context, device string) error 
 	return nil
 }
 
-// requireDevice reports a device that the mount table finds missing or unusable, for settledFSType, and a lookup that
-// was canceled or ran out of time. Any other failure of the table is left out, although it does not show that the device
-// is there: requireNoSignature shows that, because wipefs fails on a missing device, and it runs before settledFSType
-// answers that a device is empty.
+// requireDevice reports a path that the mount table finds missing or no usable device, such as a regular file, for
+// settledFSType, and a lookup that was canceled or ran out of time. Any other failure of the table is left out, although
+// it does not show that the device is there. For a device that blkid is silent about, requireNoSignature shows that,
+// because wipefs fails on a missing one; a type that blkid names is then taken as it is, also from a regular file.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
 	_, err := p.mountpointsFor(ctx, device)
 	if isUnidentified(err, device) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -514,24 +522,21 @@ func (p *Provider) requireDevice(ctx context.Context, device string) error {
 	return nil
 }
 
-// settledFSType is probeFSType for a caller that acts on "": that answer counts only when a probe after the device
-// was identified gives it too, and nothing is listed on the device. A node that was late for the first probe is read
-// by the second.
+// settledFSType is probeFSType for a caller that acts on the answer. Each answer counts only when requireDevice passes
+// after it: blkid is silent about a missing device, and it names the type of an image in a regular file. "" also needs
+// a second probe that gives it, for a node that was late for the first, and nothing listed on the device.
 func (p *Provider) settledFSType(ctx context.Context, device string) (string, error) {
-	fsType, err := p.probeFSType(ctx, device)
-	if err != nil || fsType != "" {
-		return fsType, err
-	}
-	if deviceErr := p.requireDevice(ctx, device); deviceErr != nil {
-		return "", deviceErr
-	}
-	fsType, err = p.probeFSType(ctx, device)
-	if err != nil || fsType != "" {
-		return fsType, err
-	}
-	// The node can go away again before the second probe.
-	if deviceErr := p.requireDevice(ctx, device); deviceErr != nil {
-		return "", deviceErr
+	for range 2 {
+		fsType, err := p.probeFSType(ctx, device)
+		if err != nil {
+			return "", err
+		}
+		if deviceErr := p.requireDevice(ctx, device); deviceErr != nil {
+			return "", deviceErr
+		}
+		if fsType != "" {
+			return fsType, nil
+		}
 	}
 	return "", p.requireNoSignature(ctx, device)
 }
