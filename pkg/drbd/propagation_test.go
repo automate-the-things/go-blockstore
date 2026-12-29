@@ -269,6 +269,120 @@ func TestAnUnidentifiedRefusedMountStaysUntilUnmount(t *testing.T) {
 	}
 }
 
+// lateIDTable gives no ID on its first propagation read. By the next read another
+// mount of the same device has the target, and the ID is that mount's.
+type lateIDTable struct {
+	*fakeRunner
+	answered bool
+}
+
+func (l *lateIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	id, shared, spelling, err := l.fakeRunner.PropagationOf(ctx, device, target)
+	if l.answered || err != nil {
+		return id, shared, spelling, err
+	}
+	l.answered = true
+	l.restack(device, target)
+	return mountguard.UnknownID, shared, spelling, nil
+}
+
+// TestMountGrowsOnlyOnTheIDOfThePropagationCheck: an ID read after the check can be that of
+// a mount that never passed it, so with propagation required the grow is refused.
+func TestMountGrowsOnlyOnTheIDOfThePropagationCheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		unchecked bool   // propagation is not required
+		lateID    bool   // the first read gives no ID, the next one another mount's
+		noDebt    bool   // the volume owes no grow
+		readOnly  bool   // the mount is read-only
+		found     string // what blkid finds instead of the recorded filesystem
+		refused   bool
+		grows     bool
+	}{
+		"the check gave no ID":                      {lateID: true, refused: true},
+		"the check gave the ID":                     {grows: true},
+		"propagation is not checked":                {unchecked: true, grows: true},
+		"the check gave no ID, no grow owed":        {lateID: true, noDebt: true},
+		"the check gave no ID, read-only":           {lateID: true, readOnly: true},
+		"the check gave no ID, type not recognized": {lateID: true, found: "btrfs"},
+	} {
+		for _, fsType := range []string{"ext4", "xfs"} {
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, r, m := growOwedProvider(t, fsType, false, func(*Provider, *fakeRunner) {})
+				r.withPropagation(testMountPoint, "shared:214")
+				if !tc.unchecked {
+					p.cfg.MountPropagation = MountPropagationShared
+				}
+				if tc.lateID {
+					p.mountTable = &lateIDTable{fakeRunner: r}
+				}
+				if tc.noDebt {
+					clearGrow(t, p)
+				}
+				if tc.found != "" {
+					r.blkidReports(devicePath(0), tc.found)
+				}
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: tc.readOnly})
+				if tc.refused {
+					assertGrowRefusedWithoutID(t, err)
+				} else if err != nil {
+					t.Fatalf("Mount = %v, want nil", err)
+				}
+
+				if tc.grows {
+					r.assertRan(t, map[string]string{
+						"ext4": "resize2fs " + devicePath(0),
+						"xfs":  "xfs_growfs " + testMountPoint,
+					}[fsType])
+				} else {
+					r.assertNotRan(t, "resize2fs")
+					r.assertNotRan(t, "xfs_growfs")
+				}
+				assertNoUnmount(t, m)
+				if got, want := growIsOwed(t, p), !tc.grows && !tc.noDebt; got != want {
+					t.Errorf("the grow is owed after Mount: %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// clearGrow records that the test volume owes no grow.
+func clearGrow(t *testing.T, p *Provider) {
+	t.Helper()
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	meta.FSGrowPending = false
+	if err := p.writeMeta(&meta); err != nil {
+		t.Fatalf("writeMeta: %v", err)
+	}
+}
+
+// assertGrowRefusedWithoutID checks the refusal of a grow whose propagation check gave no mount ID.
+func assertGrowRefusedWithoutID(t *testing.T, err error) {
+	t.Helper()
+	var capErr *preflight.CapabilityError
+	if !errors.As(err, &capErr) {
+		t.Fatalf("Mount = %v, want a preflight.CapabilityError", err)
+	}
+	if capErr.Capability != preflight.CapabilityMountPropagation || capErr.Cause != preflight.CauseIndeterminate {
+		t.Errorf("Capability, Cause = %q, %q, want %q, %q", capErr.Capability, capErr.Cause,
+			preflight.CapabilityMountPropagation, preflight.CauseIndeterminate)
+	}
+	for _, want := range []string{devicePath(0), testMountPoint} {
+		if !strings.Contains(capErr.Probe, want) {
+			t.Errorf("Probe = %q, want it to name %q", capErr.Probe, want)
+		}
+	}
+	for _, want := range []error{mountguard.ErrNoMountID, mountguard.ErrMountUnidentified} {
+		if !errors.Is(err, want) {
+			t.Errorf("Mount = %v, want it to report %v", err, want)
+		}
+	}
+}
+
 // TestUnwindRunsOnItsOwnContext: the rollback works with ctx already dead.
 func TestUnwindRunsOnItsOwnContext(t *testing.T) {
 	p, r, m := newTestProviderWith(t, requirePropagation)

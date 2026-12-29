@@ -16,6 +16,7 @@ package guards
 import (
 	"errors"
 	"fmt"
+	"go/build"
 	"go/token"
 	"go/types"
 	"reflect"
@@ -775,6 +776,181 @@ func TestSkipGuardsReadsADotImport(t *testing.T) {
 				if want := "gates a test on a flag"; !strings.Contains(finding.Message, want) {
 					t.Errorf("the message does not say %q: %s", want, finding.Message)
 				}
+			}
+		})
+	}
+}
+
+// TestSkipGuardsReadsTheStandardLibrary: an ordinary method of a concrete type of the
+// standard library is no skip, however the value gets there.
+func TestSkipGuardsReadsTheStandardLibrary(t *testing.T) {
+	const (
+		read    = "package p\n\nimport \"encoding/xml\"\n\n"
+		dot     = "package p\n\nimport . \"encoding/xml\"\n\n"
+		both    = "package p\n\nimport (\n\t\"encoding/xml\"\n\t\"testing\"\n)\n\nvar _ *testing.T\n\n"
+		unread  = "package p\n\nimport (\n\t\"encoding/xml\"\n\n\t\"example.com/other\"\n)\n\nvar _ other.T\n\n"
+		isSkip  = "makes this test report SUCCESS"
+		unknown = "cannot tell what the receiver is"
+	)
+	for name, tc := range map[string]struct{ source, types, message string }{
+		"a parameter":                  {read + "func next(d *xml.Decoder) error { return d.Skip() }\n", "", ""},
+		"a value":                      {read + "func next(d xml.Decoder) error { return d.Skip() }\n", "", ""},
+		"a pointer that is followed":   {read + "func next(d *xml.Decoder) error { return (*d).Skip() }\n", "", ""},
+		"a variable":                   {read + "var d = xml.NewDecoder(nil)\n\nfunc next() error { return d.Skip() }\n", "", ""},
+		"a local variable":             {read + "func next() error {\n\td := xml.NewDecoder(nil)\n\treturn d.Skip()\n}\n", "", ""},
+		"a field":                      {read + "type reader struct{ d *xml.Decoder }\n\nfunc (r reader) next() error { return r.d.Skip() }\n", "", ""},
+		"a field in another file":      {"package p\n\nfunc next(r reader) error { return r.d.Skip() }\n", read + "type reader struct{ d *xml.Decoder }\n", ""},
+		"a result":                     {strings.Replace(read, "\"enc", "\"io\"\nimport \"enc", 1) + "func next(r io.Reader) error { return xml.NewDecoder(r).Skip() }\n", "", ""},
+		"a method value":               {read + "func next(d *xml.Decoder) func() error { return d.Skip }\n", "", ""},
+		"a method expression":          {read + "var next = (*xml.Decoder).Skip\n", "", ""},
+		"an embedded pointer":          {read + "type reader struct{ *xml.Decoder }\n\nfunc next(r reader) error { return r.Skip() }\n", "", ""},
+		"an embedded value":            {read + "type reader struct{ xml.Decoder }\n\nfunc next(r *reader) error { return r.Skip() }\n", "", ""},
+		"two types deep":               {read + "type base struct{ *xml.Decoder }\n\ntype reader struct{ *base }\n\nfunc next(r reader) error { return r.Skip() }\n", "", ""},
+		"an unread type beside it":     {unread + "type reader struct {\n\t*xml.Decoder\n\tother.T\n}\n\nfunc next(r reader) error { return r.Skip() }\n", "", ""},
+		"an alias":                     {read + "type reader = xml.Decoder\n\nfunc next(r *reader) error { return r.Skip() }\n", "", ""},
+		"an alias in another file":     {"package p\n\nfunc next(r reader) error { return r.Skip() }\n", read + "type reader = *xml.Decoder\n", ""},
+		"another import name":          {"package p\n\nimport enc \"encoding/xml\"\n\nfunc next(d *enc.Decoder) error { return d.Skip() }\n", "", ""},
+		"a dot import":                 {dot + "func next(d *Decoder) error { return d.Skip() }\n", "", ""},
+		"a generic type":               {read + "type box[V any] struct{ value V }\n\nfunc next(b box[*xml.Decoder]) error { return b.value.Skip() }\n", "", ""},
+		"a type assertion":             {"package p\n\nimport (\n\t\"encoding/xml\"\n\t\"sync\"\n)\n\nvar pool sync.Pool\n\nfunc next() error { return pool.Get().(*xml.Decoder).Skip() }\n", "", ""},
+		"one build with an own type":   {"package p\n\nfunc next(r reader) { r.Skip() }\n", "//go:build !x\n\n" + read + "type reader = *xml.Decoder\n", unknown},
+		"a file that nothing compiles": {"//go:build linux && windows\n\n" + read + "func next(d *xml.Decoder) error { return d.Skip() }\n", "", ""},
+
+		"a handle in a field":             {both + "type suite struct {\n\t*xml.Encoder\n\ttesting.TB\n}\n\nfunc next(s suite) { s.Skip() }\n", "", isSkip},
+		"a handle nearer than a decoder":  {both + "type base struct{ *xml.Decoder }\n\ntype suite struct {\n\ttesting.TB\n\tbase\n}\n\nfunc next(s suite) { s.Skip() }\n", "", isSkip},
+		"an unread type that is nearer":   {unread + "type base struct{ *xml.Decoder }\n\ntype suite struct {\n\tother.T\n\tbase\n}\n\nfunc next(s suite) { s.Skip() }\n", "", unknown},
+		"an unread type, renamed":         {unread + "type handle other.T\n\ntype base struct{ *xml.Decoder }\n\ntype suite struct {\n\thandle\n\tbase\n}\n\nfunc next(s suite) { s.Skip() }\n", "", unknown},
+		"an unread interface, nearer":     {unread + "type handle interface{ other.T }\n\ntype base struct{ *xml.Decoder }\n\ntype suite struct {\n\thandle\n\tbase\n}\n\nfunc next(s suite) { s.Skip() }\n", "", unknown},
+		"an unread type inside another":   {unread + "type handle struct{ *other.T }\n\ntype low struct{ *xml.Decoder }\n\ntype base struct{ low }\n\ntype suite struct {\n\thandle\n\tbase\n}\n\nfunc next(s suite) { s.Skip() }\n", "", unknown},
+		"a field that can be another's":   {unread + "type low struct{ Decoder *xml.Decoder }\n\ntype base struct{ low }\n\ntype suite struct {\n\tother.T\n\tbase\n}\n\nfunc next(s suite) { s.Decoder.Skip() }\n", "", unknown},
+		"a dot import of testing":         {"package p\n\nimport . \"testing\"\n\nfunc next(d *T) { d.Skip() }\n", "", isSkip},
+		"a dot import that is not read":   {"package p\n\nimport . \"example.com/encoding/xml\"\n\nfunc next(d *Decoder) { d.Skip() }\n", "", unknown},
+		"a module with a similar path":    {"package p\n\nimport \"example.com/encoding/xml\"\n\nfunc next(d *xml.Decoder) { d.Skip() }\n", "", unknown},
+		"another package under the name":  {"package p\n\nimport xml \"example.com/x\"\n\nfunc next(d *xml.Decoder) { d.Skip() }\n", "", unknown},
+		"a package that Go does not have": {"package p\n\nimport \"encoding/none\"\n\nfunc next(d *none.Decoder) { d.Skip() }\n", "", unknown},
+		"a parameter under the name":      {both + "type holder struct{ Decoder testing.TB }\n\nvar _ xml.Decoder\n\nfunc next(xml holder) { xml.Decoder.Skip() }\n", "", isSkip},
+		"a variable under the name":       {unread + "func next() {\n\txml := other.New()\n\txml.NewDecoder(nil).Skip()\n}\n", "", unknown},
+		"a file with the name":            {"package p\n\nfunc next() { xml.NewDecoder(nil).Skip() }\n", "package p\n\nimport \"example.com/other\"\n\nvar xml = other.New()\n", unknown},
+	} {
+		for _, file := range []string{"use.go", "use_test.go"} {
+			t.Run(name+" in "+file, func(t *testing.T) {
+				files := map[string]string{file: tc.source}
+				if tc.types != "" {
+					files["a.go"] = tc.types
+				}
+				if name == "one build with an own type" {
+					files["b.go"] = "//go:build x\n\npackage p\n\nimport \"example.com/other\"\n\ntype reader = other.T\n"
+				}
+				result, err := SkipGuards().Scan(newTree(t, files))
+				if err != nil {
+					t.Fatalf("Scan: %v", err)
+				}
+				if tc.message == "" {
+					if len(result.Findings) > 0 {
+						t.Errorf("findings = %v, want none", result.Findings)
+					}
+					return
+				}
+				if len(result.Findings) != 1 || !strings.Contains(result.Findings[0].Message, tc.message) {
+					t.Errorf("findings = %v, want one that says %q", result.Findings, tc.message)
+				}
+			})
+		}
+	}
+}
+
+// TestSkipGuardsKeepsATreePackageOpen: a package of the tree has a path that ends like
+// one of the standard library, and its type is a testing handle.
+func TestSkipGuardsKeepsATreePackageOpen(t *testing.T) {
+	result, err := SkipGuards().Scan(newTree(t, map[string]string{
+		"go.mod":              "module example.com/tree\n",
+		"encoding/xml/xml.go": "package xml\n\nimport \"testing\"\n\ntype Decoder struct{ *testing.T }\n",
+		"use.go":              "package p\n\nimport \"example.com/tree/encoding/xml\"\n\nfunc next(d *xml.Decoder) { d.Skip() }\n",
+	}))
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if got, want := locations(result.Findings), []string{"use.go:5"}; !slices.Equal(got, want) {
+		t.Errorf("findings = %v, want %v", got, want)
+	}
+}
+
+// TestSkipGuardsJudgesTheDeclaration reads a standard library of its own, because the real
+// one has no type that holds a testing handle.
+func TestSkipGuardsJudgesTheDeclaration(t *testing.T) {
+	const source = `package box
+
+import (
+	"far"
+	"testing"
+)
+
+type Own struct{}
+
+func (Own) Skip(...any) {}
+
+type Outer struct{ Own }
+
+type Handle struct{ *testing.T }
+
+type Held struct{ testing.TB }
+
+type Skipper interface{ Skip(...any) }
+
+type Keeper struct{ Skipper }
+
+type Field struct{ Skip func(...any) }
+
+type Near struct {
+	far.Handle
+	Outer
+}
+
+type Far = far.Handle
+
+func Skip(...any) {}
+`
+	library := newTree(t, map[string]string{
+		"src/box/box.go":         source,
+		"src/box/box_test.go":    "package box\n\nfunc (Handle) Skip(...any) {}\n",
+		"src/far/far.go":         "package far\n\nimport \"testing\"\n\ntype Handle struct{ testing.TB }\n",
+		"src/broken/broken.go":   "package broken\n\ntype Own struct{}\n\nfunc (Own) Skip() {}\n\nfunc {\n",
+		"src/empty/empty.txt":    "no Go file\n",
+		"src/testing/testing.go": "package testing\n\ntype T struct{}\n\nfunc (*T) Skip(...any) {}\n",
+		"src/testing/own/own.go": "package own\n\ntype Own struct{}\n\nfunc (Own) Skip(...any) {}\n",
+	})
+	goroot := build.Default.GOROOT
+	t.Cleanup(func() { build.Default.GOROOT = goroot })
+
+	for name, tc := range map[string]struct {
+		root, imported, call string
+		isClean              bool
+	}{
+		"a method of its own":              {library, "box", "new(box.Own).Skip()", true},
+		"a method of a concrete type":      {library, "box", "box.Outer{}.Skip()", true},
+		"a package below testing":          {library, "testing/own", "own.Own{}.Skip()", true},
+		"a testing handle":                 {library, "box", "box.Handle{}.Skip()", false},
+		"testing.TB":                       {library, "box", "box.Held{}.Skip()", false},
+		"an interface":                     {library, "box", "box.Skipper(nil).Skip()", false},
+		"an interface in a struct":         {library, "box", "box.Keeper{}.Skip()", false},
+		"a field":                          {library, "box", "box.Field{}.Skip()", false},
+		"a function":                       {library, "box", "box.Skip()", false},
+		"an unread type that is nearer":    {library, "box", "box.Near{}.Skip()", false},
+		"a type of a package that it uses": {library, "box", "box.Far{}.Skip()", false},
+		"a package that does not parse":    {library, "broken", "broken.Own{}.Skip()", false},
+		"a directory without a Go file":    {library, "empty", "empty.Own{}.Skip()", false},
+		"no source of Go":                  {"", "box", "box.Own{}.Skip()", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			build.Default.GOROOT = tc.root
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{
+				"use.go": "package p\n\nimport \"" + tc.imported + "\"\n\nfunc use() { " + tc.call + " }\n",
+			}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if isClean := len(result.Findings) == 0; isClean != tc.isClean {
+				t.Errorf("findings = %v, want none: %v", result.Findings, tc.isClean)
 			}
 		})
 	}
