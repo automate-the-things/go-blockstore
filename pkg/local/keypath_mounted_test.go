@@ -570,6 +570,76 @@ func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
 }
 
 // TestTheObservationSurvivesACallerWhoGaveUp uses the cross-volume fixture, the half that reads the mount table.
+// TestAMountFoundAbsentRightAfterItWasMadeIsAFailure: the first ID read then has an answer, that the
+// mount is not what is at the target. A read that failed says nothing and fails no Mount.
+func TestAMountFoundAbsentRightAfterItWasMadeIsAFailure(t *testing.T) {
+	const device = "/dev/vg0/data"
+	for name, tc := range map[string]struct {
+		firstRead func(target string) error
+		absent    error // nil: Mount succeeds
+	}{
+		"nothing of the volume is at the target": {
+			firstRead: func(target string) error {
+				return &mountinfo.MountPointError{MountPoint: target, Err: mountinfo.ErrNotMounted}
+			},
+			absent: mountinfo.ErrNotMounted,
+		},
+		"another mount covers it": {
+			firstRead: func(target string) error {
+				return &mountinfo.MountPointError{MountPoint: target, Err: mountinfo.ErrNotVisibleThere}
+			},
+			absent: mountinfo.ErrNotVisibleThere,
+		},
+		"the table cannot be read": {
+			firstRead: func(string) error {
+				return &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}
+			},
+		},
+	} {
+		for policy, opts := range map[string][]func(*Options){
+			"propagation not required":         nil,
+			"propagation required and passing": {requireShared},
+		} {
+			t.Run(name+"/"+policy, func(t *testing.T) {
+				target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+				p, runner := mountable(t, append(opts, func(o *Options) {
+					o.KeyProvider = FileKeyProvider(keyFile)
+					o.luksKeyFile = keyFile
+				})...)
+				p.mountTable = &scriptedReadsTable{fakeRunner: runner, before: func(read int) error {
+					if read == 1 {
+						return tc.firstRead(target)
+					}
+					return nil
+				}}
+				runner.OnMount(func() {
+					runner.withMounts(map[string][]string{device: {target}}).withPropagation(target, "shared:7")
+				})
+
+				err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+				if got := runner.unmountCalls(); len(got) != 0 {
+					t.Errorf("unmounted %v, which this call cannot show to be its own mount", got)
+				}
+				if tc.absent == nil {
+					if err != nil {
+						t.Errorf("Mount = %v, want nil", err)
+					}
+					return
+				}
+				var refused *VolumeError
+				if !errors.As(err, &refused) || refused.Op != opMount || refused.ID != "data" {
+					t.Fatalf("Mount = %v, want a *VolumeError of the mount of the volume", err)
+				}
+				for _, want := range []error{mountguard.ErrTargetTakenOver, tc.absent} {
+					if !errors.Is(err, want) {
+						t.Errorf("Mount = %v, want it to report %v", err, want)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestTheObservationSurvivesACallerWhoGaveUp(t *testing.T) {
 	base := t.TempDir()
 	mountOfA := filepath.Join(base, "a")

@@ -1230,6 +1230,15 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		}
 		return p.unwindUnverifiedMount(ctx, device, target, id, finding)
 	}
+	// These two are answers, not failed reads: the mount made here was not what is at the target.
+	if errors.Is(idErr, mountinfo.ErrNotMounted) || errors.Is(idErr, mountinfo.ErrNotVisibleThere) {
+		return &VolumeError{
+			Op:     opMount,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + ": right after the mount it was not what is visible at " + strconv.Quote(target),
+			Err:    errors.Join(mountguard.ErrTargetTakenOver, idErr),
+		}
+	}
 	// The check passed for the mount at the target, which has to be the one made here.
 	if id != mountguard.UnknownID && verifiedID != mountguard.UnknownID && verifiedID != id {
 		return &VolumeError{
