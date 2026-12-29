@@ -65,9 +65,9 @@ var ErrTargetTakenOver = errors.New(
 
 // ErrMountUnidentified reports a rollback that did not happen because the
 // identity of the refused mount was never read, and the mount table does not
-// show exactly one mount of the device at the target.
+// show one mount of the device at the target that is the same in every read.
 var ErrMountUnidentified = errors.New(
-	"the refused mount was left in place: its identity is unknown, and the mount table does not show exactly one mount of the device at the target")
+	"the refused mount was left in place: its identity is unknown, and the mount table does not show exactly one mount of the device that stayed at the target")
 
 // UnknownID is the identity Verify returns when it could not read one.
 const UnknownID uint32 = 0
@@ -263,10 +263,11 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 // rollback that reached past the same check would be the hazard reintroduced by
 // the path that exists to tidy up.
 //
-// With UnknownID there is no identity to compare, so the volume must be visible
-// at the path and be mounted there exactly once. Any other count is
-// ErrMountUnidentified, a volume that is not visible there is the mount table's
-// own error, and in both cases the mount stays.
+// With UnknownID there is no identity to compare, so the device must be mounted
+// at the path exactly once, and the mount visible there must be the same one
+// before and after that count. Anything else is ErrMountUnidentified, a volume
+// that is not visible there is the mount table's own error, and in both cases
+// the mount stays.
 //
 // The guard's finding is what the caller gets back either way. A failure to
 // unwind — the check, the unmount, or a target that is no longer ours — is
@@ -282,11 +283,14 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 		return errors.Join(finding, ErrTableCannotReport)
 	}
 
-	// List the mounts before the visibility check below, so that check stays the last read before the unmount.
+	// Count the mounts before the visibility check below, so that check stays the last read before the unmount.
+	want, mismatch := id, ErrTargetTakenOver
 	if id == UnknownID {
-		if err := g.onlyMountAt(ctx, device, target); err != nil {
+		only, err := g.onlyMountAt(ctx, reader, device, target)
+		if err != nil {
 			return errors.Join(finding, err)
 		}
+		want, mismatch = only, ErrMountUnidentified
 	}
 
 	// Identify the mount by its kernel ID, which tells this mount from a second mount of the same device at the path.
@@ -294,8 +298,8 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 	if err != nil {
 		return errors.Join(finding, err)
 	}
-	if id != UnknownID && current != id {
-		return errors.Join(finding, ErrTargetTakenOver)
+	if current != want {
+		return errors.Join(finding, mismatch)
 	}
 	if err := umount(ctx, target); err != nil {
 		return errors.Join(finding, err)
@@ -303,12 +307,19 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 	return finding
 }
 
-// onlyMountAt refuses unless the device is mounted at target exactly once,
-// counting mounts that another one covers.
-func (g Guard) onlyMountAt(ctx context.Context, device, target string) error {
+// onlyMountAt returns the identity of the device's mount at target, and refuses
+// unless it is the only one there, counting mounts that another one covers.
+//
+// The identity is read before the count: a mount that lands between the two is
+// counted, and one that lands after the count has another identity.
+func (g Guard) onlyMountAt(ctx context.Context, reader mountinfo.PropagationReader, device, target string) (uint32, error) {
+	id, _, _, err := reader.PropagationOf(ctx, device, target)
+	if err != nil {
+		return UnknownID, err
+	}
 	paths, err := g.Table.MountPointsFor(ctx, device)
 	if err != nil {
-		return err
+		return UnknownID, err
 	}
 	mounts := 0
 	for _, path := range paths {
@@ -316,10 +327,10 @@ func (g Guard) onlyMountAt(ctx context.Context, device, target string) error {
 			mounts++
 		}
 	}
-	if mounts != 1 {
-		return ErrMountUnidentified
+	if mounts != 1 || id == UnknownID {
+		return UnknownID, ErrMountUnidentified
 	}
-	return nil
+	return id, nil
 }
 
 // reader narrows the table to its optional propagation half.
