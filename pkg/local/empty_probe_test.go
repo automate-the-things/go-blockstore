@@ -357,3 +357,82 @@ func TestRestoreOfAPlainSnapshotCarriesNoTag(t *testing.T) {
 		})
 	}
 }
+
+// endedLookup is a mount table whose lookup finds the context over, as the running system's does before it looks
+// at the device.
+type endedLookup struct {
+	*fakeRunner
+	err error
+}
+
+func (l endedLookup) MountPointsFor(context.Context, string) ([]string, error) {
+	return nil, &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: l.err}
+}
+
+// TestALookupThatEndedEarlyIdentifiesNoDevice: the table was not read and the device was not looked at.
+func TestALookupThatEndedEarlyIdentifiesNoDevice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tags []string
+		call func(context.Context, *Provider) error
+	}{
+		"Resize of a raw volume": {
+			call: func(ctx context.Context, p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+		},
+		"Resize of a tagged volume": {
+			tags: []string{encryptedTagFor(luksHeaderBytes)},
+			call: func(ctx context.Context, p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+		},
+		"Attach": {
+			tags: []string{encryptedTagFor(luksHeaderBytes)},
+			call: func(ctx context.Context, p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err },
+		},
+		"Detach": {
+			tags: []string{encryptedTagFor(luksHeaderBytes)},
+			call: func(ctx context.Context, p *Provider) error { return p.Detach(ctx, "data", "node-a") },
+		},
+	} {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			t.Run(name+"/"+cause.Error(), func(t *testing.T) {
+				runner := newFakeRunner().
+					withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true, Tags: tc.tags})
+				p := newTestProvider(t, runner, withKey, func(o *Options) { o.MountTable = endedLookup{runner, cause} })
+
+				err := tc.call(context.Background(), p)
+				var failed *LVMError
+				if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != dataDevice || !errors.Is(err, cause) {
+					t.Errorf("%s = %v, want an LVMError for %s with %v", name, err, dataDevice, cause)
+				}
+				assertTagKept(t, runner)
+				runner.mustNotRun(t, "lvextend")
+			})
+		}
+	}
+}
+
+// TestACancellationBetweenTheProbeAndTheLookupIsReported uses the running system's table, which checks the context
+// before the device.
+func TestACancellationBetweenTheProbeAndTheLookupIsReported(t *testing.T) {
+	for method, call := range map[string]func(context.Context, *Provider) error{
+		"Resize": func(ctx context.Context, p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+		"Detach": func(ctx context.Context, p *Provider) error { return p.Detach(ctx, "data", "node-a") },
+	} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runner := newFakeRunner().withLVs(lvFixture{
+				Name: "data", SizeBytes: gib, Active: true, Tags: []string{encryptedTagFor(luksHeaderBytes)},
+			})
+			runner.on("blkid", func(args []string, _ []byte) ([]byte, error) {
+				cancel()
+				return nil, &ExitError{Name: "blkid", Args: args, Code: blkidNoSignature}
+			})
+			p := newTestProvider(t, runner, withKey, func(o *Options) { o.MountTable = mountinfo.System{} })
+
+			if err := call(ctx, p); !errors.Is(err, context.Canceled) {
+				t.Errorf("%s = %v, want context.Canceled", method, err)
+			}
+			assertTagKept(t, runner)
+			runner.mustNotRun(t, "lvextend")
+		})
+	}
+}
