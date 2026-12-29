@@ -202,7 +202,8 @@ changes anything it checks that:
   repository name and then the git arguments. It must sign the commit and the tag. The
   default is not part of this repository, so set your own.
 
-`RELEASE_REMOTE` is the remote to push to. The default is `origin`.
+`RELEASE_REMOTE` is the remote to check and to push to. The default is `dev`. For another
+remote, name it: `make release-alpha RELEASE_REMOTE=<name> VERSION=vX.Y.Z-alpha AGENT_GIT=<path>`.
 
 - The commit fails if `VERSION` already holds the new version, because there is nothing to
   commit.
