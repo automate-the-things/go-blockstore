@@ -44,7 +44,7 @@ A nil field means the system implementation. In the default preflight mode, the 
 | `CommandRunner` | `Run(ctx, stdin []byte, name string, args ...string) ([]byte, error)` | Run the program without a shell. Not keep `stdin`. Return a non-zero exit as `*ExitError` |
 | `Mounter` | `Mount(ctx, source, target, fsType string, flags uintptr, data string) error`, `Unmount(ctx, target string) error` | Behave like `mount(2)` and `umount(2)` |
 | `MountTable` | `MountPointsFor(ctx, device string) ([]string, error)`, `VisibleMountPointsFor(ctx, device string) ([]string, error)` | Return every mount point, covered ones included, from the first. Return only those where the device is visible from the second. No mounts is not an error |
-| `MountPropagationReader` | `PropagationOf(ctx, device, mountPoint string) (id uint32, propagates bool, spelling string, err error)` | Be implemented by the same value as `MountTable`. With `mount_propagation` set to `shared`, `New` refuses a table without it |
+| `MountPropagationReader` | `PropagationOf(ctx, device, mountPoint string) (id uint32, propagates bool, spelling string, err error)` | Be implemented by the same value as `MountTable`. With `mount_propagation` set to `shared`, `New` refuses a table without it. With `luks_key_file` set, `Mount` refuses such a table with `ErrKeyFileUnresolvable` before it mounts anything |
 | `BlockDevices` | `Copy(ctx, src, dst string) error`, `ZeroOut(ctx, device string, offset int64) error` | Copy the whole source and flush it. Zero from the offset to the end. A discard is not enough |
 
 ### Constants and other names
