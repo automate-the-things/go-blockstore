@@ -1,5 +1,7 @@
 # go-blockstore
 
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
 > **Status: REFERENCE** · Scope: the go-blockstore Go module · Last verified: 2026-12-27
 > The detail of each feature is in [docs/](docs/README.md).
 
@@ -184,7 +186,4 @@ skip.
 
 ## License
 
-go-blockstore is available under either of two licenses:
-
-- [GNU Affero General Public License v3.0](LICENSE)
-- [Commercial license](LICENSE-COMMERCIAL.md)
+go-blockstore is licensed under the [Apache License 2.0](LICENSE).
