@@ -68,9 +68,9 @@ type skipper interface {
 	Skip(args ...any)
 }
 
-// An interface can hold a testing handle, so the conventional name still counts.
+// An interface with a method of the testing package can hold a testing handle.
 func HandleInterface(t skipper) {
-	t.Skip("an interface under a conventional name")
+	t.Skip("an interface that a handle satisfies")
 }
 
 // Each other conventional name, with a type from another file.

@@ -102,7 +102,27 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				"types.go": "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tShort() bool\n}\n",
 				"use.go": "package p\n\nfunc use(t, b, f, tb, handle elsewhere) {\n\tt.SkipNow()\n\tb.SkipNow()\n\tf.SkipNow()\n" +
 					"\ttb.SkipNow()\n\thandle.SkipNow()\n\tt.Short()\n}\n",
-			}, []string{"use.go:4", "use.go:5", "use.go:6", "use.go:7"},
+			}, []string{"use.go:4", "use.go:5", "use.go:6", "use.go:7", "use.go:8"},
+		},
+		"an interface with the methods of a handle": {
+			map[string]string{
+				"use.go": "package p\n\ntype all interface {\n\tSkip(values ...any)\n\tSkipf(text string, values ...interface{})\n\tSkipNow()\n}\n\n" +
+					"type holder struct{ handle all }\n\nfunc use(h holder) {\n\th.handle.Skip()\n\th.handle.Skipf(\"\")\n\th.handle.SkipNow()\n}\n\n" +
+					"func one[H interface{ SkipNow() }](handle H) { handle.SkipNow() }\n",
+			}, []string{"use.go:12", "use.go:13", "use.go:14", "use.go:17"},
+		},
+		"an interface with other methods of the same names": {
+			map[string]string{
+				"use.go": "package p\n\ntype reader interface {\n\tSkip(int)\n\tSkipf(format string, args ...string)\n\tSkipNow() error\n}\n\n" +
+					"func use(t reader) {\n\tt.Skip(1)\n\tt.Skipf(\"\")\n\tt.SkipNow()\n}\n",
+			}, nil,
+		},
+		"an interface method with a type from a package that is not read": {
+			map[string]string{
+				"use.go": "package p\n\nimport \"example.com/other\"\n\ntype list = other.Any\n\n" +
+					"func use(handle interface{ Skip(...other.Any) }) { handle.Skip() }\n\n" +
+					"func again(handle interface{ Skip(...list) }) { handle.Skip() }\n",
+			}, []string{"use.go:7", "use.go:9"},
 		},
 		"a type from a package that is not read": {
 			map[string]string{
