@@ -18,7 +18,6 @@ package drbd
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -124,13 +123,14 @@ func validateSharedSecret(secret []byte) error {
 				strconv.Itoa(maxSharedSecretBytes) + "-byte limit",
 		}
 	}
+	// The error names the class and the offset only: errors are logged, and the byte is part of the secret.
 	for i, b := range secret {
 		switch {
 		case b == '"' || b == '\\':
 			return &common.ArgumentError{
 				Name: argSharedSecret,
-				Reason: fmt.Sprintf("the replication secret contains %q at byte %d, which would end or escape the quoted string it is written into",
-					string(b), i),
+				Reason: "the replication secret contains a quote or a backslash at offset " + strconv.Itoa(i) +
+					", which would end or escape the quoted string it is written into",
 			}
 		case b < 0x21 || b > 0x7e:
 			// Everything outside printable ASCII, space included. A space is
@@ -138,8 +138,8 @@ func validateSharedSecret(secret []byte) error {
 			// trailing whitespace nobody can see in a config file.
 			return &common.ArgumentError{
 				Name: argSharedSecret,
-				Reason: fmt.Sprintf("the replication secret contains a byte outside printable ASCII (%#02x at byte %d); it is written into a text configuration file drbdadm parses",
-					b, i),
+				Reason: "the replication secret contains a space or a byte outside printable ASCII at offset " + strconv.Itoa(i) +
+					"; it is written into a text configuration file drbdadm parses",
 			}
 		}
 	}

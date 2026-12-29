@@ -18,10 +18,12 @@ package drbd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -164,13 +166,20 @@ func TestSecretErrorFromEachFailure(t *testing.T) {
 	}
 }
 
-// TestRefusedArgumentTexts: a refused secret, command or device keeps its text, and the secret's shows one byte at most.
+// TestRefusedArgumentTexts: a refused secret, command or device keeps its text, and the secret's shows none of its bytes.
 func TestRefusedArgumentTexts(t *testing.T) {
 	_, runErr := execRunner{}.Run(context.Background(), testShell)
 
 	p, r, _ := newEncryptedProvider(t)
 	r.blkidReports(devicePath(0), "ext4")
 	openErr := p.openContainer(context.Background(), &resourceMeta{Name: testVolume, LV: testVolume, VG: testVG})
+
+	const (
+		quoted = "the replication secret contains a quote or a backslash at offset 2, " +
+			"which would end or escape the quoted string it is written into"
+		unprintable = "the replication secret contains a space or a byte outside printable ASCII at offset 2; " +
+			"it is written into a text configuration file drbdadm parses"
+	)
 
 	for name, tc := range map[string]struct {
 		err  error
@@ -184,14 +193,12 @@ func TestRefusedArgumentTexts(t *testing.T) {
 		},
 		"quote": {
 			validateSharedSecret([]byte(`ab"cd`)), argSharedSecret,
-			`the replication secret contains "\"" at byte 2, which would end or escape the quoted string it is written into`,
+			quoted,
 		},
-		"control byte": {
-			validateSharedSecret([]byte("ab\ncd")), argSharedSecret,
-			"the replication secret contains a byte outside printable ASCII (0x0a at byte 2); " +
-				"it is written into a text configuration file drbdadm parses",
-		},
-		"command": {runErr, "command", `"` + testShell + `" is not a program this provider runs`},
+		"backslash":    {validateSharedSecret([]byte(`ab\cd`)), argSharedSecret, quoted},
+		"control byte": {validateSharedSecret([]byte("ab\ncd")), argSharedSecret, unprintable},
+		"high byte":    {validateSharedSecret([]byte("ab\xe9cd")), argSharedSecret, unprintable},
+		"command":      {runErr, "command", `"` + testShell + `" is not a program this provider runs`},
 		"device": {
 			openErr, "volume",
 			`volume "vol1" is configured encrypted but ` + devicePath(0) + " carries a ext4 filesystem; " +
@@ -211,6 +218,37 @@ func TestRefusedArgumentTexts(t *testing.T) {
 			}
 			if got, want := ae.Error(), common.ErrInvalidArgument.Error()+": "+tc.text; got != want {
 				t.Errorf("Error() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestARefusedSecretByteIsNotReported: the error says where the byte is and of
+// which class, and no form of the byte itself. None of the forms of these bytes
+// occurs in the rest of the text, so a match is a leak. A space is left out,
+// because the text has spaces of its own.
+func TestARefusedSecretByteIsNotReported(t *testing.T) {
+	for _, b := range []byte{'"', '\\', '\n', 0x7f, 0xe9} {
+		t.Run(fmt.Sprintf("%#02x", b), func(t *testing.T) {
+			err := validateSharedSecret([]byte{'a', 'b', b, 'c', 'd'})
+			var ae *common.ArgumentError
+			if !errors.As(err, &ae) {
+				t.Fatalf("err = %v (%T), want a *common.ArgumentError", err, err)
+			}
+			forms := map[string]string{
+				"raw byte":  string([]byte{b}),
+				"character": string(rune(b)),
+				"escaped":   strings.Trim(strconv.Quote(string([]byte{b})), `"`),
+				"hex":       fmt.Sprintf("%02x", b),
+				"decimal":   strconv.Itoa(int(b)),
+			}
+			for where, text := range map[string]string{"Error()": err.Error(), "the fields": fmt.Sprintf("%+v", *ae)} {
+				for form, value := range forms {
+					// ToLower replaces a byte that is not UTF-8, so the text is searched as it is too.
+					if strings.Contains(text, value) || strings.Contains(strings.ToLower(text), value) {
+						t.Errorf("%s shows the refused byte as %s: %q", where, form, text)
+					}
+				}
 			}
 		})
 	}
