@@ -151,7 +151,8 @@ type Provider struct {
 	// namespace. See luks.go for what this package keeps of its own.
 	crypt *luks.Manager
 
-	mu sync.Mutex
+	// mu is a Locker so that a test can tell when a caller is kept waiting.
+	mu sync.Locker
 }
 
 // Compile-time proof that the provider satisfies the replicated contract, not
@@ -244,6 +245,7 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 		mountTable:   mountinfo.System{},
 		blockDevices: blkdev.System{},
 		luks:         luks.Native{},
+		mu:           &sync.Mutex{},
 	}
 	for _, o := range opts {
 		o(p)
