@@ -118,7 +118,7 @@ type UnlockError struct {
 func (e *UnlockError) Error() string {
 	volume := "volume " + strconv.Quote(e.Volume)
 	if errors.Is(e.Err, ErrMappingStale) {
-		return "drbd: " + volume + " needs Demote and Promote before Resize: mapping " + e.Mapping + " is " +
+		return "drbd: " + volume + " needs an unmount, Demote and Promote before Resize: mapping " + e.Mapping + " is " +
 			strconv.FormatInt(e.MappingBytes, 10) + " bytes, its device holds " +
 			strconv.FormatInt(e.DeviceBytes, 10)
 	}

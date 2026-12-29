@@ -332,7 +332,7 @@ func TestUnlockErrorMessagesAndCauses(t *testing.T) {
 		sentinel error
 		want     string
 	}{
-		"stale": {ErrMappingStale, `drbd: volume "v1" needs Demote and Promote before Resize: ` +
+		"stale": {ErrMappingStale, `drbd: volume "v1" needs an unmount, Demote and Promote before Resize: ` +
 			"mapping /dev/mapper/m is 100 bytes, its device holds 200"},
 		"not unlocked": {ErrNotUnlocked, `volume "v1": promote it on this node to unlock it: ` +
 			ErrNotUnlocked.Error() + "\n" + plain.Error()},
