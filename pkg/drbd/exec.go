@@ -47,6 +47,10 @@ import (
 // with 2 for an empty device and for one it could not open, and only the text
 // tells them apart: without it, a device that holds data can be formatted.
 //
+// The output of wipefs --no-act --noheadings MUST be returned as it is: blkid
+// is as silent about conflicting signatures as about an empty device, and a
+// device is formatted only when wipefs succeeds and prints nothing.
+//
 // NOTE: this seam is duplicated. pkg/local defines an equivalent one for the
 // same reason, and neither can import the other without pkg/common growing a
 // dependency this package is not free to add.
@@ -118,6 +122,7 @@ var allowedBinaries = map[string]struct{}{
 	binLVS:       {},
 	binLVChange:  {},
 	binBlkid:     {},
+	binWipefs:    {},
 	binResize2fs: {},
 	binXFSGrowfs: {},
 	binE2fsck:    {},

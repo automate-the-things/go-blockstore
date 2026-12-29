@@ -500,8 +500,8 @@ func TestFailOpenIgnoresOnlyComments(t *testing.T) {
 		`echo "a # b" # || true`:    false,
 		`cmd || die "no" # || true`: false,
 	} {
-		if got := isFailOpen(line); got != want {
-			t.Errorf("isFailOpen(%q) = %v, want %v", line, got, want)
+		if got := swallowsExit(stripLineComment(line)); got != want {
+			t.Errorf("swallowsExit(%q) = %v, want %v", line, got, want)
 		}
 	}
 }
