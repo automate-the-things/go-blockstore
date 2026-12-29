@@ -1646,9 +1646,15 @@ func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev 
 	if !up || role != common.ReplRolePrimary {
 		return false, nil
 	}
-	found, _, err := p.probeDevice(ctx, dev)
+	found, empty, err := p.probeDevice(ctx, dev)
 	if err != nil {
 		return false, err
+	}
+	if empty {
+		// blkid says the same of a device that is not there, and the mount table identifies the device first.
+		if _, err := p.isMounted(ctx, dev); err != nil {
+			return false, err
+		}
 	}
 	if _, supported := supportedFilesystems[found]; !supported {
 		return false, nil

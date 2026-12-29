@@ -1,0 +1,3 @@
+### Fixed
+
+- **drbd**: On a Primary, `Resize` of a volume with a recorded filesystem returns a `DeviceError` that matches `os.ErrNotExist` when the volume's device node is missing, and leaves the record as it was; the same call finishes the resize once the device is back. `blkid` gives one answer for a missing device and for one without a signature, so `Resize` used to store the new size and report success. When `blkid` finds no signature and the mount table cannot be read, `Resize` returns an error as well, because nothing then shows that the device is there. A device that is there and carries no signature is resized as before, and its filesystem grow stays owed. ([#134](../../issues/134))
