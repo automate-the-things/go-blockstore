@@ -372,8 +372,8 @@ func TestARefusedMountReportsAnUnreadableTableDuringUnwind(t *testing.T) {
 	runner.withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}}).
 		withPropagation("/mnt/data", "private")
 
-	// Readable for the guard's own lookup, then unreadable for the rollback's.
-	runner.failMountTableAfter(1, &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+	// Readable for the lookups of the two probes and the guard's own, then unreadable for the rollback's.
+	runner.failMountTableAfter(3, &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
 
 	err := p.Mount(context.Background(), "data", "/mnt/data", common.MountOptions{})
 	if err == nil {
