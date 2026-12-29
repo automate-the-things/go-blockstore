@@ -12,7 +12,6 @@ Index of the documentation in this repository.
 | [Integration coverage](../test/integration/COVERAGE.md) | What the suites on real storage check, for each provider |
 | [LICENSE](../LICENSE) | GNU Affero General Public License v3.0 |
 | [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md) | Commercial license terms |
-| [NOTICE](../NOTICE) | Copyright, and the third-party components with their licenses |
 
 ## Features
 

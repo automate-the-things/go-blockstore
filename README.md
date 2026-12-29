@@ -188,5 +188,3 @@ go-blockstore is available under either of two licenses:
 
 - [GNU Affero General Public License v3.0](LICENSE)
 - [Commercial license](LICENSE-COMMERCIAL.md)
-
-[NOTICE](NOTICE) lists the third-party components and their licenses.
