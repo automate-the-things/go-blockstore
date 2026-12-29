@@ -142,6 +142,10 @@ func Run(root string, scanners []Scanner) (map[string]Result, error) {
 		result, err := scanner.Scan(root)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", scanner.Name, err))
+			// Findings cannot be read as a pass, so they stay beside the error.
+			if len(result.Findings) > 0 {
+				results[scanner.Name] = result
+			}
 			continue
 		}
 		if len(result.Examined) == 0 {

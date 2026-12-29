@@ -1,5 +1,5 @@
 // A fixture, not real code: declarations that skip_handles_fixture.go uses, in
-// a file of their own because the skip scanner reads one file at a time.
+// a file of their own because the skip scanner has to read the whole package.
 
 package dirty
 

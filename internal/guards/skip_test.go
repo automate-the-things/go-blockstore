@@ -1,0 +1,181 @@
+// Copyright (c) 2025 Jeremy Hahn
+// Copyright (c) 2025 Automate The Things, LLC
+//
+// This file is part of go-blockstore.
+//
+// go-blockstore is dual-licensed:
+//
+// 1. GNU Affero General Public License v3.0 (AGPL-3.0)
+//    See LICENSE file or visit https://www.gnu.org/licenses/agpl-3.0.html
+//
+// 2. Commercial License
+//    Contact licensing@automatethethings.com for commercial licensing options.
+
+package guards
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// newTree writes files into a new directory and returns it.
+func newTree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	writeTree(t, root, files)
+	return root
+}
+
+// locations returns the places of the findings, as file:line.
+func locations(findings []Finding) []string {
+	var at []string
+	for _, finding := range findings {
+		at = append(at, fmt.Sprintf("%s:%d", finding.File, finding.Line))
+	}
+	return at
+}
+
+// TestSkipGuardsReadsThePackage plants a skip on a handle that only another
+// file of the package identifies.
+func TestSkipGuardsReadsThePackage(t *testing.T) {
+	const (
+		use         = "package p\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		testingType = "package p\n\nimport \"testing\"\n\ntype elsewhere = testing.TB\n"
+		ownType     = "package p\n\ntype elsewhere struct{}\n\nfunc (elsewhere) SkipNow() {}\n"
+		reported    = "use.go:3"
+	)
+	tagged := func(tag, text string) string { return "//go:build " + tag + "\n\n" + text }
+
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  []string
+	}{
+		"alias in another file": {
+			map[string]string{"use.go": use, "types.go": testingType}, []string{reported},
+		},
+		"alias in a test file": {
+			map[string]string{"use.go": use, "types_test.go": testingType}, []string{reported},
+		},
+		"another type": {
+			map[string]string{"use.go": use, "types.go": ownType}, nil,
+		},
+		"another type under a usual name": {
+			map[string]string{
+				"use.go":   "package p\n\nfunc use(t elsewhere) { t.SkipNow() }\n",
+				"types.go": ownType,
+			}, nil,
+		},
+		"another package in the directory": {
+			map[string]string{"use.go": use, "types_test.go": strings.Replace(testingType, "package p", "package p_test", 1)}, nil,
+		},
+		"a type from a package that is not read": {
+			map[string]string{
+				"use.go": "package p\n\nimport \"example.com/other\"\n\nfunc use(t other.Handle) { t.SkipNow() }\n",
+			}, []string{"use.go:5"},
+		},
+		"build tags, handle first": {
+			map[string]string{"use.go": use, "a.go": tagged("x", testingType), "b.go": tagged("!x", ownType)}, []string{reported},
+		},
+		"build tags, handle last": {
+			map[string]string{"use.go": use, "a.go": tagged("!x", ownType), "b.go": tagged("x", testingType)}, []string{reported},
+		},
+		"file name suffixes": {
+			map[string]string{"use.go": use, "a_darwin.go": ownType, "a_linux.go": testingType}, []string{reported},
+		},
+		"scripts under one tag": {
+			map[string]string{"use.go": use, "a.go": tagged("ignore", ownType), "b.go": tagged("ignore", testingType)}, []string{reported},
+		},
+		"two choices in a row": {
+			map[string]string{
+				"use.go": use,
+				"a.go":   tagged("!x", "package p\n\ntype elsewhere = int\n"),
+				"b.go":   tagged("x", "package p\n\ntype elsewhere = second\n"),
+				"c.go":   tagged("!y", "package p\n\ntype second = int\n"),
+				"d.go":   tagged("y", "package p\n\nimport \"testing\"\n\ntype second = *testing.T\n"),
+			}, []string{reported},
+		},
+		"result of a function": {
+			map[string]string{
+				"use.go": "package p\n\nfunc use() { handle().SkipNow() }\n",
+				"a.go":   tagged("!x", "package p\n\nfunc handle() elsewhere { return elsewhere{} }\n"),
+				"b.go":   tagged("x", "package p\n\nimport \"testing\"\n\nfunc handle() *testing.T { return nil }\n"),
+				"c.go":   ownType,
+			}, []string{reported},
+		},
+		"a method that hides the handle under one tag": {
+			map[string]string{
+				"use.go": use,
+				"a.go":   "package p\n\nimport \"testing\"\n\ntype elsewhere struct{ *testing.T }\n",
+				"b.go":   tagged("x", "package p\n\nfunc (elsewhere) SkipNow() {}\n"),
+			}, []string{reported},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, tc.files))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSkipGuardsKeepsFindingsBesideAnUnparsableFile: the broken file is an
+// error, and the findings of the files beside it stay in the report.
+func TestSkipGuardsKeepsFindingsBesideAnUnparsableFile(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"broken.go": "package p\n\nfunc (",
+		"use.go":    "package p\n\nfunc use(t elsewhere, handle fromTypes) {\n\tt.Skip()\n\thandle.Skip()\n}\n",
+		"types.go":  "package p\n\nimport \"testing\"\n\ntype fromTypes = testing.TB\n",
+	})
+	var out strings.Builder
+	err := Report(&out, root, []Scanner{SkipGuards()})
+	if err == nil || errors.Is(err, ErrFindings) {
+		t.Fatalf("Report = %v, want the scan error", err)
+	}
+	for _, want := range []string{"broken.go:3", "use.go:4", "use.go:5"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the report does not name %s:\n%s", want, out.String())
+		}
+	}
+}
+
+// TestSkipGuardsRefusesTooManyBuilds: past the limit each file is still read
+// alone, and the scan says that it is not complete.
+func TestSkipGuardsRefusesTooManyBuilds(t *testing.T) {
+	files := map[string]string{"use.go": "package p\n\nfunc use(t unknown) { t.Skip() }\n"}
+	for i := range 10 {
+		declaration := fmt.Sprintf("package p\n\ntype name%d int\n", i)
+		files[fmt.Sprintf("on%d.go", i)] = fmt.Sprintf("//go:build x%d\n\n%s", i, declaration)
+		files[fmt.Sprintf("off%d.go", i)] = fmt.Sprintf("//go:build !x%d\n\n%s", i, declaration)
+	}
+	result, err := SkipGuards().Scan(newTree(t, files))
+	if !errors.Is(err, errTooManyBuilds) {
+		t.Errorf("Scan = %v, want %v", err, errTooManyBuilds)
+	}
+	if got, want := locations(result.Findings), []string{"use.go:3"}; !slices.Equal(got, want) {
+		t.Errorf("findings = %v, want %v", got, want)
+	}
+}
+
+// TestIndependentSetsStaysSmall: one member that excludes thirty others leaves
+// two sets, and finding them does not visit every subset.
+func TestIndependentSetsStaysSmall(t *testing.T) {
+	const size = 31
+	conflicts := make([][]bool, size)
+	for i := range conflicts {
+		conflicts[i] = make([]bool, size)
+	}
+	for i := 1; i < size; i++ {
+		conflicts[0][i], conflicts[i][0] = true, true
+	}
+	sets, complete := independentSets(conflicts, 10)
+	if !complete || len(sets) != 2 || len(sets[0])+len(sets[1]) != size {
+		t.Errorf("independentSets = %v, %v; want {0} and all the others", sets, complete)
+	}
+}

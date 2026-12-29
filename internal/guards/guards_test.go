@@ -79,12 +79,13 @@ var plantedViolations = map[string][]Finding{
 		{File: "skip_handles_fixture.go", Line: 45}, // a struct field
 		{File: "skip_handles_fixture.go", Line: 53}, // an embedded handle
 		{File: "skip_handles_fixture.go", Line: 57}, // Short through the renamed import
-		// A conventional name whose type the file does not settle.
+		// Types that another file of the package declares, and an interface.
 		{File: "skip_handles_fixture.go", Line: 64}, // a type declared elsewhere
 		{File: "skip_handles_fixture.go", Line: 73}, // an interface
 		{File: "skip_handles_fixture.go", Line: 78}, // b, of a type declared elsewhere
 		{File: "skip_handles_fixture.go", Line: 79}, // f, of a type declared elsewhere
 		{File: "skip_handles_fixture.go", Line: 80}, // tb, of a type declared elsewhere
+		{File: "skip_handles_fixture.go", Line: 85}, // an unusual name, of a type declared elsewhere
 	},
 	"no-unexplained-fail-open": {
 		{File: "Makefile", Line: 5},   // a Makefile recipe, not only .sh
