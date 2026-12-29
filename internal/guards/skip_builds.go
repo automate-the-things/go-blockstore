@@ -26,6 +26,7 @@ import (
 )
 
 // maxBuilds bounds how many settings of its build terms one package is read in.
+// Settings that no file can tell apart count once.
 const maxBuilds = 256
 
 // errTooManyBuilds reports a package whose build terms allow more settings than
@@ -39,6 +40,12 @@ const (
 	scriptTag = "ignore"
 )
 
+// What is left of a constraint that is decided. No tag can be spelled like them.
+var (
+	always constraint.Expr = &constraint.TagExpr{Tag: "always holds"}
+	never  constraint.Expr = &constraint.TagExpr{Tag: "never holds"}
+)
+
 // packageBuilds returns the distinct sets of files that are compiled together
 // under some setting of the build terms the files use.
 func packageBuilds(files []*skipFile) ([][]*skipFile, error) {
@@ -49,13 +56,12 @@ func packageBuilds(files []*skipFile) ([][]*skipFile, error) {
 	var builds [][]*skipFile
 	for _, setting := range settings {
 		var build []*skipFile
-		for _, file := range files {
-			if file.compiledIn(setting) {
+		for i, file := range files {
+			if setting[i] == always {
 				build = append(build, file)
 			}
 		}
-		same := func(other []*skipFile) bool { return slices.Equal(other, build) }
-		if len(build) > 0 && !slices.ContainsFunc(builds, same) {
+		if len(build) > 0 {
 			builds = append(builds, build)
 		}
 	}
@@ -69,25 +75,147 @@ func packageBuilds(files []*skipFile) ([][]*skipFile, error) {
 	return builds, nil
 }
 
-// compiledIn reports whether the file is compiled when exactly the terms of the
-// setting hold.
-func (f *skipFile) compiledIn(setting []string) bool {
-	for _, expr := range f.constraints {
-		if !expr.Eval(func(tag string) bool {
-			return slices.Contains(setting, tag) || tag == scriptTag && slices.Contains(setting, f.scriptTerm())
-		}) {
-			return false
-		}
-	}
-	return true
-}
-
 // scriptTerm holds when the file is the only script of the build.
 func (f *skipFile) scriptTerm() string { return scriptTag + " " + f.rel }
 
+// termGroup is a list of terms that are decided together: one of the choices is
+// made, and its terms hold and the others do not.
+type termGroup struct {
+	terms   []string
+	choices [][]string
+}
+
 // buildSettings lists the settings of the terms in the files' constraints that
-// can hold together, each as the terms that hold.
-func buildSettings(files []*skipFile) ([][]string, error) {
+// can hold together, each as what it leaves of the constraints of every file:
+// always or never. No two of them are the same.
+func buildSettings(files []*skipFile) ([][]constraint.Expr, error) {
+	start := make([]constraint.Expr, len(files))
+	for i, file := range files {
+		start[i] = always
+		for _, expr := range file.constraints {
+			start[i] = &constraint.AndExpr{X: start[i], Y: expr}
+		}
+	}
+	settings := [][]constraint.Expr{start}
+	for _, group := range termGroups(files) {
+		// Settings that leave the same of every file stay the same, whatever the
+		// terms that are still open do, so one of them stands for all.
+		seen := map[string]bool{}
+		var extended [][]constraint.Expr
+		for _, setting := range settings {
+			for _, choice := range group.choices {
+				left, key := group.decide(files, setting, choice)
+				if seen[key] {
+					continue
+				}
+				if len(extended) == maxBuilds {
+					return nil, errTooManyBuilds
+				}
+				seen[key] = true
+				extended = append(extended, left)
+			}
+		}
+		settings = extended
+	}
+	return settings, nil
+}
+
+// decide returns what the choice leaves of the constraint of every file, and a
+// key that is the same only for settings that leave the same.
+func (g termGroup) decide(files []*skipFile, setting []constraint.Expr, choice []string) ([]constraint.Expr, string) {
+	left := make([]constraint.Expr, len(files))
+	var key strings.Builder
+	for i, file := range files {
+		left[i] = settle(setting[i], func(term *constraint.TagExpr) constraint.Expr {
+			switch {
+			case !slices.Contains(g.terms, term.Tag):
+				return term
+			case slices.Contains(choice, term.Tag), term.Tag == scriptTag && slices.Contains(choice, file.scriptTerm()):
+				return always
+			}
+			return never
+		})
+		key.WriteString(canonical(left[i]) + ";")
+	}
+	return left, key.String()
+}
+
+// settle replaces each term of expr by what decide returns for it, and leaves out
+// what no longer matters.
+func settle(expr constraint.Expr, decide func(*constraint.TagExpr) constraint.Expr) constraint.Expr {
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		return decide(e)
+	case *constraint.NotExpr:
+		switch x := settle(e.X, decide); x {
+		case always:
+			return never
+		case never:
+			return always
+		default:
+			return &constraint.NotExpr{X: x}
+		}
+	case *constraint.AndExpr:
+		x, y := settle(e.X, decide), settle(e.Y, decide)
+		switch {
+		case x == never || y == always:
+			return x
+		case y == never || x == always:
+			return y
+		}
+		return &constraint.AndExpr{X: x, Y: y}
+	case *constraint.OrExpr:
+		x, y := settle(e.X, decide), settle(e.Y, decide)
+		switch {
+		case x == always || y == never:
+			return x
+		case y == always || x == never:
+			return y
+		}
+		return &constraint.OrExpr{X: x, Y: y}
+	}
+	return expr
+}
+
+// canonical spells expr without regard to the order and the repetition of its
+// operands. Expressions with one spelling hold under the same terms.
+func canonical(expr constraint.Expr) string {
+	operator := " || "
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		return e.Tag
+	case *constraint.NotExpr:
+		return "!" + canonical(e.X)
+	case *constraint.AndExpr:
+		operator = " && "
+	}
+	parts := operands(expr, operator == " && ")
+	slices.Sort(parts)
+	parts = slices.Compact(parts)
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return "(" + strings.Join(parts, operator) + ")"
+}
+
+// operands spells the operands of a chain of one operator, AND or OR.
+func operands(expr constraint.Expr, isAnd bool) []string {
+	switch e := expr.(type) {
+	case *constraint.AndExpr:
+		if isAnd {
+			return append(operands(e.X, isAnd), operands(e.Y, isAnd)...)
+		}
+	case *constraint.OrExpr:
+		if !isAnd {
+			return append(operands(e.X, isAnd), operands(e.Y, isAnd)...)
+		}
+	}
+	return []string{canonical(expr)}
+}
+
+// termGroups returns the terms in the files' constraints, with the choices that
+// can be made between them.
+func termGroups(files []*skipFile) []termGroup {
 	var terms []string
 	// Scripts can repeat a name, so each is read alone, and all of them together.
 	scripts := [][]string{nil, {scriptTag}}
@@ -107,48 +235,41 @@ func buildSettings(files []*skipFile) ([][]string, error) {
 		}
 	}
 
-	// One choice of each list is made. The nil entries of the first two stand
-	// for a system and an architecture that no file names.
-	systems, architectures := [][]string{nil}, [][]string{nil}
-	var free [][][]string
+	// The nil choices of the first two stand for a system and an architecture that
+	// no file names.
+	systems, architectures := termGroup{choices: [][]string{nil}}, termGroup{choices: [][]string{nil}}
+	var groups []termGroup
 	for _, term := range terms {
 		isSystem, isArchitecture := platformTerm(term)
+		choices := [][]string{nil, {term}}
 		switch {
 		case isSystem:
 			// go/build knows what else holds: unix, and linux for android.
 			context := build.Context{GOOS: term}
-			systems = append(systems, slices.DeleteFunc(slices.Clone(terms), func(other string) bool {
+			systems.terms = append(systems.terms, term)
+			systems.choices = append(systems.choices, slices.DeleteFunc(slices.Clone(terms), func(other string) bool {
 				return !matches(context, "x.go", "//go:build "+other)
 			}))
+			continue
 		case isArchitecture:
-			architectures = append(architectures, []string{term})
+			architectures.terms = append(architectures.terms, term)
+			architectures.choices = append(architectures.choices, []string{term})
+			continue
 		case term == "unix":
-			systems = append(systems, []string{term})
+			systems.terms = append(systems.terms, term)
+			systems.choices = append(systems.choices, []string{term})
+			continue
 		case strings.HasPrefix(term, "go1."):
+			choices = choices[:1]
 			if slices.Contains(build.Default.ReleaseTags, term) {
-				free = append(free, [][]string{{term}})
+				choices = [][]string{{term}}
 			}
 		case term == scriptTag:
-			free = append(free, scripts)
-		default:
-			free = append(free, [][]string{nil, {term}})
+			choices = scripts
 		}
+		groups = append(groups, termGroup{terms: []string{term}, choices: choices})
 	}
-
-	settings := [][]string{nil}
-	for _, choices := range append(free, systems, architectures) {
-		if len(settings)*len(choices) > maxBuilds {
-			return nil, errTooManyBuilds
-		}
-		var extended [][]string
-		for _, setting := range settings {
-			for _, choice := range choices {
-				extended = append(extended, slices.Concat(setting, choice))
-			}
-		}
-		settings = extended
-	}
-	return settings, nil
+	return append(groups, systems, architectures)
 }
 
 // buildConstraints returns the conditions that all have to hold for the go
