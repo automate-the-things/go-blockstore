@@ -70,7 +70,38 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 			}, nil,
 		},
 		"another package in the directory": {
-			map[string]string{"use.go": use, "types_test.go": strings.Replace(testingType, "package p", "package p_test", 1)}, nil,
+			map[string]string{
+				"use.go": use, "types.go": ownType,
+				"handle_test.go": strings.Replace(testingType, "package p", "package p_test", 1),
+			}, nil,
+		},
+		"a type that nothing declares": {
+			map[string]string{"use.go": use}, []string{reported},
+		},
+		"a type that one system lacks": {
+			map[string]string{"use.go": use, "types_linux.go": ownType}, nil,
+		},
+		"a handle from a helper package": {
+			map[string]string{
+				"use.go": "package p\n\nimport \"example.com/helpers\"\n\nfunc use(x any) {\n\thelpers.Handle(x).SkipNow()\n" +
+					"\thandle := helpers.Handle(x)\n\thandle.Skip()\n\thelpers.Skip(x)\n}\n",
+			}, []string{"use.go:6", "use.go:8", "use.go:9"},
+		},
+		"Short of something else": {
+			map[string]string{
+				"use.go": "package p\n\nimport \"example.com/other\"\n\nfunc use(t unknown) bool { return other.Short() || t.Short() || other.New().Short() }\n",
+				"b.go":   "package p\n\nimport testing \"example.com/other\"\n\nvar short = testing.Short()\n",
+			}, nil,
+		},
+		"Short of a testing package that is not imported": {
+			map[string]string{"use.go": "package p\n\nvar short = testing.Short()\n"}, []string{reported},
+		},
+		"an interface of the package": {
+			map[string]string{
+				"types.go": "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tShort() bool\n}\n",
+				"use.go": "package p\n\nfunc use(t, b, f, tb, handle elsewhere) {\n\tt.SkipNow()\n\tb.SkipNow()\n\tf.SkipNow()\n" +
+					"\ttb.SkipNow()\n\thandle.SkipNow()\n\tt.Short()\n}\n",
+			}, []string{"use.go:4", "use.go:5", "use.go:6", "use.go:7"},
 		},
 		"a type from a package that is not read": {
 			map[string]string{
@@ -182,6 +213,22 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				t.Errorf("findings = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSkipGuardsSaysWhatItCannotTell: a receiver the package does not settle is
+// not called a skip; the message says what is unknown and how to settle it.
+func TestSkipGuardsSaysWhatItCannotTell(t *testing.T) {
+	result, err := SkipGuards().Scan(newTree(t, map[string]string{
+		"use.go": "package p\n\nimport \"example.com/helpers\"\n\nfunc use(x any) { helpers.Handle(x).SkipNow() }\n",
+	}))
+	if err != nil || len(result.Findings) != 1 {
+		t.Fatalf("Scan = %v, %v; want one finding", result.Findings, err)
+	}
+	for _, want := range []string{"helpers.Handle(x).SkipNow", "cannot tell what the receiver is", "a type declared in this package", "rename the method"} {
+		if !strings.Contains(result.Findings[0].Message, want) {
+			t.Errorf("the message does not say %q: %s", want, result.Findings[0].Message)
+		}
 	}
 }
 
