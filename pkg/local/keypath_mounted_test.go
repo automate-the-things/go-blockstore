@@ -428,14 +428,14 @@ func (s *scriptedReadsTable) PropagationOf(ctx context.Context, device, target s
 }
 
 // TestAPropagationRefusalGoesByTheFirstIDRead: with a key file the mount is identified before
-// the propagation check, and the ID from that check counts only when there is no earlier one.
+// the propagation check, and the ID from that check is not used, even when the earlier read failed.
 func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 	const device = "/dev/vg0/data"
 	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}
 	for name, tc := range map[string]struct {
 		before    func(runner *fakeRunner, target string, read int) error
 		unmounted bool
-		want      error
+		want      []error
 		not       error
 	}{
 		"the second read fails": {
@@ -446,7 +446,7 @@ func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 				return nil
 			},
 			unmounted: true,
-			want:      unreadable,
+			want:      []error{unreadable},
 			not:       mountguard.ErrMountUnidentified,
 		},
 		"another mount of the device is there at the second read": {
@@ -456,7 +456,7 @@ func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 				}
 				return nil
 			},
-			want: mountguard.ErrTargetTakenOver,
+			want: []error{mountguard.ErrTargetTakenOver},
 			not:  mountguard.ErrMountUnidentified,
 		},
 		"the first read fails": {
@@ -466,9 +466,8 @@ func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 				}
 				return nil
 			},
-			unmounted: true,
-			want:      preflight.ErrMountNotPropagated,
-			not:       mountguard.ErrMountUnidentified,
+			want: []error{preflight.ErrMountNotPropagated, mountguard.ErrMountUnidentified, unreadable},
+			not:  mountguard.ErrTargetTakenOver,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -487,8 +486,10 @@ func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 			if !errors.As(err, &finding) {
 				t.Fatalf("Mount = %v, want the propagation finding", err)
 			}
-			if !errors.Is(err, tc.want) {
-				t.Errorf("Mount = %v, want it to report %v", err, tc.want)
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("Mount = %v, want it to report %v", err, want)
+				}
 			}
 			if errors.Is(err, tc.not) {
 				t.Errorf("Mount = %v, want it not to report %v", err, tc.not)
@@ -498,6 +499,70 @@ func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 				t.Errorf("unmount calls = %v, want [%s]", got, target)
 			}
 			if !tc.unmounted && len(got) != 0 {
+				t.Errorf("unmounted %v, which is not the mount this call made", got)
+			}
+		})
+	}
+}
+
+// TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone: another mount of the volume lands
+// after the key-file check, so the propagation check reads the ID of a mount this call did not make.
+func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
+	const device = "/dev/vg0/data"
+	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}
+	for name, tc := range map[string]struct {
+		firstRead   error
+		replacement string
+		want        []error // none: Mount succeeds
+		typed       bool
+	}{
+		"the first read failed, private replacement": {
+			firstRead: unreadable, replacement: "private",
+			want: []error{preflight.ErrMountNotPropagated, mountguard.ErrMountUnidentified, unreadable},
+		},
+		// Nothing shows the replacement, and a failed ID read alone fails no Mount.
+		"the first read failed, shared replacement": {firstRead: unreadable, replacement: "shared:7"},
+		"the first read succeeded, private replacement": {
+			replacement: "private",
+			want:        []error{preflight.ErrMountNotPropagated, mountguard.ErrTargetTakenOver},
+		},
+		"the first read succeeded, shared replacement": {
+			replacement: "shared:7",
+			want:        []error{mountguard.ErrTargetTakenOver},
+			typed:       true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+			p, runner := mountable(t, requireShared, func(o *Options) {
+				o.KeyProvider = FileKeyProvider(keyFile)
+				o.luksKeyFile = keyFile
+			})
+			p.mountTable = &scriptedReadsTable{fakeRunner: runner, before: func(read int) error {
+				switch read {
+				case 1:
+					return tc.firstRead
+				case 2:
+					runner.restack(device, target).withPropagation(target, tc.replacement)
+				}
+				return nil
+			}}
+			runner.OnMount(func() { runner.withMounts(map[string][]string{device: {target}}) })
+
+			err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+			if len(tc.want) == 0 && err != nil {
+				t.Errorf("Mount = %v, want nil", err)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("Mount = %v, want it to report %v", err, want)
+				}
+			}
+			var refused *VolumeError
+			if tc.typed && (!errors.As(err, &refused) || refused.Op != opMount || refused.ID != "data") {
+				t.Errorf("Mount = %v, want a *VolumeError of the mount of the volume", err)
+			}
+			if got := runner.unmountCalls(); len(got) != 0 {
 				t.Errorf("unmounted %v, which is not the mount this call made", got)
 			}
 		})

@@ -1209,9 +1209,9 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	// Observe key-file containment in the mounted filesystem, before the propagation check.
 	id := mountguard.UnknownID
+	var idErr error
 	if p.keyFile != "" {
 		// Read the ID first: after the check another mount of this volume may be at the target.
-		var idErr error
 		id, idErr = p.newMountID(ctx, device, target)
 		if finding := p.checkKeyFileAgainstMountedFilesystem(ctx, target, lvs); finding != nil {
 			return p.unwindKeyFileRefusal(ctx, device, target, id, idErr, finding)
@@ -1219,12 +1219,25 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Check the mount is visible to the workload's namespace.
-	if verifiedID, finding := p.verifyMountPropagation(ctx, device, target); finding != nil {
-		// The earliest ID is the surest: another mount may have taken the target since.
-		if id == mountguard.UnknownID {
-			id = verifiedID
+	verifiedID, finding := p.verifyMountPropagation(ctx, device, target)
+	if p.keyFile == "" {
+		id = verifiedID
+	}
+	if finding != nil {
+		// After a failed first read the later ID may be another mount's, so it is not used.
+		if idErr != nil {
+			finding = errors.Join(finding, idErr)
 		}
 		return p.unwindUnverifiedMount(ctx, device, target, id, finding)
+	}
+	// The check passed for the mount at the target, which has to be the one made here.
+	if id != mountguard.UnknownID && verifiedID != mountguard.UnknownID && verifiedID != id {
+		return &VolumeError{
+			Op:     opMount,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + ": another mount of it is now at " + strconv.Quote(target),
+			Err:    mountguard.ErrTargetTakenOver,
+		}
 	}
 	return nil
 }
