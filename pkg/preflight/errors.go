@@ -242,7 +242,8 @@ func (e *CapabilityError) Is(target error) bool {
 // It is looked up per (capability, cause) first and falls back to a per-cause
 // answer, so a new capability inherits something useful rather than nothing.
 // For the drbd family lookup the underlying error decides as well: a refused
-// socket whose errno names no cause still has a fix of its own.
+// socket whose errno names no cause still has a fix of its own. So it does for
+// the ethtool reads, whose table speaks of the ioctl.
 // No remedy suggests --privileged as a way around a refusal: that grants every
 // capability, drops the seccomp profile AND the LSM confinement, and exposes
 // every host device, which is the opposite of the deployment this package is
@@ -253,6 +254,15 @@ func (e *CapabilityError) Remedy() string {
 	var refused *genlSocketError
 	if e.Capability == CapabilityDRBDControl && e.Cause == CauseIndeterminate && errors.As(e.Err, &refused) && refused.policyOrKernel {
 		return genericNetlinkRemedy
+	}
+	var unopened *ethtoolSocketError
+	if e.Capability == CapabilityNetAdmin && errors.As(e.Err, &unopened) {
+		switch {
+		case e.Cause == CauseSyscallBlocked:
+			return ethtoolSocketBlockedRemedy
+		case e.Cause == CauseIndeterminate && unopened.policyOrKernel:
+			return ethtoolSocketRemedy
+		}
 	}
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
 		return specific
@@ -282,6 +292,30 @@ func (e *genlSocketError) Error() string {
 
 // Unwrap exposes the errno.
 func (e *genlSocketError) Unwrap() error { return e.err }
+
+// These answer a socket for an ethtool read that could not be opened: refused by a policy, or with an errno that
+// does not say whether a policy or the kernel refused it. Neither names a capability, which was never tested.
+const (
+	ethtoolSocketBlockedRemedy = "A policy refused the socket that an ethtool read needs, so the read was never issued and nothing is known about the capability; granting one will not open the socket. Allow socket (AF_INET) in the seccomp profile the storage component runs under, in a NARROW custom profile; check the LSM profile too if seccomp already permits it. " + neverPrivileged
+
+	ethtoolSocketRemedy = "The socket that an ethtool read needs was refused, so the read was never issued and nothing is known about the capability; granting one will not open the socket. A policy on address families and a kernel without IPv4 give the same error, which does not say which of them it is. Check the policy first: allow AF_INET in RestrictAddressFamilies= of the systemd unit, or in the policy of the container runtime. If the policy allows it, run the node on a kernel with IPv4 networking."
+)
+
+// ethtoolSocketError is a failure to open the socket of an ethtool read. As with genlSocketError, the errno alone
+// cannot say so.
+type ethtoolSocketError struct {
+	err error
+
+	// policyOrKernel is as in genlSocketError.
+	policyOrKernel bool
+}
+
+func (e *ethtoolSocketError) Error() string {
+	return "opening the ethtool socket: " + e.err.Error()
+}
+
+// Unwrap exposes the errno.
+func (e *ethtoolSocketError) Unwrap() error { return e.err }
 
 // remedyKey identifies the most specific remedy: the pair of capability and
 // cause. A map rather than nested switches, so adding a capability is adding
