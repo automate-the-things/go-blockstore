@@ -255,6 +255,11 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 			guard:   Guard{Policy: Shared, Table: &readerTable{id: 6}},
 			wantErr: ErrTargetTakenOver,
 		},
+		// Without an ID nothing shows that another mount took the target.
+		"the table gives no ID any more": {
+			guard:   Guard{Policy: Shared, Table: &readerTable{id: UnknownID}},
+			wantErr: ErrMountUnidentified,
+		},
 		"the unmount itself failed": {
 			guard:       Guard{Policy: Shared, Table: &readerTable{id: 5}},
 			umount:      func(context.Context, string) error { return umountFailed },
@@ -280,6 +285,11 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("Unwind = %v, want it to also report %v", err, tc.wantErr)
+			}
+			for _, other := range []error{ErrTargetTakenOver, ErrMountUnidentified} {
+				if errors.Is(err, other) && !errors.Is(tc.wantErr, other) {
+					t.Errorf("Unwind = %v, want it not to report %v", err, other)
+				}
 			}
 			if called != tc.wantUnmount {
 				t.Errorf("umount called = %v, want %v", called, tc.wantUnmount)
