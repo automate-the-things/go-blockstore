@@ -65,7 +65,7 @@ func (l Liveness) Valid() bool { return l == LivenessHeld || l == LivenessReleas
 // therefore never folded into LivenessReleased — the answer that permits
 // reclaiming an attachment — and never quietly into LivenessHeld either, which
 // would make an outage of the oracle look like a fleet with no orphans.
-var ErrLivenessIndeterminate = errors.New("go-blockstore: whether an attachment's owner is still alive could not be determined")
+var ErrLivenessIndeterminate = errors.New("common: whether an attachment's owner is still alive could not be determined")
 
 // LivenessOracle answers whether the attachment of a volume still has a live
 // owner.

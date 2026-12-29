@@ -56,7 +56,8 @@ var ErrTableCannotReport = errors.New(
 //
 // Unwind reports it for a second mount of the SAME device stacked on the target,
 // and pkg/local's key-file rollback and pkg/drbd's deferred grow for a target
-// where the volume is no longer visible. When another DEVICE is mounted over the target, Unwind reports the
+// where the volume is no longer visible. When another DEVICE is mounted over the
+// target, Unwind reports the
 // mount table's own error instead, mountinfo.ErrNotVisibleThere from the
 // kernel's table. In each case the path is not unmounted, because umount(2)
 // would detach somebody else's mount.

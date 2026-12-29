@@ -35,6 +35,7 @@ func TestSentinelsCarryThePackagePrefix(t *testing.T) {
 		{"ErrHasSnapshots", ErrHasSnapshots},
 		{"ErrProviderNotRegistered", ErrProviderNotRegistered},
 		{"ErrLeaseHeld", ErrLeaseHeld},
+		{"ErrLivenessIndeterminate", ErrLivenessIndeterminate},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
