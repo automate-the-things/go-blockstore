@@ -15,6 +15,7 @@ package local
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -246,6 +247,101 @@ func TestReaperSaysNothingAboutAVolumeWithNoMapping(t *testing.T) {
 	if len(findings) != 0 {
 		t.Fatalf("got %d findings for a volume with no mapping: %+v", len(findings), findings)
 	}
+}
+
+// assertEmptyNotNil: a nil list is null in JSON, which reads as "not known".
+func assertEmptyNotNil(t *testing.T, findings []MappingFinding) {
+	t.Helper()
+	if findings == nil || len(findings) != 0 {
+		t.Errorf("findings = %#v, want an empty list that is not nil", findings)
+	}
+	got, err := json.Marshal(findings)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if string(got) != "[]" {
+		t.Errorf("JSON = %s, want []", got)
+	}
+}
+
+// TestInspectMappingsWithNothingToReportIsAnEmptyList covers both ways a sweep
+// succeeds and finds nothing.
+func TestInspectMappingsWithNothingToReportIsAnEmptyList(t *testing.T) {
+	cases := map[string][]lvFixture{
+		"no volumes":               nil,
+		"a volume with no mapping": {{Name: "data", SizeBytes: gib, Active: true}},
+	}
+	for name, lvs := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProvider(t, newFakeRunner().withLVs(lvs...), onBoot(thisBoot))
+			assertEmptyNotNil(t, mustInspect(t, p))
+		})
+	}
+}
+
+// TestOrphanedWithNoOrphansIsAnEmptyList covers a list with no orphan in it and
+// no list at all.
+func TestOrphanedWithNoOrphansIsAnEmptyList(t *testing.T) {
+	cases := map[string][]MappingFinding{
+		"no findings":     nil,
+		"only a live one": {{VolumeID: "data", Verdict: VerdictLive}},
+	}
+	for name, findings := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertEmptyNotNil(t, Orphaned(findings))
+		})
+	}
+}
+
+// TestAFailedSweepHasNoList: on an error the list stays nil, so it cannot be
+// read as "no orphans". It covers the direct call and the report callback.
+func TestAFailedSweepHasNoList(t *testing.T) {
+	broken := errors.New("broken")
+	noBoot := newTestProvider(t, newFakeRunner(), func(o *Options) {
+		o.bootID = func() (string, error) { return "", broken }
+	})
+	runner := newFakeRunner()
+	runner.on(toolLVS, func([]string, []byte) ([]byte, error) { return nil, broken })
+	noVolumes := newTestProvider(t, runner, onBoot(thisBoot))
+
+	for name, p := range map[string]*Provider{"no boot ID": noBoot, "no volume list": noVolumes} {
+		t.Run(name, func(t *testing.T) {
+			if findings, err := p.InspectMappings(context.Background()); err == nil || findings != nil {
+				t.Errorf("InspectMappings = %#v, %v, want nil and an error", findings, err)
+			}
+			if findings, err := reportedOnce(t, p); err == nil || findings != nil {
+				t.Errorf("reported %#v, %v, want nil and an error", findings, err)
+			}
+		})
+	}
+}
+
+// TestRunReaperReportsAnEmptyList covers what the report callback is handed.
+func TestRunReaperReportsAnEmptyList(t *testing.T) {
+	p := newTestProvider(t, newFakeRunner(), onBoot(thisBoot))
+
+	findings, err := reportedOnce(t, p)
+	if err != nil {
+		t.Fatalf("the sweep failed: %v", err)
+	}
+	assertEmptyNotNil(t, findings)
+}
+
+// reportedOnce runs the reaper for its startup sweep only and returns what it
+// reported.
+func reportedOnce(t *testing.T, p *Provider) (findings []MappingFinding, sweepErr error) {
+	t.Helper()
+	tick := make(chan struct{})
+	close(tick)
+	sweeps := 0
+	err := p.RunReaper(context.Background(), tick, func(f []MappingFinding, err error) {
+		sweeps++
+		findings, sweepErr = f, err
+	})
+	if err != nil || sweeps != 1 {
+		t.Fatalf("RunReaper = %v after %d sweeps, want nil after one", err, sweeps)
+	}
+	return findings, sweepErr
 }
 
 // TestReaperRefusesToSweepWithoutKnowingWhoItIs is the fail-closed direction on

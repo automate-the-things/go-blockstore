@@ -115,9 +115,10 @@ func (f MappingFinding) String() string {
 	return b.String()
 }
 
-// Orphaned returns the findings that are proven orphans.
+// Orphaned returns the findings that are proven orphans. With none, the list is
+// empty and not nil, so that JSON shows [] and not null.
 func Orphaned(findings []MappingFinding) []MappingFinding {
-	var orphans []MappingFinding
+	orphans := []MappingFinding{}
 	for i := range findings {
 		if findings[i].Verdict == VerdictOrphaned {
 			orphans = append(orphans, findings[i])
@@ -143,6 +144,9 @@ func Orphaned(findings []MappingFinding) []MappingFinding {
 // very volume that name encodes. Both come from mechanisms that already fail
 // closed — Mapping and Identity refuse a mapping whose backing device cannot be
 // established rather than guessing.
+//
+// A sweep that finds nothing returns an empty list that is not nil. Only an
+// error comes with a nil one.
 func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error) {
 	lvs, err := p.listLVs(ctx)
 	if err != nil {
@@ -157,7 +161,7 @@ func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error
 		return nil, ownerErr
 	}
 
-	var findings []MappingFinding
+	findings := []MappingFinding{}
 	for i := range lvs {
 		if lvs[i].isSnapshot() {
 			continue
