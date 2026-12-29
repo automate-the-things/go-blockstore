@@ -50,6 +50,15 @@ const (
 	exclusion = `(?:` + exception + `|besides|save|short\s+of|(?:less|rather)\s+than|instead\s+of|without)`
 )
 
+// These are parts of the pattern that finds a condition in front of the flag. A comma ends
+// the condition, unless a second one or an aside such as "on this host" follows it.
+const (
+	sameClause = `(?:[^;:,—]|[;:,—]\S)*`
+	conditions = `\b(?:if|when|whenever|where|unless|(?:as|so)\s+long\s+as|because|since)\b`
+	inReach    = sameClause + `(?:,\s+(?:(?:and|or)\s` + sameClause + `|` +
+		`(?:on|in|at|for|under|during|with)\s` + sameClause + `,\s` + sameClause + `))*`
+)
+
 // These recognize a warning that applies to the flag. They match lower-case
 // text without quotes or emphasis, split at the flag: "before" patterns end
 // where the flag starts and "after" patterns begin where it ends.
@@ -109,6 +118,19 @@ var (
 
 	// refusedAfter is "do not use it" in the sentence that the flag stands in.
 	refusedAfter = regexp.MustCompile(`^[^.!?]*?\b(?:do not|dont|never)\s+use\s+(?:it|this)\b`)
+
+	// conditionBefore is a condition that the flag stands in, with what is in front of it.
+	conditionBefore = regexp.MustCompile(`^(.*)` + conditions + inReach + `$`)
+
+	// notToDo is an instruction, which failureBehind must not take for a failure as in
+	// "mounts do not work".
+	notToDo = regexp.MustCompile(`(?:^[\s+-]*|[;:,(—]\s*(?:(?:so|then|please)\s+)?)(?:do not|dont)\s+\S+|` +
+		`\b(?:do not|dont)\s+use\s+(?:it|this)\b`)
+
+	// askedBefore and refusedWhole are the sentence "if a guide asks for X, do not use it".
+	askedBefore = regexp.MustCompile(`\b(?:if|when|whenever|where)\s` + sameClause +
+		`\b(?:(?:asks?|calls?)\s+for|offers?|recommends?|suggests?)\s+(?:the\s+)?$`)
+	refusedWhole = regexp.MustCompile(`^,\s+(?:then\s+)?(?:do not|dont|never)\s+use\s+(?:it|this)\s*$`)
 
 	// exceptionBehind limits a refusal, so that the flag is offered for the rest.
 	exceptionBehind = regexp.MustCompile(`\b(?:` + exception + `|unless|until)\b|` + turn + `\s*only\s+(?:for|if|when|where|while|during|on|in|to)\b`)
@@ -218,7 +240,8 @@ func privilegedFinding(rel string, line int) Finding {
 // X; X is dangerous", is one warning: the mention that only states the harm needs
 // no second one, whichever comes first. A warning in another sentence, earlier or
 // later, does not excuse it: "never use X. X grants all that is needed" ends with an
-// offer. "X is required" states no harm and is an offer.
+// offer. "X is required" states no harm and is an offer. So is a warning that is the
+// condition of a failure, as in "if X is not allowed, the mount fails".
 func mentionsWithoutWarning(block []string) []int {
 	var text strings.Builder
 	var lineOf []int // the line of each mention
@@ -238,8 +261,10 @@ func mentionsWithoutWarning(block []string) []int {
 	warned := false
 	for i, line := range lineOf {
 		before, behind := parts[i], parts[i+1]
+		// A failure can be stated past the next mention, so this reads the whole sentence.
+		isDemand := isConditionOfFailure(strings.Join(parts[:i+1], privilegedFlag), strings.Join(parts[i+1:], privilegedFlag))
 		switch {
-		case warnsBefore(before, behind) || warnsAfter(before, behind):
+		case !isDemand && (warnsBefore(before, behind) || warnsAfter(before, behind)):
 			warned = true
 		case !clauseStart.MatchString(before) || !harmAfter.MatchString(behind) || takenBack(behind):
 			offers = append(offers, line)
@@ -311,6 +336,30 @@ func needBehind(behind string) bool {
 	return failureBehind.MatchString(noFailure.ReplaceAllString(restOfSentence(behind), ""))
 }
 
+// isConditionOfFailure reports whether the flag stands in the condition of a failure, as in
+// "if X is not allowed, the mount fails" and "the mount fails if X is not allowed". What
+// reads as a warning there tells the reader that the flag is needed. What is not clear
+// counts as a failure.
+func isConditionOfFailure(before, behind string) bool {
+	lead := conditionBefore.FindStringSubmatch(lastSentence(before))
+	if lead == nil {
+		return false
+	}
+	// "Is not allowed" is the condition itself, and a failure only when it is said again.
+	behind = behind[len(warningAfter.FindString(behind)):]
+	return slices.ContainsFunc([]string{lead[1], restOfSentence(behind)}, func(text string) bool {
+		return needBehind(notToDo.ReplaceAllString(text, "~"))
+	})
+}
+
+// lastSentence returns the text behind the last sentence that ends in it.
+func lastSentence(text string) string {
+	if ends := sentenceEnd.FindAllStringIndex(text, -1); len(ends) > 0 {
+		return text[ends[len(ends)-1][1]:]
+	}
+	return text
+}
+
 // restOfSentence returns text up to the end of its first sentence.
 func restOfSentence(text string) string {
 	if end := sentenceEnd.FindStringIndex(text); end != nil {
@@ -333,7 +382,8 @@ func takenBack(behind string) bool {
 
 // warnsAfter reports whether the text behind the flag refuses it. "Do not use it" in
 // a later clause can limit an offer, as in "use X for this, but do not use it for
-// that". There it counts only behind a harm that the flag itself is said to do.
+// that". There it counts only behind a harm that the flag itself is said to do, or where
+// it is all that the sentence says to somebody who is asked for the flag.
 func warnsAfter(before, behind string) bool {
 	if isExcluded(before) {
 		return false
@@ -351,7 +401,8 @@ func warnsAfter(before, behind string) bool {
 	if !clauseBreak.MatchString(behind[:refused[1]]) {
 		return true
 	}
-	return clauseStart.MatchString(before) && harmAfter.MatchString(behind)
+	return clauseStart.MatchString(before) && harmAfter.MatchString(behind) ||
+		askedBefore.MatchString(lastSentence(before)) && refusedWhole.MatchString(restOfSentence(behind))
 }
 
 // These recognize where a block starts, so that a warning does not reach past
