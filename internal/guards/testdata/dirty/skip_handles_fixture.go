@@ -57,8 +57,8 @@ func HandleShort() bool {
 	return check.Short()
 }
 
-// The receiver type and the constructor are declared in another file, so only
-// the conventional name identifies this handle.
+// The receiver type and the constructor are declared in another file of the
+// package.
 func (s *declaredElsewhere) HandleUnresolved() {
 	t := newHandleElsewhere()
 	t.Skip("a type from another file under a conventional name")
@@ -78,4 +78,9 @@ func HandleOtherNames(b benchElsewhere, f fuzzElsewhere, tb handleElsewhere) {
 	b.Skip("b")
 	f.Skip("f")
 	tb.Skip("tb")
+}
+
+// The type is an alias of another file, and the name is not a conventional one.
+func HandleUnusualName(handle handleElsewhere) {
+	handle.SkipNow()
 }

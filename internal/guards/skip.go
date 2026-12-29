@@ -21,6 +21,8 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -34,7 +36,7 @@ var skipMethods = map[string]struct{}{
 }
 
 // skipReceivers are the identifiers a testing handle conventionally has. They
-// decide only where the file itself does not settle the receiver's type.
+// decide only where the package itself does not settle the receiver's type.
 var skipReceivers = map[string]struct{}{
 	"t":  {},
 	"b":  {},
@@ -71,76 +73,155 @@ var skipReceivers = map[string]struct{}{
 // # How a testing handle is recognized
 //
 // By its declared type, whatever its name: a parameter, a variable or a struct
-// field of type *testing.T, *testing.B, *testing.F or testing.TB. Each file is
-// resolved alone, so a type declared in another file is unknown here, and the
-// conventional names in skipReceivers decide for it.
+// field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
+// a package are resolved together, in every combination their build tags allow.
+// Other packages are not read, and the conventional names in skipReceivers
+// decide for a type declared there.
 func SkipGuards() Scanner {
 	return Scanner{
 		Name: "no-runtime-skip",
 		What: "a test that skips at run time reports success without having run",
-		Scan: func(root string) (Result, error) {
-			return scanFiles(root, func(rel string) bool {
-				return hasExt(rel, ".go")
-			}, scanGoForSkips)
-		},
+		Scan: scanTreeForSkips,
 	}
 }
 
-// scanGoForSkips parses one file and reports every runtime skip in it.
-func scanGoForSkips(root, rel string) ([]Finding, error) {
+// skipFile is one parsed file and the calls in it that can be a runtime skip.
+type skipFile struct {
+	rel    string
+	syntax *ast.File
+	calls  []*skipCall
+}
+
+// skipCall is a call of a method with a watched name.
+type skipCall struct {
+	call      *ast.CallExpr
+	selector  *ast.SelectorExpr
+	isTesting bool
+}
+
+// scanTreeForSkips parses each file of the tree once and reports every runtime
+// skip. A file that cannot be read is an error beside the findings of the others.
+func scanTreeForSkips(root string) (Result, error) {
+	names, err := walk(root, func(rel string) bool { return hasExt(rel, ".go") })
+	if err != nil {
+		return Result{}, err
+	}
+
+	type packageKey struct{ dir, name string }
+	var (
+		fset     = token.NewFileSet()
+		result   Result
+		failures []error
+		files    []*skipFile
+		keys     []packageKey
+		packages = map[packageKey][]*skipFile{}
+	)
+	for _, rel := range names {
+		file, err := parseSkipFile(fset, root, rel)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		result.Examined = append(result.Examined, rel)
+		files = append(files, file)
+		key := packageKey{path.Dir(rel), file.syntax.Name.Name}
+		if packages[key] == nil {
+			keys = append(keys, key)
+		}
+		packages[key] = append(packages[key], file)
+	}
+
+	for _, key := range keys {
+		if err := resolvePackage(fset, packages[key]); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", key.dir, err))
+		}
+	}
+	for _, file := range files {
+		result.Findings = append(result.Findings, file.findings(fset)...)
+	}
+	return result, errors.Join(failures...)
+}
+
+// parseSkipFile parses one file and collects its calls with a watched name.
+func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	// #nosec G304 -- rel comes from walk over the repository tree, not from a
 	// caller; the scanner's whole job is to read the repository's own files.
 	source, err := os.ReadFile(filepathJoin(root, rel))
 	if err != nil {
 		return nil, err
 	}
-
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, rel, source, parser.ParseComments)
+	syntax, err := parser.ParseFile(fset, rel, source, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		// An unparsable file is a scan failure for the caller, never zero findings.
 		return nil, err
 	}
 
-	uses, err := resolveUses(fset, file)
-	if err != nil {
-		return nil, err
+	file := &skipFile{rel: rel, syntax: syntax}
+	ast.Inspect(syntax, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+				if _, watched := skipMethods[selector.Sel.Name]; watched {
+					file.calls = append(file.calls, &skipCall{call: call, selector: selector})
+				}
+			}
+		}
+		return true
+	})
+	return file, nil
+}
+
+// resolvePackage marks the calls that belong to the testing package in at least
+// one build of the package. When the builds cannot be told apart, each file is
+// resolved alone and the error is returned.
+func resolvePackage(fset *token.FileSet, files []*skipFile) error {
+	if !slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.calls) > 0 }) {
+		return nil
 	}
+	builds, buildsErr := packageBuilds(files)
+	if buildsErr != nil {
+		for _, file := range files {
+			builds = append(builds, []*skipFile{file})
+		}
+	}
+	for _, build := range builds {
+		uses, err := resolveUses(fset, build)
+		if err != nil {
+			return errors.Join(buildsErr, err)
+		}
+		for _, file := range build {
+			for _, call := range file.calls {
+				call.isTesting = call.isTesting || isTestingCall(call.selector, uses)
+			}
+		}
+	}
+	return buildsErr
+}
 
+// findings reports the calls that resolvePackage marked.
+func (f *skipFile) findings(fset *token.FileSet) []Finding {
 	var findings []Finding
-	ast.Inspect(file, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
+	for _, call := range f.calls {
+		if !call.isTesting {
+			continue
 		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		method := selector.Sel.Name
-		if _, watched := skipMethods[method]; !watched || !isTestingCall(selector, uses) {
-			return true
-		}
-
-		message := types.ExprString(selector) + " makes this test report SUCCESS without having run. " +
+		message := types.ExprString(call.selector) + " makes this test report SUCCESS without having run. " +
 			"Fix the environment, or gate the test behind a declared build tag whose tier actually provides " +
 			"what it needs (conventions/testing-guidelines.md §No Skip Guards)."
-		if method == "Short" {
+		if call.selector.Sel.Name == "Short" {
 			message = "testing.Short() gates a test on a flag, which is a runtime skip by another name. " +
 				"Gate it behind a declared build tag whose tier provides the dependency, or fix the environment " +
 				"(conventions/testing-guidelines.md §No Skip Guards)."
 		}
 		findings = append(findings, Finding{
-			File: rel, Line: fset.Position(call.Pos()).Line, Message: message,
+			File: f.rel, Line: fset.Position(call.call.Pos()).Line, Message: message,
 		})
-		return true
-	})
-	return findings, nil
+	}
+	return findings
 }
 
 // isTestingCall reports whether a selector with a watched name belongs to the
 // testing package: by the declaration it resolves to, or by the receiver's
-// conventional name when the file does not settle that.
+// conventional name when the package does not settle that.
 func isTestingCall(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object) bool {
 	if object := uses[selector.Sel]; object != nil {
 		if object.Pkg() != nil && object.Pkg().Path() == testingPath {
@@ -149,7 +230,7 @@ func isTestingCall(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object)
 		if !isInterfaceMethod(object) {
 			return false
 		}
-		// An interface declared in the file can still hold a testing handle.
+		// An interface declared in the package can still hold a testing handle.
 	}
 
 	receiver, ok := selector.X.(*ast.Ident)
@@ -173,13 +254,17 @@ func isInterfaceMethod(object types.Object) bool {
 	return receiver != nil && types.IsInterface(receiver.Type())
 }
 
-// resolveUses maps the identifiers of one file to what they refer to, as far as
-// the file alone and the testing package settle it. Everything else has no
-// entry: type errors are expected, since the rest of the package is not read.
-func resolveUses(fset *token.FileSet, file *ast.File) (map[*ast.Ident]types.Object, error) {
+// resolveUses maps the identifiers of one build of a package to what they refer
+// to, as far as its files and the testing package settle it. Everything else
+// has no entry: type errors are expected, since no other import is read.
+func resolveUses(fset *token.FileSet, files []*skipFile) (map[*ast.Ident]types.Object, error) {
 	stub, err := testingStub()
 	if err != nil {
 		return nil, err
+	}
+	syntax := make([]*ast.File, len(files))
+	for i, file := range files {
+		syntax[i] = file.syntax
 	}
 	info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
 	config := types.Config{
@@ -188,7 +273,7 @@ func resolveUses(fset *token.FileSet, file *ast.File) (map[*ast.Ident]types.Obje
 		Error:       func(error) {},
 	}
 	var typeError types.Error
-	if _, err := config.Check(file.Name.Name, fset, []*ast.File{file}, info); err != nil && !errors.As(err, &typeError) {
+	if _, err := config.Check(syntax[0].Name.Name, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
 		return nil, err
 	}
 	return info.Uses, nil
