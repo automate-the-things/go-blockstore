@@ -17,6 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"go/token"
+	"go/types"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -99,9 +102,9 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 		},
 		"an interface of the package": {
 			map[string]string{
-				"types.go": "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tShort() bool\n}\n",
-				"use.go": "package p\n\nfunc use(t, b, f, tb, handle elsewhere) {\n\tt.SkipNow()\n\tb.SkipNow()\n\tf.SkipNow()\n" +
-					"\ttb.SkipNow()\n\thandle.SkipNow()\n\tt.Short()\n}\n",
+				"types.go": "package p\n\ntype elsewhere interface{ SkipNow() }\n\ntype short interface{ Short() bool }\n",
+				"use.go": "package p\n\nfunc use(t, b, f, tb, handle elsewhere, s short) {\n\tt.SkipNow()\n\tb.SkipNow()\n\tf.SkipNow()\n" +
+					"\ttb.SkipNow()\n\thandle.SkipNow()\n\ts.Short()\n}\n",
 			}, []string{"use.go:4", "use.go:5", "use.go:6", "use.go:7", "use.go:8"},
 		},
 		"an interface with the methods of a handle": {
@@ -297,6 +300,105 @@ func TestSkipGuardsReadsReferences(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsComparesTheWholeInterface: one method of a testing handle does not make
+// an interface one. Some handle must have them all.
+func TestSkipGuardsComparesTheWholeInterface(t *testing.T) {
+	const (
+		isSkip  = "makes this test report SUCCESS"
+		unknown = "cannot tell what the receiver is"
+		read    = "package p\n\nimport \"testing\"\n\nvar _ testing.TB\n\n"
+		unread  = "package p\n\nimport \"example.com/other\"\n\nvar _ other.T\n\n"
+		use     = "\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+	)
+	for name, tc := range map[string]struct{ source, message string }{
+		"a lexer":                      {read + "type Token int\n\ntype elsewhere interface {\n\tSkipNow()\n\tToken() Token\n}" + use, ""},
+		"a lexer with unread tokens":   {unread + "type elsewhere interface {\n\tSkipNow()\n\tToken() other.Token\n}" + use, ""},
+		"an unexported method":         {read + "type elsewhere interface {\n\tSkipNow()\n\tprivate()\n}" + use, ""},
+		"Helper":                       {read + "type elsewhere interface {\n\tSkipNow()\n\tHelper()\n}" + use, isSkip},
+		"Name":                         {read + "type elsewhere interface {\n\tSkipNow()\n\tName() string\n}" + use, isSkip},
+		"Name with another result":     {read + "type elsewhere interface {\n\tSkipNow()\n\tName() []byte\n}" + use, ""},
+		"Name with an unread result":   {unread + "type elsewhere interface {\n\tSkipNow()\n\tName() other.Name\n}" + use, unknown},
+		"Context with an unread type":  {strings.Replace(unread, "example.com/other", "context", 1) + "type elsewhere interface {\n\tSkipNow()\n\tContext() context.Context\n}" + use, unknown},
+		"Context with an own type":     {read + "type Context int\n\ntype elsewhere interface {\n\tSkipNow()\n\tContext() Context\n}" + use, ""},
+		"unread types inside others":   {unread + "type elsewhere interface {\n\tSkipNow()\n\tCleanup(func(map[other.T]int, *other.T))\n}" + use, unknown},
+		"methods of a benchmark":       {read + "type elsewhere interface {\n\tSkipNow()\n\tLoop() bool\n\tRunParallel(func(*testing.PB))\n}" + use, isSkip},
+		"methods of two handles":       {read + "type elsewhere interface {\n\tSkipNow()\n\tLoop() bool\n\tParallel()\n}" + use, ""},
+		"testing.TB":                   {read + "type elsewhere interface{ testing.TB }" + use, isSkip},
+		"testing.TB with a method":     {read + "type elsewhere interface {\n\ttesting.TB\n\tToken() int\n}" + use, isSkip},
+		"a lexer below":                {read + "type base interface{ SkipNow() }\n\ntype elsewhere interface {\n\tbase\n\tToken() int\n}" + use, ""},
+		"a handle below":               {read + "type base interface{ SkipNow() }\n\ntype elsewhere interface {\n\tbase\n\tHelper()\n}" + use, isSkip},
+		"an unread interface":          {unread + "type elsewhere interface {\n\tother.T\n\tSkipNow()\n}" + use, unknown},
+		"an unread interface below":    {unread + "type base interface{ other.T }\n\ntype elsewhere interface {\n\tbase\n\tSkipNow()\n}" + use, unknown},
+		"an unread interface, renamed": {unread + "type base other.T\n\ntype elsewhere interface {\n\tbase\n\tSkipNow()\n}" + use, unknown},
+		"a lexer with an unread part":  {unread + "type elsewhere interface {\n\tother.T\n\tSkipNow()\n\tToken() int\n}" + use, ""},
+		"a circle":                     {read + "type base interface{ elsewhere }\n\ntype elsewhere interface {\n\tbase\n\tSkipNow()\n}" + use, unknown},
+		"a constraint":                 {read + "type base interface {\n\tSkipNow()\n\tToken() int\n}\n\nfunc use[H base](handle H) { handle.SkipNow() }\n", ""},
+		"a handle in a struct":         {read + "type base interface{ SkipNow() }\n\ntype inner struct{ base }\n\ntype elsewhere struct {\n\tint\n\t*inner\n}" + use, isSkip},
+		"a lexer in a struct":          {read + "type base interface {\n\tSkipNow()\n\tToken() int\n}\n\ntype inner struct{ base }\n\ntype elsewhere struct {\n\tint\n\t*inner\n}" + use, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{"use.go": tc.source}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if tc.message == "" {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || !strings.Contains(result.Findings[0].Message, tc.message) {
+				t.Errorf("findings = %v, want one that says %q", result.Findings, tc.message)
+			}
+		})
+	}
+}
+
+// TestTestingSourceHasEveryMethod: a method that the scanner does not know makes a
+// handle look like something else, so its list must follow the Go release.
+func TestTestingSourceHasEveryMethod(t *testing.T) {
+	stub, err := testingStub()
+	if err != nil {
+		t.Fatalf("testingStub: %v", err)
+	}
+	unread := regexp.MustCompile(`\b(?:context|io|time)\.`)
+	for _, handle := range []any{(*testing.T)(nil), (*testing.B)(nil), (*testing.F)(nil)} {
+		value := reflect.ValueOf(handle)
+		name := value.Type().Elem().Name()
+
+		var want, got []string
+		for i := range value.NumMethod() {
+			method := value.Type().Method(i).Name
+			want = append(want, method)
+
+			// The scan of an interface with this one method compares its signature.
+			signature := strings.TrimPrefix(value.Method(i).Type().String(), "func")
+			source := "package p\n\nimport \"testing\"\n\nvar _ testing.TB\n\ntype one interface{ " + method + signature + " }\n\n" +
+				"func use(handle interface{ one; SkipNow() }) { handle.SkipNow() }\n"
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{"use.go": source}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			message := "makes this test report SUCCESS"
+			if unread.MatchString(signature) {
+				message = "cannot tell what the receiver is"
+			}
+			if len(result.Findings) != 1 || !strings.Contains(result.Findings[0].Message, message) {
+				t.Errorf("%s.%s%s: findings = %v, want one that says %q", name, method, signature, result.Findings, message)
+			}
+		}
+		methods := types.NewMethodSet(types.NewPointer(stub.Scope().Lookup(name).Type()))
+		for method := range methods.Methods() {
+			got = append(got, method.Obj().Name())
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("testingSource gives %s the methods %v, want %v", name, got, want)
+		}
+	}
+}
+
 // TestSkipGuardsReadsADotImport: with a dot import of testing, Short stands without the
 // name of the package. Only the function of testing counts, and nothing else of that name.
 func TestSkipGuardsReadsADotImport(t *testing.T) {
@@ -382,8 +484,12 @@ func TestSkipGuardsNamesTheSkipBeforeTheOpenQuestion(t *testing.T) {
 
 // TestResolveUsesWithoutFiles: a build can be empty, and that is not a failure.
 func TestResolveUsesWithoutFiles(t *testing.T) {
-	if uses, _, err := resolveUses(token.NewFileSet(), nil); err != nil || len(uses) != 0 {
-		t.Errorf("resolveUses = %v, %v; want no uses and no error", uses, err)
+	info, _, err := resolveUses(token.NewFileSet(), nil)
+	if err != nil {
+		t.Fatalf("resolveUses: %v", err)
+	}
+	if len(info.Uses) != 0 {
+		t.Errorf("resolveUses = %v, want no uses", info.Uses)
 	}
 }
 
