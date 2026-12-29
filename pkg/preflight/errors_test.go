@@ -16,7 +16,6 @@ package preflight
 import (
 	"context"
 	"errors"
-	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -185,26 +184,25 @@ func TestMountRemedyDoesNotOverstateTheWitness(t *testing.T) {
 	}
 }
 
-// TestDRBDRemedyCoversAKernelWithoutGenericNetlink: an absent family and a refused socket are one
-// cause with different fixes, and each remedy gives only its own.
-func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
-	module := []string{"drbd kernel module is not loaded", "modprobe drbd"}
-	socket := []string{
+// drbdRemedyModule and drbdRemedySocket are what the two remedies of the family lookup have to say.
+var (
+	drbdRemedyModule = []string{"drbd kernel module is not loaded", "modprobe drbd"}
+	drbdRemedySocket = []string{
 		"never reached the registry", "nothing is known about the drbd module", "loading drbd will not fix this",
 		"does not say which", "AF_NETLINK", "RestrictAddressFamilies=", "container runtime",
 		"kernel with networking and generic netlink",
 	}
-	for name, tc := range map[string]struct {
-		err       error
-		want, not []string
-	}{
-		"the family is absent":          {syscall.ENOENT, module, append([]string{"address family", "protocol"}, socket...)},
-		"no underlying error":           {nil, module, append([]string{"address family", "protocol"}, socket...)},
-		"an error without an errno":     {errors.New("no such family"), module, socket},
-		"the address family is missing": {syscall.EAFNOSUPPORT, socket, append([]string{"modprobe"}, module...)},
-		"the protocol is missing":       {syscall.EPROTONOSUPPORT, socket, append([]string{"modprobe"}, module...)},
-		"a wrapped errno of the socket": {os.NewSyscallError("socket", syscall.EAFNOSUPPORT), socket, append([]string{"modprobe"}, module...)},
-	} {
+)
+
+// drbdRemedyCase is an error of the family lookup and what its remedy must and must not say.
+type drbdRemedyCase struct {
+	err       error
+	want, not []string
+}
+
+func checkDRBDRemedies(t *testing.T, cases map[string]drbdRemedyCase) {
+	t.Helper()
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: tc.err}).Remedy()
 			for _, want := range tc.want {
@@ -221,7 +219,17 @@ func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
 	}
 }
 
-// TestASocketErrnoChangesOnlyTheDRBDRemedy: the errno picks the text for the family lookup alone.
+// TestDRBDRemedyForAnAbsentFamily: an absent family and a refused socket are one cause with
+// different fixes, and this one gives only the module's.
+func TestDRBDRemedyForAnAbsentFamily(t *testing.T) {
+	notSocket := append([]string{"address family", "protocol"}, drbdRemedySocket...)
+	checkDRBDRemedies(t, map[string]drbdRemedyCase{
+		"the family is absent":      {syscall.ENOENT, drbdRemedyModule, notSocket},
+		"no underlying error":       {nil, drbdRemedyModule, notSocket},
+		"an error without an errno": {errors.New("no such family"), drbdRemedyModule, drbdRemedySocket},
+	})
+}
+
 // TestTheSocketRemedyNamesThePolicyBeforeTheKernel: a policy and a kernel refuse the socket with the
 // same errno, and the policy is the cheaper one to check.
 func TestTheSocketRemedyNamesThePolicyBeforeTheKernel(t *testing.T) {
@@ -233,18 +241,6 @@ func TestTheSocketRemedyNamesThePolicyBeforeTheKernel(t *testing.T) {
 	}
 	if strings.Contains(remedy, "This kernel offers no") {
 		t.Errorf("the remedy blames the kernel, which the errno does not establish:\n%s", remedy)
-	}
-}
-
-func TestASocketErrnoChangesOnlyTheDRBDRemedy(t *testing.T) {
-	for _, key := range []remedyKey{
-		{CapabilityDeviceMapper, CauseKernelUnsupported},
-		{CapabilityDRBDControl, CauseSyscallBlocked},
-	} {
-		remedy := (&CapabilityError{Capability: key.capability, Cause: key.cause, Err: syscall.EAFNOSUPPORT}).Remedy()
-		if remedy != remedies[key] {
-			t.Errorf("%s/%s with a socket errno got another remedy:\n%s", key.capability, key.cause, remedy)
-		}
 	}
 }
 
@@ -274,32 +270,28 @@ func TestRemedyForAnUnknownCauseSaysSoRatherThanGuessing(t *testing.T) {
 	}
 }
 
+// checkPrivilegedAdvice: a mention of --privileged or of seccomp=unconfined is a warning or points at a narrow profile.
+func checkPrivilegedAdvice(t *testing.T, name, remedy string) {
+	t.Helper()
+	if strings.Contains(remedy, "--privileged") && !strings.Contains(remedy, "Do NOT use --privileged") {
+		t.Errorf("%s mentions --privileged without warning against it:\n%s", name, remedy)
+	}
+	if strings.Contains(remedy, "seccomp=unconfined") &&
+		!strings.Contains(remedy, "narrow") && !strings.Contains(remedy, "NARROW") {
+		t.Errorf("%s offers seccomp=unconfined without pointing at a narrow profile first:\n%s", name, remedy)
+	}
+}
+
 // TestNoRemedyEverRecommendsPrivileged: every mention of --privileged in a remedy is a warning against it.
 func TestNoRemedyEverRecommendsPrivileged(t *testing.T) {
-	check := func(t *testing.T, name, remedy string) {
-		t.Helper()
-		if strings.Contains(remedy, "--privileged") && !strings.Contains(remedy, "Do NOT use --privileged") {
-			t.Errorf("%s mentions --privileged without warning against it:\n%s", name, remedy)
-		}
-		if strings.Contains(remedy, "seccomp=unconfined") &&
-			!strings.Contains(remedy, "narrow") && !strings.Contains(remedy, "NARROW") {
-			t.Errorf("%s offers seccomp=unconfined without pointing at a narrow profile first:\n%s", name, remedy)
-		}
-	}
-
 	for key, remedy := range remedies {
 		t.Run(string(key.capability)+"/"+string(key.cause), func(t *testing.T) {
-			check(t, "the remedy", remedy)
-		})
-	}
-	for _, errno := range []error{syscall.EAFNOSUPPORT, syscall.EPROTONOSUPPORT} {
-		t.Run("drbd without generic netlink/"+errno.Error(), func(t *testing.T) {
-			check(t, "the remedy", (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: errno}).Remedy())
+			checkPrivilegedAdvice(t, "the remedy", remedy)
 		})
 	}
 	for cause, remedy := range causeRemedies {
 		t.Run("fallback/"+string(cause), func(t *testing.T) {
-			check(t, "the fallback remedy", remedy)
+			checkPrivilegedAdvice(t, "the fallback remedy", remedy)
 		})
 	}
 }
