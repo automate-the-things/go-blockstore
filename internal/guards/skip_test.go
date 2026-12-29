@@ -354,6 +354,76 @@ func TestSkipGuardsComparesTheWholeInterface(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsComparesTheTypesOfThePackage: a type that embeds a testing handle can
+// have methods that no bare handle has, so it is compared with the interface as well.
+func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
+	const (
+		isSkip  = "makes this test report SUCCESS"
+		unknown = "cannot tell what the receiver is"
+		read    = "package p\n\nimport \"testing\"\n\n"
+		unread  = "package p\n\nimport (\n\t\"testing\"\n\n\t\"example.com/other\"\n)\n\nvar _ other.T\n\n"
+		volume  = "\n\nfunc (suite) VolumeID() string { return \"\" }\n"
+		plain   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		tokens  = "package p\n\nimport \"example.com/other\"\n\ntype elsewhere interface {\n\tSkipNow()\n\tToken() other.Token\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+	)
+	for name, tc := range map[string]struct {
+		use, types, message string
+	}{
+		"a handle":                   {plain, read + "type suite struct{ *testing.T }" + volume, isSkip},
+		"a handle by value":          {plain, read + "type suite struct{ testing.B }" + volume, isSkip},
+		"a method of the pointer":    {plain, read + "type suite struct{ *testing.T }\n\nfunc (*suite) VolumeID() string { return \"\" }\n", isSkip},
+		"testing.TB":                 {plain, read + "type suite struct{ testing.TB }" + volume, isSkip},
+		"an interface of testing.TB": {plain, read + "type base interface{ testing.TB }\n\ntype suite struct{ base }" + volume, isSkip},
+		"testing.TB and its Helper": {
+			strings.Replace(plain, "SkipNow()\n", "SkipNow()\n\tHelper()\n", 1), read + "type suite struct{ testing.TB }" + volume, isSkip,
+		},
+		"two types deep":              {plain, read + "type base struct{ *testing.T }\n\ntype suite struct{ *base }" + volume, isSkip},
+		"a method of the type below":  {plain, read + "type suite struct{ *testing.T }" + volume + "\ntype outer struct{ suite }\n", isSkip},
+		"a type in a function":        {plain, read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nfunc make() any {\n\ttype suite struct {\n\t\t*testing.T\n\t\tvolume\n\t}\n\treturn suite{}\n}\n", isSkip},
+		"a method that is missing":    {plain, read + "type suite struct{ *testing.T }\n", ""},
+		"a method of another result":  {plain, read + "type suite struct{ *testing.T }\n\nfunc (suite) VolumeID() int { return 0 }\n", ""},
+		"a field that is no method":   {plain, read + "type suite struct {\n\t*testing.T\n\tVolumeID func() string\n}\n", ""},
+		"a lexer beside a handle":     {plain, read + "type suite struct{ *testing.T }\n\ntype lexer struct{}\n\nfunc (lexer) SkipNow() {}\n\nfunc (lexer) VolumeID() string { return \"\" }\n", ""},
+		"a SkipNow of its own":        {plain, read + "type suite struct{ *testing.T }\n\nfunc (suite) SkipNow() {}" + volume, ""},
+		"a build without the call":    {"//go:build x\n\n" + plain, "//go:build !x\n\n" + read + "type suite struct{ *testing.T }" + volume, ""},
+		"a signature with a type":     {tokens, unread + "type suite struct{ *testing.T }\n\nfunc (suite) Token() other.Token { return nil }\n", unknown},
+		"a signature of another size": {tokens, read + "type suite struct{ *testing.T }\n\nfunc (suite) Token() int { return 0 }\n", unknown},
+		"an unread type beside it":    {plain, unread + "type suite struct {\n\t*testing.T\n\tother.Volume\n}\n", unknown},
+		"an unread type below it":     {plain, unread + "type base struct{ *other.Volume }\n\ntype suite struct {\n\t*testing.T\n\t*base\n}\n", unknown},
+		"a type that embeds itself":   {plain, read + "type suite struct {\n\t*testing.T\n\t*suite\n}\n", ""},
+
+		"a generic type":                {plain, read + "type suite[V any] struct {\n\t*testing.T\n\tvalue V\n}\n\nfunc (suite[V]) VolumeID() string { return \"\" }\n", isSkip},
+		"a generic type with a result":  {plain, read + "type suite[V any] struct{ *testing.T }\n\nfunc (suite[V]) VolumeID() (id V) { return id }\n", unknown},
+		"a generic type inside another": {strings.Replace(plain, "VolumeID() string", "VolumeID() list[string]", 1), read + "type list[V any] []V\n\ntype suite[V any] struct{ *testing.T }\n\nfunc (suite[V]) VolumeID() list[V] { return nil }\n", unknown},
+		"a generic type with a value":   {plain, read + "type base[V any] struct{ *testing.T }\n\nfunc (base[V]) VolumeID() (id V) { return id }\n\ntype suite struct{ base[string] }\n", isSkip},
+		"an interface with a result of any type": {
+			"package p\n\ntype elsewhere[V any] interface {\n\tSkipNow()\n\tVolumeID() V\n}\n\nfunc use[V any](handle elsewhere[V]) { handle.SkipNow() }\n",
+			read + "type suite struct{ *testing.T }" + volume, unknown,
+		},
+
+		// The limits that the comment of SkipGuards states.
+		"a type of another package":  {plain, unread + "type suite struct{ *other.Suite }" + volume, ""},
+		"a type without a name":      {plain, read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nvar suite = struct {\n\t*testing.T\n\tvolume\n}{}\n", ""},
+		"an own interface inside it": {plain, read + "type base interface{ SkipNow() }\n\nvar _ base = (*testing.T)(nil)\n\ntype suite struct{ base }" + volume, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{"use.go": tc.use, "types.go": tc.types}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if tc.message == "" {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || result.Findings[0].File != "use.go" || !strings.Contains(result.Findings[0].Message, tc.message) {
+				t.Errorf("findings = %v, want one in use.go that says %q", result.Findings, tc.message)
+			}
+		})
+	}
+}
+
 // TestTestingSourceHasEveryMethod: a method that the scanner does not know makes a
 // handle look like something else, so its list must follow the Go release.
 func TestTestingSourceHasEveryMethod(t *testing.T) {
@@ -396,6 +466,26 @@ func TestTestingSourceHasEveryMethod(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("testingSource gives %s the methods %v, want %v", name, got, want)
 		}
+	}
+
+	// The handles above have the signatures of testing.TB, so its names are enough.
+	declared, ok := stub.Scope().Lookup("TB").Type().Underlying().(*types.Interface)
+	if !ok || !types.Implements(types.NewPointer(stub.Scope().Lookup("T").Type()), declared) {
+		t.Fatalf("testingSource has no interface TB that T implements")
+	}
+	var want, got []string
+	for method := range reflect.TypeFor[testing.TB]().Methods() {
+		if method.IsExported() {
+			want = append(want, method.Name)
+		}
+	}
+	for method := range declared.Methods() {
+		got = append(got, method.Name())
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("testingSource gives TB the methods %v, want %v", got, want)
 	}
 }
 
@@ -484,7 +574,7 @@ func TestSkipGuardsNamesTheSkipBeforeTheOpenQuestion(t *testing.T) {
 
 // TestResolveUsesWithoutFiles: a build can be empty, and that is not a failure.
 func TestResolveUsesWithoutFiles(t *testing.T) {
-	info, _, err := resolveUses(token.NewFileSet(), nil)
+	info, _, _, err := resolveUses(token.NewFileSet(), nil)
 	if err != nil {
 		t.Fatalf("resolveUses: %v", err)
 	}
