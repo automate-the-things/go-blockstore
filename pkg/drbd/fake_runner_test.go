@@ -757,6 +757,14 @@ func (f *fakeRunner) scriptMount(dev, target string) {
 	f.mounted[dev] = []string{target}
 }
 
+// scriptMounts mounts a device at several targets, oldest first.
+func (f *fakeRunner) scriptMounts(dev string, targets ...string) {
+	f.scriptMount(dev, "")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mounted[dev] = targets
+}
+
 // scriptStatus scripts the one drbdsetup invocation this package makes.
 func (f *fakeRunner) scriptStatus(out string) {
 	f.on(binDRBDSetup, "status", "--json").returns(out)

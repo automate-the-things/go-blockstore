@@ -29,6 +29,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/blkdev"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
@@ -3934,6 +3935,148 @@ func TestMountReadOnlyLeavesTheDeferredGrowOwed(t *testing.T) {
 			}
 			if !meta.FSGrowPending {
 				t.Error("a read-only mount cleared the grow the record owes")
+			}
+		})
+	}
+}
+
+// growIsOwed reports whether the test volume's record owes a filesystem grow.
+func growIsOwed(t *testing.T, p *Provider) bool {
+	t.Helper()
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	return meta.FSGrowPending
+}
+
+// TestMountPaysADeferredGrowAtItsOwnTarget: an older path of the volume is
+// covered by another filesystem, and xfs_growfs there would grow that one.
+func TestMountPaysADeferredGrowAtItsOwnTarget(t *testing.T) {
+	const older = "/mnt/older"
+	p, r, m := newTestProviderWithMounter(t)
+	spec := defaultSpec()
+	spec.FSType = "xfs"
+	provision(t, p, r, spec)
+	oweGrow(t, p)
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "xfs")
+	r.on(binXFSGrowfs, testMountPoint).returns("")
+	r.on(binXFSGrowfs, older).returns("")
+	r.scriptMounts(devicePath(0), older)
+	r.overMount(older, "/dev/other")
+	m.OnMount(func() { r.scriptMounts(devicePath(0), older, testMountPoint) })
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	r.assertRan(t, "xfs_growfs "+testMountPoint)
+	r.assertNotRan(t, "xfs_growfs "+older)
+	assertNoUnmount(t, m)
+	if growIsOwed(t, p) {
+		t.Error("Mount grew the filesystem and left the record owing a grow")
+	}
+}
+
+// TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered: another filesystem
+// lands on the target before the grow. It is neither grown nor unmounted, and
+// the volume still owes its grow, also when an older path of it is visible.
+func TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered(t *testing.T) {
+	const older = "/mnt/older"
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), fsType)
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binXFSGrowfs, older).returns("")
+			m.OnMount(func() {
+				r.scriptMounts(devicePath(0), older, testMountPoint)
+				r.overMount(testMountPoint, "/dev/other")
+			})
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			var refused *VolumeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("Mount = %v, want a *VolumeError refusing the grow", err)
+			}
+			if !errors.Is(err, mountguard.ErrTargetTakenOver) {
+				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoUnmount(t, m)
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although the volume did not grow")
+			}
+		})
+	}
+}
+
+// TestResizeGrowsOnlyWhereTheVolumeIsVisible: a covered path belongs to the
+// filesystem on top of it, so Resize takes a visible path or refuses.
+func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {
+	const covered = "/mnt/covered"
+	for name, tc := range map[string]struct {
+		fsType  string
+		mounts  []string
+		wantRan string
+	}{
+		"xfs with a visible path":   {fsType: "xfs", mounts: []string{covered, testMountPoint}, wantRan: "xfs_growfs " + testMountPoint},
+		"ext4 with a visible path":  {fsType: "ext4", mounts: []string{covered, testMountPoint}, wantRan: "resize2fs " + devicePath(0)},
+		"xfs with no visible path":  {fsType: "xfs", mounts: []string{covered}},
+		"ext4 with no visible path": {fsType: "ext4", mounts: []string{covered}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = tc.fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: "vol1", VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binXFSGrowfs, covered).returns("")
+			r.scriptMounts(devicePath(0), tc.mounts...)
+			r.overMount(covered, "/dev/other")
+
+			err := p.Resize(context.Background(), testVolume, spec.SizeBytes)
+			r.assertNotRan(t, "xfs_growfs "+covered)
+			if tc.wantRan != "" {
+				if err != nil {
+					t.Fatalf("Resize: %v", err)
+				}
+				r.assertRan(t, tc.wantRan)
+				if growIsOwed(t, p) {
+					t.Error("Resize grew the filesystem and left the record owing a grow")
+				}
+				return
+			}
+
+			var refused *VolumeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("Resize = %v, want a *VolumeError refusing the grow", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "e2fsck")
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although the volume did not grow")
 			}
 		})
 	}
