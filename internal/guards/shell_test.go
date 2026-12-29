@@ -482,3 +482,83 @@ func TestFailOpenReadsPastAClosingQuote(t *testing.T) {
 		}
 	}
 }
+
+// TestFailOpenEndsAHereDocumentByItsOperator: only "<<-" lets tabs stand before the
+// word that ends the document. In a recipe the shell never gets those tabs.
+func TestFailOpenEndsAHereDocumentByItsOperator(t *testing.T) {
+	const (
+		comment = "# not cmd || true\n"
+		// Read with a quote open, the second line looks like a comment.
+		behind = "cmd 'one\n# two' || true\n" + comment
+	)
+	inBlock := func(script string) string {
+		text := "      - run: |\n"
+		for _, line := range strings.Split(strings.TrimSuffix(script, "\n"), "\n") {
+			text += "          " + line + "\n"
+		}
+		return text
+	}
+	for name, tc := range map[string]struct {
+		script string
+		want   []int
+	}{
+		"plain, behind the true end":        {"cat <<EOF\n\tEOF\nit's prose\nEOF\n" + behind, []int{6}},
+		"plain, in the body":                {"cat <<EOF\n\tEOF\nit's prose\ncmd 'a # b' || true\nEOF\n" + comment, []int{4}},
+		"plain, two tabs":                   {"cat <<EOF\n\t\tEOF\nit's prose\nEOF\n" + behind, []int{6}},
+		"plain, a quoted word":              {"cat <<'EOF'\n\tEOF\nit's prose\nEOF\n" + behind, []int{6}},
+		"plain, a double-quoted word":       {"cat <<\"EOF\"\n\tEOF\nit's prose\nEOF\n" + behind, []int{6}},
+		"plain, an escaped word":            {"cat <<\\EOF\n\tEOF\nit's prose\nEOF\n" + behind, []int{6}},
+		"plain, a blank before the word":    {"cat << EOF\n\tEOF\nit's prose\nEOF\n" + behind, []int{6}},
+		"plain, in a quoted substitution":   {"x=\"$(cat <<EOF\n\tEOF\nit's a) \"\nEOF\n)\"\n" + behind, []int{7}},
+		"with tabs, behind the end":         {"cat <<-EOF\nit's prose\n\tEOF\n" + behind, []int{5}},
+		"with tabs, an end without a tab":   {"cat <<-EOF\nit's prose\nEOF\n" + behind, []int{5}},
+		"with tabs, in the body":            {"cat <<-EOF\n\tit's prose\n\tcmd 'a # b' || true\n\tEOF\n" + comment, []int{3}},
+		"with tabs, a blank is no tab":      {"cat <<-EOF\n EOF\nit's prose\n\tEOF\n" + behind, []int{6}},
+		"with tabs, a blank after the dash": {"cat <<- 'EOF'\nit's prose\n\t\tEOF\n" + behind, []int{5}},
+		"a plain one, then one with tabs":   {"cmd <<A <<-B\n\tA\nit's prose\nA\nit's prose\n\tB\n" + behind, []int{8}},
+		"one with tabs, then a plain one":   {"cmd <<-A <<B\nit's prose\n\tA\n\tB\nit's prose\nB\n" + behind, []int{8}},
+		"the same word with both operators": {"cmd <<A <<-A\n\tA\nit's prose\nA\n\tA\n" + behind, []int{7}},
+	} {
+		for kind, file := range map[string]struct {
+			name, text string
+			above      int // the lines before the script
+		}{
+			"script": {"a.sh", tc.script, 0}, "run block": {"a.yml", inBlock(tc.script), 1},
+		} {
+			t.Run(name+" in a "+kind, func(t *testing.T) {
+				requireReportedLines(t, file.name, file.text, file.above, tc.want)
+			})
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"plain in a recipe":         {"all:\n\tcat <<EOF\n\tit's prose\n\t\tEOF\n\tcmd 'one\n\t# two' || true\n\t" + comment, []int{6}},
+		"with tabs in a recipe":     {"all:\n\tcat <<-EOF\n\tit's prose\n\t\tEOF\n\tcmd 'one\n\t# two' || true\n\t" + comment, []int{6}},
+		"two in a recipe":           {"all:\n\tcmd <<A <<-B\n\tit's\n\t\tA\n\tit's\n\t\tB\n\tcmd 'one\n\t# two' || true\n", []int{8}},
+		"with tabs in a define":     {"define run\ncat <<-EOF\nit's prose\n\tEOF\ncmd 'one\n# two' || true\nendef\n", []int{6}},
+		"plain in a define, no tab": {"define run\ncat <<EOF\nit's prose\nEOF\ncmd 'one\n# two' || true\nendef\n", []int{6}},
+		"plain on a continued line": {"all:\n\tcat <<EOF; \\\n\t\tEOF\n\tit's prose\n\tEOF\n\tcmd 'one\n\t# two' || true\n", []int{7}},
+	} {
+		t.Run(name, func(t *testing.T) { requireReportedLines(t, "Makefile", tc.text, 0, tc.want) })
+	}
+}
+
+// requireReportedLines scans a tree with one file and compares the lines that are
+// reported, counted from the line behind the first above ones.
+func requireReportedLines(t *testing.T, name, text string, above int, want []int) {
+	t.Helper()
+	result, err := FailOpenShell().Scan(newTree(t, map[string]string{name: text}))
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	var got []int
+	for _, finding := range result.Findings {
+		got = append(got, finding.Line-above)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("reported lines = %v, want %v in %q", got, want, text)
+	}
+}

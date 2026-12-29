@@ -107,6 +107,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //   - a quote that spans lines of a here-document, or lines of YAML outside a
 //     block scalar.
 //   - a here-document whose operator and "`" are on two lines of one quote.
+//   - in a define that is no recipe, that a tab before the end of a "<<" document
+//     keeps it open. In a recipe the shell does not get that tab.
 //   - a swallow behind a "#" that starts a word in a quote which the line opens,
 //     closed or not, when a quote is wrongly taken as open where the line starts.
 //   - in a Makefile, what .RECIPEPREFIX changes, nor that a line with a tab is no
@@ -147,8 +149,8 @@ func (r *shellReader) readText(text string, isShell bool) bool {
 		return swallowsExit(text)
 	case len(r.shell.documents) > 0:
 		r.shell.inWord = false
-		// The body has no quotes. Leading tabs are dropped for "<<-".
-		if strings.TrimLeft(text, "\t") == r.shell.documents[0] {
+		// The body has no quotes.
+		if r.shell.documents[0].isEndedBy(text) {
 			r.shell.documents = r.shell.documents[1:]
 		}
 	default:
@@ -361,7 +363,23 @@ func swallowsExit(code string) bool {
 }
 
 // hereDocument is the operator of a here-document and the word that ends it.
-var hereDocument = regexp.MustCompile(`^<<-?[ \t]*(?:\\?([A-Za-z_][\w.-]*)|'([^']+)'|"([^"]+)")`)
+var hereDocument = regexp.MustCompile(`^<<(-?)[ \t]*(?:\\?([A-Za-z_][\w.-]*)|'([^']+)'|"([^"]+)")`)
+
+// openDocument is a here-document whose end is still to come.
+type openDocument struct {
+	// end is the word that ends it, alone on a line.
+	end string
+	// dropsTabs: the operator is "<<-", so tabs can stand before the end.
+	dropsTabs bool
+}
+
+// isEndedBy reports whether a line of the body is the end of the document.
+func (d openDocument) isEndedBy(line string) bool {
+	if d.dropsTabs {
+		line = strings.TrimLeft(line, "\t")
+	}
+	return line == d.end
+}
 
 // These are what shellState.open can have besides the two quotes.
 const (
@@ -379,8 +397,8 @@ type shellState struct {
 	open []byte
 	// inWord: the line ends within an unquoted word, which the next one carries on.
 	inWord bool
-	// documents has the ends of the here-documents that are still to come.
-	documents []string
+	// documents has the here-documents whose end is still to come.
+	documents []openDocument
 	// isLost: what is open is no longer known.
 	isLost bool
 	// isMake: the text is a recipe, where "$$" stands for "$", and "$(x)" is Make's own.
@@ -431,7 +449,7 @@ func stripShellComment(line string, state *shellState) string {
 		c, top := line[i], state.top()
 		if c == '<' && state.startsDocument(line[:i]) {
 			if word := hereDocument.FindStringSubmatch(line[i:]); word != nil {
-				state.documents = append(state.documents, word[1]+word[2]+word[3])
+				state.documents = append(state.documents, openDocument{end: word[2] + word[3] + word[4], dropsTabs: word[1] != ""})
 			}
 		}
 		switch {
