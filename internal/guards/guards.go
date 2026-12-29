@@ -104,7 +104,8 @@ type Scanner struct {
 	// Scan reads the tree rooted at root and reports what it examined and what
 	// it found. It returns an error only when the SCAN ITSELF failed —
 	// unreadable directory, unparseable file — never for a violation. A scan
-	// that could not run is not a scan that passed.
+	// that could not run is not a scan that passed. A Result beside the error
+	// has what was read and found all the same.
 	Scan func(root string) (Result, error)
 }
 
@@ -245,20 +246,22 @@ func isShellBearing(rel string) bool {
 }
 
 // scanFiles runs scan over every file under root that matches keep, and
-// collects what it examined and what it found.
+// collects what it examined and what it found. It stops at the first file that
+// fails, and returns with the error what it has until then.
 func scanFiles(root string, keep func(rel string) bool, scan func(root, rel string) ([]Finding, error)) (Result, error) {
 	files, err := walk(root, keep)
 	if err != nil {
 		return Result{}, err
 	}
 
-	result := Result{Examined: files}
+	var result Result
 	for _, rel := range files {
 		findings, err := scan(root, rel)
-		if err != nil {
-			return Result{}, err
-		}
 		result.Findings = append(result.Findings, findings...)
+		if err != nil {
+			return result, err
+		}
+		result.Examined = append(result.Examined, rel)
 	}
 	return result, nil
 }

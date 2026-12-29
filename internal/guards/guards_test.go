@@ -936,3 +936,56 @@ func TestPrivilegedReportsEachMentionAtItsLine(t *testing.T) {
 		})
 	}
 }
+
+// TestAScanErrorKeepsWhatWasFound: a file that cannot be read takes nothing away from
+// the files before it, and is not counted as examined.
+func TestAScanErrorKeepsWhatWasFound(t *testing.T) {
+	const swallow = "cmd || true\n"
+	tooLong := strings.Repeat("x", 2*1024*1024) // more than the line buffer holds
+	for name, tc := range map[string]struct {
+		scanner            Scanner
+		files              map[string]string
+		dangling           string // a link to nothing, which not even root can read
+		examined, findings []string
+	}{
+		"a finding, then an error": {
+			scanner: FailOpenShell(), files: map[string]string{"a.sh": swallow, "c.sh": swallow}, dangling: "b.sh",
+			examined: []string{"a.sh"}, findings: []string{"a.sh:1"},
+		},
+		"two files, then an error": {
+			scanner: FailOpenShell(), files: map[string]string{"a.sh": "cmd\n", "b.sh": swallow}, dangling: "c.sh",
+			examined: []string{"a.sh", "b.sh"}, findings: []string{"b.sh:1"},
+		},
+		"an error in the first file": {
+			scanner: FailOpenShell(), files: map[string]string{"b.sh": swallow}, dangling: "a.sh",
+		},
+		"an error behind a finding in one file": {
+			scanner: FailOpenShell(), files: map[string]string{"a.sh": "cmd\n", "b.sh": swallow + tooLong},
+			examined: []string{"a.sh"}, findings: []string{"b.sh:1"},
+		},
+		"another scanner": {
+			scanner: PrivilegedAsRemedy(), files: map[string]string{"a.md": "Run it with --privileged.\n"}, dangling: "b.md",
+			examined: []string{"a.md"}, findings: []string{"a.md:1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := newTree(t, tc.files)
+			if tc.dangling != "" {
+				if err := os.Symlink(filepath.Join(root, "nothing-is-here"), filepath.Join(root, tc.dangling)); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+			}
+
+			result, err := tc.scanner.Scan(root)
+			if err == nil {
+				t.Fatal("Scan = nil, want the error of the file that cannot be read")
+			}
+			if !slices.Equal(result.Examined, tc.examined) {
+				t.Errorf("examined = %v, want %v", result.Examined, tc.examined)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.findings) {
+				t.Errorf("findings = %v, want %v", got, tc.findings)
+			}
+		})
+	}
+}
