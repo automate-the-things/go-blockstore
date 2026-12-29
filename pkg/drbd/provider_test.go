@@ -4261,8 +4261,6 @@ func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
 	}
 }
 
-// TestMountDoesNotGrowAMountItCannotIdentify: a rollback could not tell the mount from
-// another one, so the grow is not tried and the mount stays.
 // noIDTable can report propagation and answers without a mount ID.
 type noIDTable struct{ *fakeRunner }
 
@@ -4271,6 +4269,8 @@ func (n noIDTable) PropagationOf(ctx context.Context, device, target string) (ui
 	return mountguard.UnknownID, shared, spelling, err
 }
 
+// TestMountDoesNotGrowAMountItCannotIdentify: a rollback could not tell the mount from
+// another one, so the grow is not tried and the mount stays.
 func TestMountDoesNotGrowAMountItCannotIdentify(t *testing.T) {
 	for _, fsType := range []string{"ext4", "xfs"} {
 		for name, tc := range map[string]struct {
