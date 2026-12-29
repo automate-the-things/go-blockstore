@@ -27,6 +27,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
@@ -234,6 +235,62 @@ func TestPromoteFormatsNoContainerOnADeviceBlkidCouldNotOpen(t *testing.T) {
 	assertFailedOpen(t, p.Promote(context.Background(), testVolume))
 	assertNotRun(t, r, "luks format /dev/drbd0")
 	assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+}
+
+// TestPromoteFormatsNoContainerOnADeviceItDidNotSee: blkid is as silent about a missing device as about an empty one.
+func TestPromoteFormatsNoContainerOnADeviceItDidNotSee(t *testing.T) {
+	for name, unseen := range unseenDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(emptyStatus)
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			unseen.script(r, devicePath(0))
+
+			assertUnseen(t, p.Promote(context.Background(), testVolume), devicePath(0), unseen.cause)
+			assertNotRun(t, r, "luks format /dev/drbd0")
+			assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+		})
+	}
+}
+
+// TestPromoteOpensAContainerThatAppearsAfterTheProbe: the silence was about its absence, so it is not formatted over.
+func TestPromoteOpensAContainerThatAppearsAfterTheProbe(t *testing.T) {
+	p, r, _ := newEncryptedProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(emptyStatus)
+	r.on(binDRBDAdm, "primary", testVolume).returns("")
+	r.blkidAppears(devicePath(0), fsTypeLUKS)
+
+	if err := p.Promote(context.Background(), testVolume); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	assertNotRun(t, r, "luks format /dev/drbd0")
+	assertOrder(t, r, "luks open /dev/drbd0 "+cryptName(testVolume))
+}
+
+// TestPromoteOfAContainerNeedsNoMountTable: only a format needs to know that the device was there.
+func TestPromoteOfAContainerNeedsNoMountTable(t *testing.T) {
+	p, r, _ := newEncryptedProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(emptyStatus)
+	r.on(binDRBDAdm, "primary", testVolume).returns("")
+	r.blkidReports(devicePath(0), fsTypeLUKS)
+	r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+
+	if err := p.Promote(context.Background(), testVolume); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if got := r.mountLookups(); got != 0 {
+		t.Errorf("the mount table was consulted %d times for a device with a container", got)
+	}
 }
 
 // TestPromoteRollsBackTheRoleOnItsOwnContext: the demotion runs even when ctx is canceled as the promotion returns.

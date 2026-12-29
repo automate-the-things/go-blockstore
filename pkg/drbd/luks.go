@@ -184,7 +184,7 @@ func (p *Provider) requireFreshMapping(ctx context.Context, meta *resourceMeta) 
 	}
 }
 
-// openContainer unlocks the LUKS container over the DRBD device from Promote, formatting only a device blkid reports empty.
+// openContainer unlocks the LUKS container over the DRBD device from Promote, formatting only a device confirmEmpty reports empty.
 func (p *Provider) openContainer(ctx context.Context, meta *resourceMeta) error {
 	if !p.cfg.Encrypted {
 		return nil
@@ -203,6 +203,9 @@ func (p *Provider) openContainer(ctx context.Context, meta *resourceMeta) error 
 	}
 
 	found, empty, err := p.probeDevice(ctx, dev)
+	if err == nil && empty {
+		found, empty, err = p.confirmEmpty(ctx, dev)
+	}
 	if err != nil {
 		return err
 	}

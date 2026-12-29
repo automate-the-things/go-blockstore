@@ -931,6 +931,62 @@ func TestMountDoesNotFormatADeviceBlkidCouldNotOpen(t *testing.T) {
 	assertNoMount(t, m)
 }
 
+// TestMountFormatsNoDeviceItDidNotSee: blkid is as silent about a missing device as about an empty one.
+func TestMountFormatsNoDeviceItDidNotSee(t *testing.T) {
+	for name, unseen := range unseenDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			unseen.script(r, devicePath(0))
+			r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			assertUnseen(t, err, devicePath(0), unseen.cause)
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestMountReadsADeviceThatAppearsAfterTheProbe: the silence was about its absence, so its filesystem is mounted.
+func TestMountReadsADeviceThatAppearsAfterTheProbe(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidAppears(devicePath(0), "xfs")
+	r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	r.assertNotRan(t, "mkfs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "xfs", 0, "")
+}
+
+// TestMountOfAFilesystemNeedsNoMountTable: only a format needs to know that the device was there.
+func TestMountOfAFilesystemNeedsNoMountTable(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
+	r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	if got := r.mountLookups(); got != 0 {
+		t.Errorf("the mount table was consulted %d times for a device with a filesystem", got)
+	}
+	assertMounted(t, m, devicePath(0), testMountPoint, "ext4", 0, "")
+}
+
 func TestMountReadOnly(t *testing.T) {
 	p, r, m := newTestProviderWithMounter(t)
 	provision(t, p, r, defaultSpec())
@@ -4277,6 +4333,29 @@ func TestResizeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
 		t.Errorf("record after the failure: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
 			after.SizeBytes, after.FSGrowPending, after.FSType, before.SizeBytes, before.FSGrowPending, before.FSType)
 	}
+}
+
+// TestResizeGrowsADeviceThatAppearsAfterTheProbe: its filesystem must not be passed over as if there were none.
+func TestResizeGrowsADeviceThatAppearsAfterTheProbe(t *testing.T) {
+	p, r := newTestProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	newSize := testSize * 2
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.scriptLVS(lvsJSON(lvEntry{
+		Name: testVolume, VG: testVG,
+		Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+	}))
+	r.on(binDRBDAdm, "resize", testVolume).returns("")
+	r.blkidAppears(devicePath(0), "ext4")
+	r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+	r.on(binResize2fs, devicePath(0)).returns("")
+
+	if err := p.Resize(context.Background(), testVolume, newSize); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	r.assertRan(t, binResize2fs+" "+devicePath(0))
 }
 
 // TestMountReadOnlyLeavesTheDeferredGrowOwed: a filesystem mounted read-only cannot be grown, so the next writable mount pays.

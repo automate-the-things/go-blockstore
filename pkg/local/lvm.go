@@ -16,6 +16,8 @@ package local
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"math"
 	"strconv"
 	"strings"
@@ -486,13 +488,28 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 	}
 }
 
-// requireDevice reports a device that is not there, for a caller about to act on probeFSType's "". The mount table
-// identifies the device first; any other failure of it says nothing about the device and is left out.
+// requireDevice reports a device that is missing or cannot be used, for a caller about to act on probeFSType's "".
+// The mount table identifies the device before it reads its records, so a failure to read or parse them comes from a
+// device that is there, and is left out.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
-	if _, err := p.mountpointsFor(ctx, device); mountinfo.IsMissingDevice(err, device) {
+	if _, err := p.mountpointsFor(ctx, device); isUnidentified(err, device) {
 		return &LVMError{Op: opProbe, Ref: device, Err: err}
 	}
 	return nil
+}
+
+// isUnidentified reports whether err, from a mount-table lookup of device, is about the device and not about the
+// table. A table from outside this module names the device in an fs.PathError.
+func isUnidentified(err error, device string) bool {
+	if mountinfo.IsMissingDevice(err, device) {
+		return true
+	}
+	var deviceErr *mountinfo.DeviceError
+	if errors.As(err, &deviceErr) && deviceErr.Path == device {
+		return true
+	}
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) && pathErr.Path == device
 }
 
 // dmName composes LVM's device-mapper name, doubling hyphens in each component ("bs-p9"/"my-vol" -> "bs--p9-my--vol").
