@@ -1208,16 +1208,22 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Observe key-file containment in the mounted filesystem, before the propagation check.
+	id := mountguard.UnknownID
 	if p.keyFile != "" {
 		// Read the ID first: after the check another mount of this volume may be at the target.
-		id, idErr := p.newMountID(ctx, device, target)
+		var idErr error
+		id, idErr = p.newMountID(ctx, device, target)
 		if finding := p.checkKeyFileAgainstMountedFilesystem(ctx, target, lvs); finding != nil {
 			return p.unwindKeyFileRefusal(ctx, device, target, id, idErr, finding)
 		}
 	}
 
 	// Check the mount is visible to the workload's namespace.
-	if id, finding := p.verifyMountPropagation(ctx, device, target); finding != nil {
+	if verifiedID, finding := p.verifyMountPropagation(ctx, device, target); finding != nil {
+		// The earliest ID is the surest: another mount may have taken the target since.
+		if id == mountguard.UnknownID {
+			id = verifiedID
+		}
 		return p.unwindUnverifiedMount(ctx, device, target, id, finding)
 	}
 	return nil

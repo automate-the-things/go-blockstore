@@ -24,6 +24,7 @@ import (
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // substitutingAt makes the fake Mount place the volume's contents at the target and record the mount.
@@ -408,6 +409,98 @@ func TestNoMountIDIsReadWithoutAKeyFile(t *testing.T) {
 
 	if err := p.Mount(context.Background(), "data", "/mnt/data", common.MountOptions{}); err != nil {
 		t.Fatalf("Mount: %v", err)
+	}
+}
+
+// scriptedReadsTable calls before ahead of each propagation read, with its number from 1; an error fails that read.
+type scriptedReadsTable struct {
+	*fakeRunner
+	reads  int
+	before func(read int) error
+}
+
+func (s *scriptedReadsTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	s.reads++
+	if err := s.before(s.reads); err != nil {
+		return 0, false, "", err
+	}
+	return s.fakeRunner.PropagationOf(ctx, device, target)
+}
+
+// TestAPropagationRefusalGoesByTheFirstIDRead: with a key file the mount is identified before
+// the propagation check, and the ID from that check counts only when there is no earlier one.
+func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
+	const device = "/dev/vg0/data"
+	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}
+	for name, tc := range map[string]struct {
+		before    func(runner *fakeRunner, target string, read int) error
+		unmounted bool
+		want      error
+		not       error
+	}{
+		"the second read fails": {
+			before: func(_ *fakeRunner, _ string, read int) error {
+				if read == 2 {
+					return unreadable
+				}
+				return nil
+			},
+			unmounted: true,
+			want:      unreadable,
+			not:       mountguard.ErrMountUnidentified,
+		},
+		"another mount of the device is there at the second read": {
+			before: func(runner *fakeRunner, target string, read int) error {
+				if read == 2 {
+					runner.restack(device, target)
+				}
+				return nil
+			},
+			want: mountguard.ErrTargetTakenOver,
+			not:  mountguard.ErrMountUnidentified,
+		},
+		"the first read fails": {
+			before: func(_ *fakeRunner, _ string, read int) error {
+				if read == 1 {
+					return unreadable
+				}
+				return nil
+			},
+			unmounted: true,
+			want:      preflight.ErrMountNotPropagated,
+			not:       mountguard.ErrMountUnidentified,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+			p, runner := mountable(t, requireShared, func(o *Options) {
+				o.KeyProvider = FileKeyProvider(keyFile)
+				o.luksKeyFile = keyFile
+			})
+			p.mountTable = &scriptedReadsTable{fakeRunner: runner, before: func(read int) error {
+				return tc.before(runner, target, read)
+			}}
+			runner.OnMount(func() { runner.withMounts(map[string][]string{device: {target}}) })
+
+			err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+			var finding *preflight.CapabilityError
+			if !errors.As(err, &finding) {
+				t.Fatalf("Mount = %v, want the propagation finding", err)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Mount = %v, want it to report %v", err, tc.want)
+			}
+			if errors.Is(err, tc.not) {
+				t.Errorf("Mount = %v, want it not to report %v", err, tc.not)
+			}
+			got := runner.unmountCalls()
+			if tc.unmounted && (len(got) != 1 || got[0] != target) {
+				t.Errorf("unmount calls = %v, want [%s]", got, target)
+			}
+			if !tc.unmounted && len(got) != 0 {
+				t.Errorf("unmounted %v, which is not the mount this call made", got)
+			}
+		})
 	}
 }
 
