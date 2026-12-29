@@ -27,6 +27,13 @@
 // `make guards` runs this AND the package's own tests, because they answer
 // different questions: this one asks whether the tree is clean, and the tests
 // ask whether the scanners can still say "yes" at all.
+//
+// # Exit status
+//
+// 0 is a clean tree, 1 a tree with findings, 2 a scan that did not run. Only the
+// built binary shows the difference between 1 and 2: `go run` turns every failure
+// into 1, and make has a status of its own. A caller that acts on it builds the
+// command first; behind `go run` or make, any status but 0 is just a failure.
 package main
 
 import (
