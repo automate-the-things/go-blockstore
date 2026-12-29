@@ -19,6 +19,7 @@ import (
 	"go/build"
 	"go/token"
 	"go/types"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1313,6 +1314,121 @@ func TestSkipGuardsKeepsFindingsBesideAnUnparsableFile(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the report does not name %s:\n%s", want, out.String())
 		}
+	}
+}
+
+// orderedBuilds returns the sets of files of the package at the root of the tree,
+// each as the names of its files.
+func orderedBuilds(t *testing.T, sources map[string]string) []string {
+	t.Helper()
+	root := newTree(t, sources)
+	var files []*skipFile
+	for _, name := range slices.Sorted(maps.Keys(sources)) {
+		file, err := parseSkipFile(token.NewFileSet(), root, name)
+		if err != nil {
+			t.Fatalf("parseSkipFile: %v", err)
+		}
+		files = append(files, file)
+	}
+	builds, err := packageBuilds(files)
+	if err != nil {
+		t.Fatalf("packageBuilds: %v", err)
+	}
+	var sets []string
+	for _, build := range builds {
+		var names []string
+		for _, file := range build {
+			names = append(names, file.rel)
+		}
+		sets = append(sets, strings.Join(names, " "))
+	}
+	return sets
+}
+
+// joinTags fills the format with the numbers from 1 to count, joined by the
+// operator.
+func joinTags(count int, format, operator string) string {
+	var parts []string
+	for i := range count {
+		parts = append(parts, fmt.Sprintf(format, i+1))
+	}
+	return strings.Join(parts, operator)
+}
+
+// TestPackageBuildsCountsTheBuilds: many tags that choose between few sets of
+// files are not too many, and no set is lost.
+func TestPackageBuildsCountsTheBuilds(t *testing.T) {
+	var (
+		anyTag  = joinTags(9, "t%d", " || ")
+		allTags = joinTags(9, "t%d", " && ")
+	)
+	for name, tc := range map[string]struct {
+		constraints map[string]string
+		want        []string
+	}{
+		"an OR":              {map[string]string{"a.go": anyTag}, []string{"use.go", "a.go use.go"}},
+		"an AND":             {map[string]string{"a.go": allTags}, []string{"use.go", "a.go use.go"}},
+		"an OR of very many": {map[string]string{"a.go": joinTags(200, "t%d", " || ")}, []string{"use.go", "a.go use.go"}},
+		"an OR and an AND of the same tags": {
+			map[string]string{"a.go": anyTag, "b.go": allTags},
+			[]string{"use.go", "a.go use.go", "a.go b.go use.go"},
+		},
+		"an OR and its opposite": {
+			map[string]string{"a.go": anyTag, "b.go": "!(" + anyTag + ")"},
+			[]string{"b.go use.go", "a.go use.go"},
+		},
+		// t1 and t2 do the same for a.go, and only the last tag tells them apart.
+		"a difference that a later tag makes": {
+			map[string]string{"a.go": anyTag, "b.go": "t1 && last"},
+			[]string{"use.go", "a.go use.go", "a.go b.go use.go"},
+		},
+		"tags beside a system": {
+			map[string]string{"a.go": joinTags(9, "t%d && linux || u%[1]d && darwin", " || "), "b_linux.go": ""},
+			[]string{"use.go", "b_linux.go use.go", "a.go use.go", "a.go b_linux.go use.go"},
+		},
+		"tags beside a test and a script": {
+			map[string]string{"a_test.go": anyTag, "b.go": "ignore && (" + anyTag + ")"},
+			[]string{"use.go", "b.go use.go", "a_test.go use.go", "a_test.go b.go use.go"},
+		},
+		"releases that are not out yet": {
+			map[string]string{"a.go": joinTags(9, "(go1.90%d || t%[1]d)", " && "), "b.go": joinTags(9, "go1.90%d && t%[1]d", " || ")},
+			[]string{"use.go", "a.go use.go", "b.go"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sources := map[string]string{"use.go": "package p\n"}
+			for file, expression := range tc.constraints {
+				sources[file] = "package p\n"
+				if expression != "" {
+					sources[file] = "//go:build " + expression + "\n\npackage p\n"
+				}
+			}
+			if got := orderedBuilds(t, sources); !slices.Equal(got, tc.want) {
+				t.Errorf("builds = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSkipGuardsReadsBehindManyTags: a skip is found when the file with it, or
+// the one that declares its handle, has a constraint of many tags.
+func TestSkipGuardsReadsBehindManyTags(t *testing.T) {
+	for name, operator := range map[string]string{"an OR": " || ", "an AND": " && "} {
+		t.Run(name, func(t *testing.T) {
+			line := "//go:build " + joinTags(9, "t%d", operator) + "\n\n"
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{
+				"handle.go": line + "package p\n\nimport \"testing\"\n\ntype elsewhere = testing.TB\n",
+				"other.go":  "//go:build !t1 && !t9\n\npackage p\n\ntype elsewhere struct{}\n\nfunc (elsewhere) SkipNow() {}\n",
+				"direct.go": line + "package p\n\nimport \"testing\"\n\nfunc direct(t *testing.T) { t.Skip() }\n",
+				"use.go":    "package p\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n",
+			}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got, want := locations(result.Findings), []string{"direct.go:7", "use.go:3"}; !slices.Equal(got, want) {
+				t.Errorf("findings = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
