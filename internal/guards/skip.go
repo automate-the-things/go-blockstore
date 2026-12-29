@@ -36,15 +36,6 @@ var skipMethods = map[string]struct{}{
 	"Short":   {},
 }
 
-// skipReceivers are the identifiers a testing handle conventionally has. They
-// decide only for an interface of the package, which can hold such a handle.
-var skipReceivers = map[string]struct{}{
-	"t":  {},
-	"b":  {},
-	"f":  {},
-	"tb": {},
-}
-
 // SkipGuards refuses a runtime skip anywhere in the tree.
 //
 // # The rule
@@ -76,7 +67,8 @@ var skipReceivers = map[string]struct{}{
 // By its declared type, whatever its name: a parameter, a variable or a struct
 // field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
 // a package are resolved together, in every combination their build tags allow.
-// Other packages are not read. A receiver that one build leaves open is reported
+// Other packages are not read. A method of an interface counts when a testing
+// handle has it with the same signature. A receiver that one build leaves open is reported
 // as unknown, because a helper package can hand out a testing handle.
 func SkipGuards() Scanner {
 	return Scanner{
@@ -268,21 +260,39 @@ func isTestingCall(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object)
 		return isIdent && receiver.Name == testingPath && uses[receiver] == nil, true
 	case object == nil:
 		return false, false
-	case isIdent && isInterfaceMethod(object):
-		_, isHandle := skipReceivers[receiver.Name]
-		return isHandle, true
 	}
-	return false, true
+	return isTestingMethod(object)
 }
 
-// isInterfaceMethod reports whether an object is a method an interface declares.
-func isInterfaceMethod(object types.Object) bool {
+// isTestingMethod reports whether an object is an interface method that a
+// testing handle has too, and whether this build settles that.
+func isTestingMethod(object types.Object) (isTesting, isSettled bool) {
 	function, ok := object.(*types.Func)
 	if !ok {
-		return false
+		return false, true
 	}
-	receiver := function.Signature().Recv()
-	return receiver != nil && types.IsInterface(receiver.Type())
+	signature := function.Signature()
+	if signature.Recv() == nil || !types.IsInterface(signature.Recv().Type()) {
+		return false, true
+	}
+	stub, err := testingStub()
+	if err != nil {
+		return false, false
+	}
+	method, _, _ := types.LookupFieldOrMethod(stub.Scope().Lookup("TB").Type(), false, stub, function.Name())
+	if types.Identical(signature, method.Type()) {
+		return true, true
+	}
+	for parameter := range signature.Params().Variables() {
+		of := types.Unalias(parameter.Type())
+		if slice, ok := of.(*types.Slice); ok {
+			of = types.Unalias(slice.Elem())
+		}
+		if of == types.Typ[types.Invalid] {
+			return false, false // the type is from a package that is not read
+		}
+	}
+	return false, true
 }
 
 // resolveUses maps the identifiers of one build of a package to what they refer
