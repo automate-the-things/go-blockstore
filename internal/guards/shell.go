@@ -14,6 +14,8 @@
 package guards
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -70,9 +72,19 @@ func FailOpenShell() Scanner {
 
 // scanShellForFailOpen reads one file and reports unexplained exit-swallows.
 func scanShellForFailOpen(root, rel string) ([]Finding, error) {
+	// What echo prints is data only when nothing in the file runs printed text.
+	textIsRun := false
+	err := scanLines(root, rel, func(_ int, _, line string) {
+		textIsRun = textIsRun || canRunText(line)
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	var findings []Finding
-	err := scanLines(root, rel, func(number int, previous, line string) {
-		if !isFailOpen(line) || strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
+	err = scanLines(root, rel, func(number int, previous, line string) {
+		swallows := isFailOpen(line) || textIsRun && hasFailOpen(stripShellComment(line))
+		if !swallows || strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
 			return
 		}
 		findings = append(findings, Finding{
@@ -89,15 +101,111 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 	return findings, nil
 }
 
-// isFailOpen reports whether a line swallows an exit status in a command position; comments do not count.
+// isFailOpen reports whether a line swallows an exit status in a command
+// position; comments and the text that echo prints do not count.
 func isFailOpen(line string) bool {
+	return hasFailOpen(withoutPrintedText(stripShellComment(line)))
+}
+
+// hasFailOpen reports whether code contains one of the failOpenPatterns.
+func hasFailOpen(code string) bool {
+	return slices.ContainsFunc(failOpenPatterns, func(pattern string) bool { return strings.Contains(code, pattern) })
+}
+
+var (
+	// printsText is a command that only prints its arguments, as a line of a
+	// script, a recipe or a workflow starts it. "printf -v" stores them instead.
+	printsText = regexp.MustCompile(`^\s*(?:(?:-\s+)?run:\s+)?@?(?:echo|printf)\s+[^-\s]|^\s*(?:(?:-\s+)?run:\s+)?@?echo\s+-`)
+
+	// runsText finds the ways in which text that one line prints becomes a
+	// command on another. It is wide on purpose: a match only keeps a report.
+	runsText = regexp.MustCompile(strings.Join([]string{
+		`\b(?:eval|trap|source|ssh|su|xargs|parallel|crontab|chmod)\b|\$\{?SHELL\b`,
+		`\b(?:ba|da|k|z|a)?sh\s+(?:-|<|["']?\$)`,                                // sh -c, sh <<<, sh "$file"
+		`\|[^|;]*\b(?:(?:ba|da|k|z|a)?sh|sudo|env|exec|docker|podman|chroot)\b`, // | sudo sh
+		`(?:[})]|\b(?:done|fi|esac))["']?\s*(?:\||[0-9&]*>|<)`,                  // a block with a pipe or a redirect
+		`>\s*\S*\.sh\b|[<>]\(|^\s*\|`,                                           // > run.sh, <(...), a pipe that goes on
+	}, "|"))
+)
+
+// canRunText reports whether a line can make a command of text printed on another
+// line of its file. An open quote or a continued line counts: the next line is
+// then not what it looks like.
+func canRunText(line string) bool {
 	code := stripShellComment(line)
-	for _, pattern := range failOpenPatterns {
-		if strings.Contains(code, pattern) {
-			return true
-		}
+	_, _, complete := splitCommands(code)
+	return !complete || runsText.MatchString(code)
+}
+
+// withoutPrintedText drops the quoted arguments of echo and printf from a line
+// when they are certain to be data. A line with a pipe, a redirect, a
+// substitution, a block, an open quote or a continuation stays as it is.
+func withoutPrintedText(code string) string {
+	commands, simple, complete := splitCommands(code)
+	if !simple || !complete {
+		return code
 	}
-	return false
+	var kept strings.Builder
+	for _, command := range commands {
+		// make expands $(...) in any quotes, the shell in double quotes.
+		if !printsText.MatchString(command.text) || strings.ContainsAny(command.text, "$`") {
+			kept.WriteString(command.text)
+		} else {
+			kept.WriteString(command.unquoted)
+		}
+		kept.WriteString(command.separator)
+	}
+	return kept.String()
+}
+
+// shellCommand is one command of a line: its text, the text without what is in
+// quotes, and the operator that ends it.
+type shellCommand struct{ text, unquoted, separator string }
+
+// splitCommands splits a line at each ";", "&&" and "||" outside quotes. simple is
+// false when anything else can take the output of a command or run a part of it,
+// complete is false when the line ends in a quote or with a backslash.
+func splitCommands(code string) (commands []shellCommand, simple, complete bool) {
+	var (
+		quote    byte
+		unquoted []byte
+		start    int
+	)
+	simple, complete = true, true
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		switch {
+		case c == '\\' && quote != '\'':
+			i++
+			complete = i < len(code)
+			continue
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+			continue
+		case c == '\'' || c == '"':
+			quote = c
+			continue
+		case strings.HasPrefix(code[i:], ">&2"):
+			i += len(">&2") - 1
+			continue
+		case c == ';' || strings.HasPrefix(code[i:], "&&") || strings.HasPrefix(code[i:], "||"):
+			separator := code[i : i+1]
+			if c != ';' {
+				separator = code[i : i+2]
+			}
+			commands = append(commands, shellCommand{code[start:i], string(unquoted), separator})
+			i += len(separator) - 1
+			start, unquoted = i+1, nil
+			continue
+		case strings.IndexByte("|&<>(){}`", c) >= 0:
+			simple = false
+		}
+		unquoted = append(unquoted, c)
+	}
+	commands = append(commands, shellCommand{code[start:], string(unquoted), ""})
+	return commands, simple, complete && quote == 0
 }
 
 // stripShellComment returns the part of a line that is executed: everything
