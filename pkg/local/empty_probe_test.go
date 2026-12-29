@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -225,6 +226,99 @@ func TestStatusOfAVolumeDeletedUnderneathIsNotFound(t *testing.T) {
 
 			if _, err := p.Status(context.Background(), "data"); !errors.Is(err, common.ErrNotFound) {
 				t.Errorf("Status = %v, want ErrNotFound", err)
+			}
+		})
+	}
+}
+
+// statusSteps are the lookups of Status that fail when the volume is detached after it was listed as active.
+var statusSteps = map[string]struct {
+	script func(*fakeRunner)
+	cause  func(error) bool
+}{
+	"device": {
+		script: func(r *fakeRunner) {
+			r.failMountTable(&mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist})
+		},
+		cause: func(err error) bool { return errors.Is(err, os.ErrNotExist) },
+	},
+	"signatures": {
+		script: func(r *fakeRunner) { r.fail("wipefs", 1, "No such file or directory") },
+		cause:  func(err error) bool { exit, ok := asExitError(err); return ok && exit.Name == "wipefs" },
+	},
+	"header": {
+		script: func(r *fakeRunner) {
+			r.withBlkid(map[string]string{dataDevice: fsTypeLUKS}).withOpenMappings("bs-vg0_data").withLUKSDumpFailure(dataDevice)
+		},
+		cause: func(err error) bool { return strings.Contains(err.Error(), "LUKS header") },
+	},
+	"tag": {
+		script: func(r *fakeRunner) { r.withBlkid(map[string]string{dataDevice: "ext4"}) },
+		cause:  func(err error) bool { var header *HeaderError; return errors.As(err, &header) },
+	},
+	"mounts": {
+		script: func(r *fakeRunner) {
+			r.withBlkid(map[string]string{dataDevice: fsTypeLUKS}).withOpenMappings("bs-vg0_data").
+				failMountTable(&mountinfo.DeviceError{Path: dataMapping, Err: os.ErrNotExist})
+		},
+		cause: func(err error) bool { return errors.Is(err, os.ErrNotExist) },
+	},
+}
+
+// TestStatusOfAVolumeThatMovesDuringTheCall: whichever lookup notices it, the answer is that of the volume as it is now.
+func TestStatusOfAVolumeThatMovesDuringTheCall(t *testing.T) {
+	volume := func(active bool) []lvFixture {
+		return []lvFixture{{Name: "data", SizeBytes: gib, Active: active, Tags: []string{encryptedTagFor(luksHeaderBytes)}}}
+	}
+	for step, tc := range statusSteps {
+		status := func(t *testing.T, then []lvFixture) (common.VolumeStatus, error) {
+			t.Helper()
+			runner := newFakeRunner().withLVsThen(volume(true), then)
+			tc.script(runner)
+			return newTestProvider(t, runner, withKey).Status(context.Background(), "data")
+		}
+		t.Run(step+"/inactive", func(t *testing.T) {
+			got, err := status(t, volume(false))
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			want := common.VolumeStatus{ID: "data", State: common.VolumeStateAvailable, SizeBytes: gib - luksHeaderBytes}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("Status = %+v, want %+v", got, want)
+			}
+		})
+		t.Run(step+"/deleted", func(t *testing.T) {
+			if _, err := status(t, nil); !errors.Is(err, common.ErrNotFound) {
+				t.Errorf("Status = %v, want ErrNotFound", err)
+			}
+		})
+		t.Run(step+"/still active", func(t *testing.T) {
+			if _, err := status(t, volume(true)); err == nil || errors.Is(err, common.ErrNotFound) || !tc.cause(err) {
+				t.Errorf("Status = %v, want the error of the lookup", err)
+			}
+		})
+	}
+}
+
+// TestStatusKeepsTheCauseWhenTheSecondListingFails: neither error tells the whole story alone.
+func TestStatusKeepsTheCauseWhenTheSecondListingFails(t *testing.T) {
+	for step, tc := range statusSteps {
+		t.Run(step, func(t *testing.T) {
+			listing := lvsJSON(lvFixture{Name: "data", SizeBytes: gib, Active: true, Tags: []string{encryptedTagFor(luksHeaderBytes)}})
+			errListing := errors.New("the volume group cannot be listed")
+			listed := false
+			runner := newFakeRunner().on("lvs", func([]string, []byte) ([]byte, error) {
+				if listed {
+					return nil, errListing
+				}
+				listed = true
+				return listing, nil
+			})
+			tc.script(runner)
+
+			_, err := newTestProvider(t, runner, withKey).Status(context.Background(), "data")
+			if err == nil || !errors.Is(err, errListing) || !tc.cause(err) {
+				t.Errorf("Status = %v, want the error of the lookup and that of the listing", err)
 			}
 		})
 	}

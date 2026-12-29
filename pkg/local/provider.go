@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"math"
 	"os"
 	"sort"
@@ -1842,7 +1841,11 @@ func (p *Provider) wipe(ctx context.Context, volID string, wasActive bool) error
 // should not outlive the one moment something could catch it. And a volume
 // provisioned before the tag existed carries none, so while detached it still
 // reports its backing size — the old behavior, now scoped to legacy volumes and
-// self-healing, since its next Attach tags it. reportedSize has the detail.
+// self-healing, since its next Attach tags it. detachedSize has the detail.
+//
+// A volume that is detached or deleted during the call takes its device with it.
+// The lookup that fails for that is answered from a second listing: a detached
+// volume, or ErrNotFound.
 func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatus, error) {
 	if err := validateName("volume", volID); err != nil {
 		return common.VolumeStatus{}, err
@@ -1856,33 +1859,32 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 	if !exists {
 		return common.VolumeStatus{}, volumeNotFound(volID)
 	}
+	if !lv.active() {
+		return p.detachedStatus(volID, lv)
+	}
 
+	status, err := p.activeStatus(ctx, volID, lv)
+	if err != nil {
+		return p.movedStatus(ctx, volID, err)
+	}
+	return status, nil
+}
+
+// activeStatus is Status for a volume that was listed as active.
+func (p *Provider) activeStatus(ctx context.Context, volID string, lv lvInfo) (common.VolumeStatus, error) {
 	device, fsType, err := p.resolveDevice(ctx, volID, lv)
 	if err != nil {
-		// A volume deleted since the listing took its device node with it.
-		if errors.Is(err, fs.ErrNotExist) {
-			if _, still, listErr := p.currentLV(ctx, volID); listErr == nil && !still {
-				return common.VolumeStatus{}, volumeNotFound(volID)
-			}
-		}
+		return common.VolumeStatus{}, err
+	}
+	size, err := p.activeSize(ctx, volID, lv, fsType)
+	if err != nil {
 		return common.VolumeStatus{}, err
 	}
 
-	status := common.VolumeStatus{
-		ID:        volID,
-		State:     common.VolumeStateAvailable,
-		SizeBytes: lv.SizeBytes,
-	}
-	size, sizeErr := p.reportedSize(ctx, volID, lv, fsType)
-	if sizeErr != nil {
-		return common.VolumeStatus{}, sizeErr
-	}
-	status.SizeBytes = size
-
+	status := common.VolumeStatus{ID: volID, State: common.VolumeStateAvailable, SizeBytes: size}
 	if device == "" {
 		return status, nil
 	}
-
 	status.State = common.VolumeStateAttached
 	status.AttachedNodes = []common.NodeID{p.nodeID}
 
@@ -1896,33 +1898,47 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 	return status, nil
 }
 
-// reportedSize is the capacity Status reports: discovered when active (a disagreeing tag is an error), from the tag when detached, the backing size when detached and untagged.
-func (p *Provider) reportedSize(ctx context.Context, volID string, lv lvInfo, fsType string) (int64, error) {
-	if !lv.active() {
-		return p.detachedSize(volID, lv)
+// movedStatus answers for a volume whose lookup failed with cause. Only a volume that is still active failed for a
+// reason of its own, so the cause counts for no other.
+func (p *Provider) movedStatus(ctx context.Context, volID string, cause error) (common.VolumeStatus, error) {
+	current, exists, err := p.currentLV(ctx, volID)
+	switch {
+	case err != nil:
+		return common.VolumeStatus{}, errors.Join(cause, err)
+	case !exists:
+		return common.VolumeStatus{}, volumeNotFound(volID)
+	case current.active():
+		return common.VolumeStatus{}, cause
 	}
+	return p.detachedStatus(volID, current)
+}
 
-	tagged := len(lv.luksHeaderTags()) > 0
+// detachedStatus is Status for a volume that is listed as inactive.
+func (p *Provider) detachedStatus(volID string, lv lvInfo) (common.VolumeStatus, error) {
+	size, err := p.detachedSize(volID, lv)
+	if err != nil {
+		return common.VolumeStatus{}, err
+	}
+	return common.VolumeStatus{ID: volID, State: common.VolumeStateAvailable, SizeBytes: size}, nil
+}
 
+// activeSize is the capacity Status reports for an active volume, as its device shows it: a tag that disagrees is an
+// error.
+func (p *Provider) activeSize(ctx context.Context, volID string, lv lvInfo, fsType string) (int64, error) {
 	if fsType != fsTypeLUKS {
-		// A tag over a non-container: first rule out a concurrent detach.
-		if !tagged {
-			return lv.SizeBytes, nil
+		if tags := lv.luksHeaderTags(); len(tags) > 0 {
+			return 0, &HeaderError{Volume: p.lvRef(volID), Tags: tags, Found: describeFSType(fsType)}
 		}
-		current, exists, listErr := p.currentLV(ctx, volID)
-		switch {
-		case listErr != nil:
-			return 0, listErr
-		case !exists:
-			return 0, volumeNotFound(volID)
-		case !current.active():
-			// It was detached underneath us. Answered by the detached path
-			// itself, not by something that resembles it.
-			return p.detachedSize(volID, current)
-		}
-		return 0, &HeaderError{Volume: p.lvRef(volID), Tags: lv.luksHeaderTags(), Found: describeFSType(fsType)}
+		return lv.SizeBytes, nil
 	}
-	return p.usableSize(ctx, volID, lv)
+	offset, err := p.luksDataOffset(ctx, p.lvPath(volID))
+	if err != nil {
+		return 0, err
+	}
+	if err := p.requireTagMatchesHeader(volID, lv, offset); err != nil {
+		return 0, err
+	}
+	return usableBytes(lv.SizeBytes, offset), nil
 }
 
 // currentLV re-reads one volume from the volume group, for the paths that have
@@ -1965,30 +1981,6 @@ func describeFSType(fsType string) string {
 		return "no filesystem signature"
 	}
 	return fsType
-}
-
-// usableSize reads a just-probed container's header; on failure it re-reads the group: gone is ErrNotFound, detached goes through detachedSize, still active is an error.
-func (p *Provider) usableSize(ctx context.Context, volID string, lv lvInfo) (int64, error) {
-	offset, err := p.luksDataOffset(ctx, p.lvPath(volID))
-	if err == nil {
-		if tagErr := p.requireTagMatchesHeader(volID, lv, offset); tagErr != nil {
-			return 0, tagErr
-		}
-		return usableBytes(lv.SizeBytes, offset), nil
-	}
-
-	current, exists, listErr := p.currentLV(ctx, volID)
-	switch {
-	case listErr != nil:
-		return 0, errors.Join(err, listErr)
-	case !exists:
-		return 0, volumeNotFound(volID)
-	case !current.active():
-		// Detached underneath the header read: the detached answer.
-		return p.detachedSize(volID, current)
-	default:
-		return 0, err
-	}
 }
 
 // requireTagMatchesHeader refuses a recorded header size that disagrees with the container's; untagged volumes pass, and Attach repairs.
