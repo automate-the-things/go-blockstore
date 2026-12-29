@@ -507,8 +507,8 @@ func (p *Provider) settledFSType(ctx context.Context, device string) (string, er
 	if err != nil || fsType != "" {
 		return fsType, err
 	}
-	if err = p.requireDevice(ctx, device); err != nil {
-		return "", err
+	if deviceErr := p.requireDevice(ctx, device); deviceErr != nil {
+		return "", deviceErr
 	}
 	fsType, err = p.probeFSType(ctx, device)
 	if err != nil || fsType != "" {
