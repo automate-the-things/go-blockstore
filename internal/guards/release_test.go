@@ -101,10 +101,11 @@ func TestReleaseAlphaReadsTheSection(t *testing.T) {
 					t.Errorf("the output says %q: %t\n%s", message, got, out)
 				}
 			}
-			if got, err := os.ReadFile(filepath.Join(repo, "VERSION")); err != nil || string(got) != version {
+			got, err := os.ReadFile(filepath.Join(repo, "VERSION"))
+			if err != nil || string(got) != version {
 				t.Errorf("VERSION = %q, %v; want %q", got, err, version)
 			}
-			got, err := os.ReadFile(called)
+			got, err = os.ReadFile(called)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				t.Fatal(err)
 			}
