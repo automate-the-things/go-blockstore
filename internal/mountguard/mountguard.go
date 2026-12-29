@@ -81,7 +81,17 @@ var ErrMountReplaced = errors.New(
 
 // ErrNoMountID reports a mount table that gives no ID for a mount, because it does
 // not implement PropagationOf or answered without one.
-var ErrNoMountID = errors.New("the mount table reports no ID for the mount at the target")
+var ErrNoMountID error = noMountIDError{}
+
+// noMountIDError is the type of ErrNoMountID, so that pkg/preflight can recognize it without importing this package.
+type noMountIDError struct{}
+
+func (noMountIDError) Error() string {
+	return "the mount table reports no ID for the mount at the target"
+}
+
+// LacksMountID marks the error for preflight.CapabilityError.Remedy.
+func (noMountIDError) LacksMountID() bool { return true }
 
 // UnknownID is the identity Verify returns when it could not read one. Unwind
 // unmounts nothing for it.

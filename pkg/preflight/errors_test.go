@@ -256,6 +256,36 @@ func TestOnlyAMarkedSocketErrorGetsTheSocketRemedy(t *testing.T) {
 	}
 }
 
+// mountIDFinding is an error of a mount table that says whether the mount ID was what it lacked.
+type mountIDFinding bool
+
+func (mountIDFinding) Error() string            { return "the mount table is no help" }
+func (lacks mountIDFinding) LacksMountID() bool { return bool(lacks) }
+
+// TestOnlyAMissingMountIDGetsItsRemedy: without the mark, or for another cause, the remedy is the one from the tables.
+func TestOnlyAMissingMountIDGetsItsRemedy(t *testing.T) {
+	proc := remedies[remedyKey{CapabilityMountPropagation, CauseIndeterminate}]
+	for name, tc := range map[string]struct {
+		cause Cause
+		err   error
+		want  string
+	}{
+		"marked":             {CauseIndeterminate, mountIDFinding(true), mountIDRemedy},
+		"marked and wrapped": {CauseIndeterminate, errors.Join(errors.New("first"), mountIDFinding(true)), mountIDRemedy},
+		"the mark says no":   {CauseIndeterminate, mountIDFinding(false), proc},
+		"unmarked":           {CauseIndeterminate, errors.New("unreadable"), proc},
+		"no error":           {CauseIndeterminate, nil, proc},
+		"another cause":      {CauseMountNotPropagated, mountIDFinding(true), mountPropagationRemedy},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remedy := (&CapabilityError{Capability: CapabilityMountPropagation, Cause: tc.cause, Err: tc.err}).Remedy()
+			if remedy != tc.want {
+				t.Errorf("Remedy = %q, want %q", remedy, tc.want)
+			}
+		})
+	}
+}
+
 // Each ethtool read opens its own socket, and any failure of the unprivileged
 // one ends in this cause, so the remedy claims neither a shared socket nor that
 // the second read was refused.

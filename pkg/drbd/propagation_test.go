@@ -18,6 +18,7 @@ package drbd
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -380,6 +381,29 @@ func assertGrowRefusedWithoutID(t *testing.T, err error) {
 		if !errors.Is(err, want) {
 			t.Errorf("Mount = %v, want it to report %v", err, want)
 		}
+	}
+	if remedy := capErr.Remedy(); !strings.Contains(remedy, "has to supply mount IDs") || strings.Contains(remedy, "/proc") {
+		t.Errorf("Remedy = %q, want the mount table to supply mount IDs, and nothing about /proc", remedy)
+	}
+}
+
+// TestAnUnreadableMountTableKeepsTheRemedyForProc: that table was not read at all, so nothing is known about its IDs.
+func TestAnUnreadableMountTableKeepsTheRemedyForProc(t *testing.T) {
+	p, r, _ := newTestProviderWith(t, requirePropagation)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
+	r.scriptMount(devicePath(0), testMountPoint)
+	p.mountTable = &onceUnreadableTable{fakeRunner: r, err: &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}}
+
+	err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+	var capErr *preflight.CapabilityError
+	if !errors.As(err, &capErr) {
+		t.Fatalf("Mount = %v, want a preflight.CapabilityError", err)
+	}
+	if remedy := capErr.Remedy(); !strings.Contains(remedy, "Mount the storage component's own /proc") {
+		t.Errorf("Remedy = %q, want the one for /proc", remedy)
 	}
 }
 
