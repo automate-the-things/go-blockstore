@@ -278,6 +278,28 @@ func TestPromoteFormatsNoContainerOnAMountedDevice(t *testing.T) {
 	}
 }
 
+// TestPromoteFormatsNoContainerOnADeviceWithSignatures: blkid is as silent about conflicting signatures as about an
+// empty device.
+func TestPromoteFormatsNoContainerOnADeviceWithSignatures(t *testing.T) {
+	for name, signed := range signedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(emptyStatus)
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			signed.script(r, devicePath(0))
+
+			signed.check(t, p.Promote(context.Background(), testVolume), devicePath(0))
+			r.assertNotRan(t, "luks format")
+			r.assertNotRan(t, "luks open")
+			assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+		})
+	}
+}
+
 // TestPromoteOpensAContainerThatAppearsAfterTheProbe: the silence was about its absence, so it is not formatted over.
 func TestPromoteOpensAContainerThatAppearsAfterTheProbe(t *testing.T) {
 	p, r, _ := newEncryptedProvider(t)
