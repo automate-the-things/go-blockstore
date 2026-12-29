@@ -37,6 +37,7 @@ package mountguard
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -71,6 +72,14 @@ var ErrTargetTakenOver = errors.New(
 // one looks the same. The mount may still be there, so an operator has to look.
 var ErrMountUnidentified = errors.New(
 	"nothing was unmounted, because the identity of the refused mount is unknown: the filesystem may still be mounted at the target; check what is mounted there and unmount it by hand")
+
+// ErrMountReplaced reports that the mount at the target is not the one that was
+// there before: another mount of the same device has taken its place.
+var ErrMountReplaced = errors.New(
+	"another mount of the volume has taken the place of the one that was at the target")
+
+// ErrNoMountID reports a mount table that found the mount and gave no ID for it.
+var ErrNoMountID = errors.New("the mount table reports no ID for the mount at the target")
 
 // UnknownID is the identity Verify returns when it could not read one. Unwind
 // unmounts nothing for it.
@@ -301,6 +310,48 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 		return errors.Join(finding, err)
 	}
 	return finding
+}
+
+// MountID returns the kernel's ID of the mount of device that is visible at
+// target, for CheckMountID to compare with later.
+//
+// A table that cannot report an ID only confirms that the device is visible
+// there, and the ID is UnknownID with no error.
+func (g Guard) MountID(ctx context.Context, device, target string) (uint32, error) {
+	if g.Table == nil {
+		return UnknownID, ErrTableCannotReport
+	}
+	if reader, ok := g.reader(); ok {
+		id, _, _, err := reader.PropagationOf(ctx, device, target)
+		if err != nil {
+			return UnknownID, err
+		}
+		if id == UnknownID {
+			return UnknownID, ErrNoMountID
+		}
+		return id, nil
+	}
+	visible, err := g.Table.VisibleMountPointsFor(ctx, device)
+	if err != nil {
+		return UnknownID, err
+	}
+	if !slices.Contains(visible, target) {
+		return UnknownID, &mountinfo.MountPointError{MountPoint: target, Err: mountinfo.ErrNotVisibleThere}
+	}
+	return UnknownID, nil
+}
+
+// CheckMountID confirms that the mount of device at target is still the one
+// MountID returned want for.
+func (g Guard) CheckMountID(ctx context.Context, device, target string, want uint32) error {
+	current, err := g.MountID(ctx, device, target)
+	if err != nil {
+		return err
+	}
+	if current != want {
+		return ErrMountReplaced
+	}
+	return nil
 }
 
 // reader narrows the table to its optional propagation half.
