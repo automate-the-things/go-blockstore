@@ -73,7 +73,8 @@ var skipMethods = map[string]struct{}{
 // *testing.F, or a type of the package, with or without a name, that embeds one of them
 // or testing.TB. A receiver that one build leaves open is reported as unknown, because a
 // helper package can hand out a testing handle. So is one whose signatures cannot be
-// compared, as with a type of another package or a type parameter.
+// compared, as with a type of another package or a type parameter. A constraint that
+// lists types counts when such a handle, or the type it points to, is also one of them.
 //
 // Some types with a testing handle inside stay unseen when the interface names a method
 // that no bare handle has: a type of another package, and one that has the handle in an
@@ -323,18 +324,97 @@ func isTestingMethod(selection *types.Selection, handles []types.Type) (isTestin
 	if !ok {
 		return false, false
 	}
+	if !receiver.IsMethodSet() {
+		handles = inTypeSetForms(handles, receiver)
+	}
 	isSettled = true
 	for _, handle := range handles {
 		if !skipsWith(handle, function.Name()) {
 			continue
 		}
-		has, settled := hasMethods(handle, receiver)
-		if has && !embedsUnread(receiver) {
+		has, isKnown := hasMethods(handle, receiver)
+		if !has && isKnown {
+			continue
+		}
+		isIn, isKnown := inTypeSet(handle, receiver, function.Name())
+		if !isIn && isKnown {
+			continue
+		}
+		if has && isIn && !embedsUnread(receiver) {
 			return true, true
 		}
-		isSettled = isSettled && settled && !has
+		isSettled = false
 	}
 	return false, isSettled
+}
+
+// inTypeSetForms returns the forms in which a type set can hold a testing handle: the
+// pointers in handles, the types they point to, and the types that the interface lists,
+// one of which can be an instance of a generic type.
+func inTypeSetForms(handles []types.Type, of *types.Interface) []types.Type {
+	forms := append(slices.Clip(handles), listedTypes(of)...)
+	for _, handle := range handles {
+		if pointer, ok := handle.(*types.Pointer); ok {
+			forms = append(forms, pointer.Elem())
+		}
+	}
+	return forms
+}
+
+// inTypeSet reports whether a testing handle is one of the types that an interface
+// allows, its methods aside, and whether that is settled. name is the skip method.
+func inTypeSet(handle types.Type, of *types.Interface, name string) (isIn, isSettled bool) {
+	if of.IsMethodSet() || types.Satisfies(handle, withoutMethods(of)) {
+		return true, true
+	}
+	return false, !slices.ContainsFunc(listedTypes(of), func(listed types.Type) bool {
+		below := listed
+		if pointer, ok := types.Unalias(listed).(*types.Pointer); ok {
+			below = pointer.Elem()
+		}
+		switch below := types.Unalias(below).(type) {
+		case *types.TypeParam:
+			return true
+		case *types.Struct: // it can be what a type with a type parameter is made of
+			if skipsWith(listed, name) {
+				return isUnsettled(below) || isUnsettled(handle.Underlying())
+			}
+		}
+		object, _, _ := types.LookupFieldOrMethod(listed, false, nil, name)
+		return object == nil && embedsUnread(listed)
+	})
+}
+
+// listedTypes returns the types that an interface, or one that it embeds, lists.
+func listedTypes(of types.Type) []types.Type {
+	var listed []types.Type
+	switch below := of.Underlying().(type) {
+	case *types.Interface:
+		for embedded := range below.EmbeddedTypes() {
+			listed = append(listed, listedTypes(embedded)...)
+		}
+	case *types.Union:
+		for term := range below.Terms() {
+			listed = append(listed, listedTypes(term.Type())...)
+		}
+	default:
+		listed = append(listed, of)
+	}
+	return listed
+}
+
+// withoutMethods returns an interface that allows the same types as another one and asks
+// for no method, because hasMethods compares those and can tell when it does not know.
+func withoutMethods(of *types.Interface) *types.Interface {
+	embedded := slices.Collect(of.EmbeddedTypes())
+	for i, inner := range embedded {
+		// One that declares nothing is kept: comparable is such a type.
+		below, ok := inner.Underlying().(*types.Interface)
+		if ok && below.NumMethods() > 0 {
+			embedded[i] = withoutMethods(below)
+		}
+	}
+	return types.NewInterfaceType(nil, embedded).Complete()
 }
 
 // testingHandles returns pointers to T, B and F and to every type of one build that has
@@ -345,6 +425,16 @@ func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) [
 		handles = append(handles, types.NewPointer(stub.Scope().Lookup(name).Type()))
 	}
 	add := func(of types.Type) {
+		if generic, ok := of.(*types.Named); ok && generic.TypeParams().Len() > generic.TypeArgs().Len() {
+			// go/types answers for an instance only, so it gets its own type parameters.
+			var own []types.Type
+			for parameter := range generic.TypeParams().TypeParams() {
+				own = append(own, parameter)
+			}
+			if instance, err := types.Instantiate(nil, generic, own, false); err == nil {
+				of = instance
+			}
+		}
 		handle := types.NewPointer(of)
 		if skipsWith(handle, "Skip") || skipsWith(handle, "Skipf") || skipsWith(handle, "SkipNow") {
 			handles = append(handles, handle)
@@ -441,6 +531,13 @@ func isUnsettled(of types.Type) bool {
 		return slices.ContainsFunc(slices.Collect(of.TypeArgs().Types()), isUnsettled)
 	case *types.TypeParam:
 		return true
+	case *types.Struct:
+		for field := range of.Fields() {
+			if isUnsettled(field.Type()) {
+				return true
+			}
+		}
+		return false
 	case *types.Map:
 		return isUnsettled(of.Key()) || isUnsettled(of.Elem())
 	case interface{ Elem() types.Type }: // a pointer, a slice, an array or a channel
@@ -469,7 +566,11 @@ func embedsUnread(of types.Type, above ...types.Type) bool {
 	case *types.Basic:
 		return below == types.Typ[types.Invalid]
 	case *types.Interface:
-		embedded = slices.Collect(below.EmbeddedTypes())
+		for inner := range below.EmbeddedTypes() {
+			if types.IsInterface(inner) || inner.Underlying() == types.Typ[types.Invalid] { // others bring no method
+				embedded = append(embedded, inner)
+			}
+		}
 	case *types.Struct:
 		for field := range below.Fields() {
 			if field.Embedded() {
