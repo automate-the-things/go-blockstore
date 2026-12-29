@@ -1073,6 +1073,7 @@ release-alpha:
 	esac
 	@test -z "$$(git status --porcelain)" || { echo 'ERROR: working tree not clean'; exit 1; }
 	@ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no '$$ver' section heading. Matched LITERALLY and anchored at the line start, exactly as .github/workflows/release.yml matches it — an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
+	@ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { inside = 1; next } inside && /^## / { exit } inside { print }' CHANGELOG.md | grep -q '[^[:space:]]' || { echo "ERROR: the '$$ver' section of CHANGELOG.md is empty. .github/workflows/release.yml reads the section the same way and refuses it, and by then the tag is public"; exit 1; }
 	@printf '%s\n' "$${REL_VERSION#v}" > VERSION
 	"$$REL_AGENT_GIT" "$$REL_REPO" add VERSION
 	"$$REL_AGENT_GIT" "$$REL_REPO" commit -m "chore(release): $$REL_VERSION"
