@@ -256,11 +256,11 @@ func TestOnlyAMarkedSocketErrorGetsTheSocketRemedy(t *testing.T) {
 	}
 }
 
-// mountIDFinding is an error of a mount table that says whether the mount ID was what it lacked.
-type mountIDFinding bool
+// mountIDError is an error of a mount table that says whether the mount ID was what it lacked.
+type mountIDError bool
 
-func (mountIDFinding) Error() string            { return "the mount table is no help" }
-func (lacks mountIDFinding) LacksMountID() bool { return bool(lacks) }
+func (mountIDError) Error() string            { return "the mount table is no help" }
+func (lacks mountIDError) LacksMountID() bool { return bool(lacks) }
 
 // TestOnlyAMissingMountIDGetsItsRemedy: without the mark, or for another cause, the remedy is the one from the tables.
 func TestOnlyAMissingMountIDGetsItsRemedy(t *testing.T) {
@@ -270,12 +270,12 @@ func TestOnlyAMissingMountIDGetsItsRemedy(t *testing.T) {
 		err   error
 		want  string
 	}{
-		"marked":             {CauseIndeterminate, mountIDFinding(true), mountIDRemedy},
-		"marked and wrapped": {CauseIndeterminate, errors.Join(errors.New("first"), mountIDFinding(true)), mountIDRemedy},
-		"the mark says no":   {CauseIndeterminate, mountIDFinding(false), proc},
+		"marked":             {CauseIndeterminate, mountIDError(true), mountIDRemedy},
+		"marked and wrapped": {CauseIndeterminate, errors.Join(errors.New("first"), mountIDError(true)), mountIDRemedy},
+		"the mark says no":   {CauseIndeterminate, mountIDError(false), proc},
 		"unmarked":           {CauseIndeterminate, errors.New("unreadable"), proc},
 		"no error":           {CauseIndeterminate, nil, proc},
-		"another cause":      {CauseMountNotPropagated, mountIDFinding(true), mountPropagationRemedy},
+		"another cause":      {CauseMountNotPropagated, mountIDError(true), mountPropagationRemedy},
 	} {
 		t.Run(name, func(t *testing.T) {
 			remedy := (&CapabilityError{Capability: CapabilityMountPropagation, Cause: tc.cause, Err: tc.err}).Remedy()
