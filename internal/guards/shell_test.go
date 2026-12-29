@@ -43,8 +43,8 @@ func TestFailOpenReadsPrintedCommands(t *testing.T) {
 		`trap 'cmd || true' EXIT`,
 		`ssh host echo 'cmd || true'`,
 	} {
-		if !isFailOpen(line) {
-			t.Errorf("isFailOpen(%q) = false, want true", line)
+		if !swallowsExit(stripLineComment(line)) {
+			t.Errorf("swallowsExit(%q) = false, want true", line)
 		}
 	}
 }
