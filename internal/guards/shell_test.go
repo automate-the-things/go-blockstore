@@ -127,3 +127,40 @@ func TestFailOpenFollowsAnOpenQuote(t *testing.T) {
 		})
 	}
 }
+
+// TestFailOpenReadsRecipePrefixes: Make takes "@", "-" and "+" away from the start of
+// a recipe line, so the shell sees a comment behind them. On a line that continues
+// another one they stay, and "@#" is a word.
+func TestFailOpenReadsRecipePrefixes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, text string
+		want       []string
+	}{
+		"a silent comment":               {"Makefile", "all:\n\t@# why this has || true\n", nil},
+		"two prefixes and a blank":       {"Makefile", "all:\n\t-@ # cmd || true\n", nil},
+		"a blank behind the prefix":      {"Makefile", "all:\n\t@ # cmd || true\n", nil},
+		"blanks around every prefix":     {"Makefile", "all:\n\t + -\t@ # cmd || true\n", nil},
+		"a silent command":               {"Makefile", "all:\n\t@cmd || true\n", []string{"Makefile:2"}},
+		"a quoted number sign":           {"Makefile", "all:\n\t@echo '#' || true\n", []string{"Makefile:2"}},
+		"a prefix behind the command":    {"Makefile", "all:\n\tcmd @# || true\n", []string{"Makefile:2"}},
+		"a continued line":               {"Makefile", "all:\n\t@cmd \\\n\t@# || true\n", []string{"Makefile:3"}},
+		"a continued line without a tab": {"Makefile", "all:\n\t@cmd \\\n@# || true\n", []string{"Makefile:3"}},
+		"a continued silent comment":     {"Makefile", "all:\n\t@# why \\\n\tcmd || true\n", []string{"Makefile:3"}},
+		"behind an escaped backslash":    {"Makefile", "all:\n\t@echo \\\\\n\t@# cmd || true\n", nil},
+		"behind three backslashes":       {"Makefile", "all:\n\t@echo \\\\\\\n\t@# || true\n", []string{"Makefile:3"}},
+		"a continued quote":              {"Makefile", "all:\n\t@cmd 'one \\\n\t@# two' || true\n", []string{"Makefile:3"}},
+		"no recipe":                      {"Makefile", "@# cmd || true\n", []string{"Makefile:1"}},
+		"a script":                       {"a.sh", "\t@# cmd || true\n", []string{"a.sh:1"}},
+		"a run block":                    {"a.yml", "      - run: |\n          @# cmd || true\n", []string{"a.yml:2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := FailOpenShell().Scan(newTree(t, map[string]string{tc.file: tc.text}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
