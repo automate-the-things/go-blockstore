@@ -671,6 +671,70 @@ func TestSkipGuardsKeepsATypeOfAnotherModuleOpen(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsCountsThePackagesThatImport: the package of the call names no other module,
+// and one that imports it, directly or through others, can hand it a value from there.
+func TestSkipGuardsCountsThePackagesThatImport(t *testing.T) {
+	const (
+		called   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc Use(handle elsewhere) { handle.SkipNow() }\n"
+		hands    = "import (\n\t\"example.com/tree/p\"\n\t\"example.org/fixture\"\n)\n\nfunc init() { p.Use(&fixture.Suite{}) }\n"
+		passes   = "import \"example.com/tree/p\"\n\nfunc Pass(handle interface {\n\tSkipNow()\n\tVolumeID() string\n}) {\n\tp.Use(handle)\n}\n"
+		handsToQ = "import (\n\t\"example.com/tree/q\"\n\t\"example.org/fixture\"\n)\n\nfunc init() { q.Pass(&fixture.Suite{}) }\n"
+		outside  = "import \"example.org/fixture\"\n\nvar Suite = &fixture.Suite{}\n"
+		inside   = "import \"testing\"\n\nvar _ testing.TB\n"
+	)
+	for name, tc := range map[string]struct {
+		files     map[string]string
+		isUnknown bool
+	}{
+		"an importing package":                   {map[string]string{"q/q.go": "package q\n\n" + hands}, true},
+		"one that another file of it leads out":  {map[string]string{"q/q.go": "package q\n\n" + passes, "q/suite.go": "package q\n\n" + outside}, true},
+		"one that a package of the tree leads":   {map[string]string{"q/q.go": "package q\n\nimport (\n\t\"example.com/tree/a\"\n\t\"example.com/tree/p\"\n)\n\nfunc init() { p.Use(a.Suite) }\n", "a/a.go": "package a\n\n" + outside}, true},
+		"a package two imports away":             {map[string]string{"q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + handsToQ}, true},
+		"a test of another package":              {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + hands}, true},
+		"a test beside another package":          {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q_test\n\n" + hands}, true},
+		"a test of a package that imports":       {map[string]string{"q/q.go": "package q\n\n" + passes, "q/q_test.go": "package q_test\n\n" + handsToQ}, true},
+		"a test that has it from another test":   {map[string]string{"q/export_test.go": "package q\n\n" + outside, "q/q_test.go": "package q_test\n\nimport (\n\t\"example.com/tree/p\"\n\t\"example.com/tree/q\"\n)\n\nfunc init() { p.Use(q.Suite) }\n"}, true},
+		"a test beside the package itself":       {map[string]string{"p/use_test.go": "package p_test\n\n" + hands}, true},
+		"a package with the name of a test":      {map[string]string{"p/use.go": strings.Replace(called, "package p", "package p_test", 1), "q/q.go": "package q\n\n" + strings.Replace(hands, "p.Use", "p_test.Use", 1)}, true},
+		"a command":                              {map[string]string{"cmd/tool/main.go": "package main\n\n" + hands}, true},
+		"a command beside the package itself":    {map[string]string{"p/gen.go": "//go:build ignore\n\npackage main\n\n" + hands}, true},
+		"a circle of builds, one of which leads": {map[string]string{"q/q.go": "package q\n\n" + passes, "q/r.go": "//go:build x\n\npackage q\n\nimport _ \"example.com/tree/r\"\n", "r/r.go": "//go:build !x\n\npackage r\n\n" + handsToQ}, true},
+
+		"an importer that reaches nothing outside": {map[string]string{"q/q.go": "package q\n\n" + passes, "q/more.go": "package q\n\n" + inside}, false},
+		"importers that reach nothing outside": {map[string]string{
+			"q/q.go": "package q\n\n" + passes, "q/q_test.go": "package q_test\n\nimport _ \"example.com/tree/q\"\n",
+			"r/main.go": "package main\n\nimport _ \"example.com/tree/q\"\n",
+		}, false},
+		"a package that imports none of them":    {map[string]string{"q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + outside}, false},
+		"a package behind a test":                {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + handsToQ}, false},
+		"a command beside an importer":           {map[string]string{"q/q.go": "package q\n\n" + passes, "q/gen.go": "//go:build ignore\n\npackage main\n\n" + outside}, false},
+		"a command beside the package, no value": {map[string]string{"p/gen.go": "//go:build ignore\n\npackage main\n\n" + outside, "p/use_test.go": "package p_test\n\nimport _ \"example.com/tree/p\"\n"}, false},
+		"a call in a test that none imports":     {map[string]string{"p/use.go": "package p\n", "p/use_test.go": strings.Replace(called, "package p", "package p_test", 1), "q/q.go": "package q\n\n" + hands}, false},
+		"a method that no other module declares": {map[string]string{"p/use.go": strings.ReplaceAll(called, "VolumeID", "volumeID"), "q/q.go": "package q\n\n" + hands}, false},
+		"a method that is no skip":               {map[string]string{"p/use.go": strings.ReplaceAll(called, "SkipNow()\n", "SkipNow() error\n"), "q/q.go": "package q\n\n" + hands}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.files["go.mod"] = "module example.com/tree\n"
+			if tc.files["p/use.go"] == "" {
+				tc.files["p/use.go"] = called
+			}
+			result, err := SkipGuards().Scan(newTree(t, tc.files))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if !tc.isUnknown {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || result.Findings[0].File != "p/use.go" || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+				t.Errorf("findings = %v, want one in p/use.go that cannot tell", result.Findings)
+			}
+		})
+	}
+}
+
 // TestSkipGuardsComparesTheTypeSet: a constraint can list types beside its methods, and a
 // testing handle must be one of them.
 func TestSkipGuardsComparesTheTypeSet(t *testing.T) {
