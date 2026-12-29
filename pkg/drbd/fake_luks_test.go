@@ -263,9 +263,88 @@ func assertNotRun(t *testing.T, r *fakeRunner, unwanted string) {
 }
 
 // blkidEmpty scripts the device probe as a device carrying no signature at all,
-// which is blkid's exit status 2.
+// which is blkid's exit status 2 and no output of wipefs.
 func (f *fakeRunner) blkidEmpty(dev string) {
 	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+	f.wipefsLists(dev).returns("")
+}
+
+// wipefsLists scripts the only form of wipefs that may run: without --no-act it erases what it finds.
+func (f *fakeRunner) wipefsLists(dev string) *fakeResponse {
+	return f.on(binWipefs, "--no-act", "--noheadings", dev)
+}
+
+// signedDevice scripts a device blkid is silent about and wipefs does not show to be empty.
+type signedDevice struct {
+	script func(r *fakeRunner, dev string)
+	check  func(t *testing.T, err error, dev string)
+	// owed says that Resize leaves the grow owed; otherwise it fails.
+	owed bool
+}
+
+var signedDevices = map[string]signedDevice{
+	"conflicting signatures": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("drbd0 0x438  ext2 3f1e\ndrbd0 0x8000 jfs\n")
+		},
+		check: assertSignedRefusal,
+		owed:  true,
+	},
+	"wipefs fails": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).fails(1, "wipefs: error: "+dev+": probing initialization failed: Permission denied")
+		},
+		check: assertFailedListing,
+	},
+	"wipefs fails in silence": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).fails(1, "")
+		},
+		check: assertFailedListing,
+	},
+	"blkid calls it ambivalent": {
+		script: func(r *fakeRunner, dev string) {
+			r.on(binBlkid, "-p", "-o", "export", dev).fails(8, "")
+		},
+		check: func(t *testing.T, err error, dev string) {
+			t.Helper()
+			assertFailedTool(t, err, opProbe, binBlkid, dev)
+		},
+	},
+}
+
+// assertSignedRefusal requires the refusal to format a device with signatures, naming it.
+func assertSignedRefusal(t *testing.T, err error, dev string) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Device != dev || !errors.Is(err, ErrDeviceHasSignatures) {
+		t.Fatalf("err = %v, want a DeviceError for %s with ErrDeviceHasSignatures", err, dev)
+	}
+	if !strings.Contains(err.Error(), dev) {
+		t.Errorf("err = %v, want it to name %s", err, dev)
+	}
+}
+
+// assertFailedListing requires the failure of wipefs, which is not the finding of a signature.
+func assertFailedListing(t *testing.T, err error, dev string) {
+	t.Helper()
+	assertFailedTool(t, err, opListSignatures, binWipefs, dev)
+	if errors.Is(err, ErrDeviceHasSignatures) {
+		t.Errorf("err = %v, want no ErrDeviceHasSignatures: nothing was listed", err)
+	}
+}
+
+// assertFailedTool requires a DeviceError of the step that carries the failure of the program.
+func assertFailedTool(t *testing.T, err error, op, program, dev string) {
+	t.Helper()
+	var failed *DeviceError
+	var said *CommandError
+	if !errors.As(err, &failed) || failed.Op != op || failed.Device != dev || !errors.As(err, &said) || said.Cmd != program {
+		t.Fatalf("err = %v, want a DeviceError of %q for %s with the CommandError of %s", err, op, dev, program)
+	}
 }
 
 // blkidCannotOpen scripts the device probe as failing to open the device: the exit status of an empty one, with a reason.
@@ -312,6 +391,11 @@ var unseenDevices = map[string]unseenDevice{
 var mountedDevices = map[string]func(r *fakeRunner, dev string){
 	"mounted at both lookups": func(r *fakeRunner, dev string) {
 		r.blkidEmpty(dev)
+		r.scriptMount(dev, "/mnt/elsewhere")
+	},
+	"mounted, and wipefs would fail": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.wipefsLists(dev).fails(1, "wipefs: error: "+dev+": probing initialization failed: Device or resource busy")
 		r.scriptMount(dev, "/mnt/elsewhere")
 	},
 	"mounted only at the first lookup": func(r *fakeRunner, dev string) {
