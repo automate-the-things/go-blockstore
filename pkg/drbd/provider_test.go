@@ -3971,7 +3971,7 @@ func TestMountGrowsOnlyAFilesystemItEstablished(t *testing.T) {
 			}))
 			r.on(binDRBDAdm, "resize", testVolume).returns("")
 			r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
-			if err := p.Resize(context.Background(), testVolume, spec.SizeBytes); err != nil {
+			if err = p.Resize(context.Background(), testVolume, spec.SizeBytes); err != nil {
 				t.Fatalf("Resize: %v", err)
 			}
 			for _, tool := range []string{"xfs_growfs", "resize2fs", "e2fsck"} {
