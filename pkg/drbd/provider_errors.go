@@ -69,6 +69,7 @@ const (
 	opLookupMounts = "looking up mounts of"
 	opGrowExt4     = "growing the ext4 filesystem on"
 	opGrowXFS      = "growing the xfs filesystem at"
+	opConfirmEmpty = "looking for a filesystem before formatting"
 
 	// opCopy is copying one device onto another; worded with both.
 	opCopy = "copying"
@@ -88,6 +89,10 @@ const (
 func opMakeFilesystem(fsType string) string {
 	return "creating " + fsType + " filesystem on"
 }
+
+// ErrDeviceMounted is returned where a device would be formatted that blkid finds nothing on and the mount
+// table reports as mounted: it carries a filesystem that blkid does not know.
+var ErrDeviceMounted = errors.New("the device is mounted, so it is not empty")
 
 // VolumeError reports an operation that was refused, or a step that failed, on
 // one volume.
