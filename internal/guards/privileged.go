@@ -47,6 +47,13 @@ var (
 		`(?:fix|remedy|solution|answer|needed|required|used|allowed|recommended)\b|appears\s+nowhere\b)` +
 		`|^[^.!?]*\b(?:do not|dont|never)\s+use\s+(?:it|this)\b`)
 
+	// clauseStart is the end of a text after which the flag begins a clause.
+	clauseStart = regexp.MustCompile(`(?:^|[.!?;:,(—]|\s(?:because|since|as))\s*$`)
+
+	// harmAfter is what the flag does, stated as a reason not to use it.
+	harmAfter = regexp.MustCompile(`^\s+(?:(?:grants|gives|exposes)\s+(?:every|all)|disables\b|removes\b|` +
+		`bypasses\b|is\s+(?:dangerous|unsafe|insecure|unbounded|too\s+(?:broad|much))\b)`)
+
 	// unquote drops the marks that may stand around or inside a phrase.
 	unquote = strings.NewReplacer("`", "", "*", "", "\"", "", "'", "", "’", "")
 )
@@ -112,23 +119,33 @@ func privilegedFinding(rel string, line int) Finding {
 	}
 }
 
-// mentionsWithoutWarning reports whether a line offers the flag rather than
-// warning against it. previous is the text the line continues, if any.
+// mentionsWithoutWarning reports whether a line offers the flag at least once
+// rather than warning against it. previous is the text the line continues, if any.
+//
+// Each mention is judged by the text on both sides of it, so a warning excuses
+// its own mention only. A sentence that names the flag twice, as in "do not use
+// X; X is dangerous", is one warning: the mention that only states the harm needs
+// no second one. "X is required" states no harm and is an offer.
 func mentionsWithoutWarning(previous, text string) bool {
 	if !strings.Contains(text, privilegedFlag) {
 		return false
 	}
 	parts := strings.Split(normalizeProse(text), privilegedFlag)
-	before := normalizeProse(previous) + " " + parts[0]
+	parts[0] = normalizeProse(previous) + " " + parts[0]
+
+	warned, unexplained := false, false
 	for i, after := range parts[1:] {
-		if i > 0 {
-			before = parts[i]
-		}
-		if warnsBefore(before) || warningAfter.MatchString(after) {
-			return false
+		before := parts[i]
+		switch {
+		case warnsBefore(before) || warningAfter.MatchString(after):
+			warned = true
+		case !clauseStart.MatchString(before) || !harmAfter.MatchString(after):
+			return true
+		default:
+			unexplained = true
 		}
 	}
-	return true
+	return unexplained && !warned
 }
 
 // normalizeProse puts a line in the form the warning patterns match.

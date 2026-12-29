@@ -535,6 +535,17 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 		{"not a remedy", "a.md", "`--privileged` is not a remedy", false},
 		{"nowhere", "a.sh", "# --privileged appears nowhere in this file", false},
 		{"use it", "a.md", "--privileged grants everything, so do not use it", false},
+		{"warning, then offer", "a.md", "--privileged is not the fix; run it with --privileged", true},
+		{"prohibition, then offer", "a.md", "Do not use --privileged by default. Pass --privileged if it fails", true},
+		{"offer, then warning", "a.md", "Run it with --privileged, but do not use --privileged in production", true},
+		{"offer between two warnings", "a.md", "Never use --privileged. Try --privileged here. Avoid --privileged", true},
+		{"repeated as needed", "a.md", "Do not use --privileged; --privileged is required for old kernels", true},
+		{"harm without a warning", "a.md", "--privileged grants everything. Pass --privileged", true},
+		{"two warnings", "a.md", "Never use --privileged. `--privileged` is not a remedy", false},
+		{"two prohibitions", "a.md", "Do not use --privileged, and never add --privileged", false},
+		{"repeated with its harm", "a.md", "Do not use --privileged; --privileged is dangerous", false},
+		{"harm, then the warning", "a.md", "--privileged grants everything, so do not use --privileged", false},
+
 		{"wrapped prose", "a.md", "no script that\noffers `--privileged` as a fix", false},
 		{"wrapped comment", "a.sh", "# Do not use\n# --privileged here", false},
 	} {
