@@ -375,7 +375,7 @@ func parentOf(entries []Entry, byID map[uint32]int, i int) (int, bool) {
 	return p, true
 }
 
-// topAtOwnMountPoint marks records on top at their mount point: a child mounted at the same point covers its parent; otherwise the last record wins.
+// topAtOwnMountPoint marks the records that no child covers at their own mount point.
 func topAtOwnMountPoint(entries []Entry, byID map[uint32]int) []bool {
 	top := make([]bool, len(entries))
 	for i := range top {
@@ -388,19 +388,72 @@ func topAtOwnMountPoint(entries []Entry, byID map[uint32]int) []bool {
 			top[p] = false
 		}
 	}
+	return top
+}
 
+// keepLastAtPath leaves the last of several reachable records on one path on top, and
+// reports whether there were any. The kernel stacks such mounts, so only a malformed
+// table has them.
+func keepLastAtPath(entries []Entry, top, reachable []bool) bool {
 	lastAtPath := make(map[string]int, len(entries))
 	for i, e := range entries {
-		if top[i] {
+		if reachable[i] {
 			lastAtPath[e.MountPoint] = i
 		}
 	}
+	changed := false
 	for i, e := range entries {
-		if top[i] && lastAtPath[e.MountPoint] != i {
+		if reachable[i] && lastAtPath[e.MountPoint] != i {
 			top[i] = false
+			changed = true
 		}
 	}
-	return top
+	return changed
+}
+
+// place is a mount point on one parent mount.
+type place struct {
+	parent     uint32
+	mountPoint string
+}
+
+// coveredBySibling marks records whose mount point lies below that of another record on
+// the same parent. Mounted on that sibling, a record would name it as its parent.
+//
+// Parents are compared by ID, also when the table has no record for them. A process
+// chrooted into a plain directory sees none for the mount holding its root, and every
+// mount made directly on that one names it. Different missing IDs prove nothing.
+func coveredBySibling(entries []Entry, byID map[uint32]int) []bool {
+	// An ID that names several records, or the record itself, is no parent.
+	hasParent := func(e Entry) bool {
+		p, known := byID[e.ParentID]
+		return e.ParentID != e.ID && (!known || p != ambiguousID)
+	}
+
+	taken := make(map[place]struct{}, len(entries))
+	for _, e := range entries {
+		if hasParent(e) {
+			taken[place{e.ParentID, e.MountPoint}] = struct{}{}
+		}
+	}
+
+	covered := make([]bool, len(entries))
+	for i, e := range entries {
+		if !hasParent(e) {
+			continue
+		}
+		// "/" is not asked about: a walk starts at the root directory and does not
+		// cross a mount made on it later.
+		path := e.MountPoint
+		for cut := strings.LastIndexByte(path, '/'); cut > 0; cut = strings.LastIndexByte(path, '/') {
+			path = path[:cut]
+			if _, ok := taken[place{e.ParentID, path}]; ok {
+				covered[i] = true
+				break
+			}
+		}
+	}
+	return covered
 }
 
 // The states a record passes through while its reachability is resolved.
@@ -423,8 +476,8 @@ func stackBase(entries []Entry, byID map[uint32]int, i int) int {
 	return i
 }
 
-// reachableAt marks records whose mount point path resolves to them: top at their point with every stack above reachable; a loop counts as reachable.
-func reachableAt(entries []Entry, byID map[uint32]int, top []bool) []bool {
+// reachableAt marks records whose mount point path resolves to them: top at their point, in a stack no sibling covers, with every stack above reachable; a loop counts as reachable.
+func reachableAt(entries []Entry, byID map[uint32]int, top, covered []bool) []bool {
 	state := make([]uint8, len(entries))
 	chain := make([]int, 0, len(entries))
 
@@ -452,7 +505,13 @@ func reachableAt(entries []Entry, byID map[uint32]int, top []bool) []bool {
 				verdict = isHidden
 				break
 			}
-			p, ok := parentOf(entries, byID, stackBase(entries, byID, i))
+			// What covers the bottom of a stack hides the whole stack.
+			base := stackBase(entries, byID, i)
+			if covered[base] {
+				verdict = isHidden
+				break
+			}
+			p, ok := parentOf(entries, byID, base)
 			if !ok {
 				break
 			}
@@ -478,52 +537,35 @@ func reachableAt(entries []Entry, byID map[uint32]int, top []bool) []bool {
 // resolves to.
 func visibility(entries []Entry) []bool {
 	byID := indexByID(entries)
-	return reachableAt(entries, byID, topAtOwnMountPoint(entries, byID))
+	top := topAtOwnMountPoint(entries, byID)
+	covered := coveredBySibling(entries, byID)
+
+	reachable := reachableAt(entries, byID, top, covered)
+	if keepLastAtPath(entries, top, reachable) {
+		reachable = reachableAt(entries, byID, top, covered)
+	}
+	return reachable
 }
 
 // VisibleMountPointsFor returns the paths where the device is the filesystem
 // that is CURRENTLY VISIBLE, which is a smaller set than MountPointsFor.
 //
-// A mount can stop being what a path resolves to without going anywhere. Mount
-// over an occupied directory and both records stay in the table; the one a
-// process walking there reaches is the new one. The earlier mount is still
-// mounted and still this device's — MountPointsFor is right to report it — but
-// it is hidden, and that distinction decides who gets unmounted: umount(2)
-// takes a path and detaches whatever is visible at it. Handing it a path where
-// this device has been covered unmounts SOMEBODY ELSE'S filesystem while
-// leaving this one exactly where it was.
+// A covered mount is still mounted, so a teardown asking whether the volume is
+// busy uses MountPointsFor. Anything that unmounts by path uses this: umount(2)
+// detaches whatever is visible at the path, which may be somebody else's.
 //
-// So anything that unmounts by path asks this, and anything asking "is it
-// mounted at all" — a teardown deciding whether the volume is busy, a status —
-// asks MountPointsFor, where a hidden mount still counts.
+// The mount TREE decides, not the order of the records. A record is hidden when
 //
-// Visibility is decided from the mount TREE, which catches two cases that
-// comparing mount points cannot:
+//   - a child is mounted at its own mount point;
+//   - another record with the SAME PARENT is mounted at a directory above it,
+//     as when /data is mounted over after /data/vol; or
+//   - the mount it is on is hidden.
 //
-//   - An ANCESTOR overmount. This volume at /mnt/base/vol, another filesystem
-//     later mounted at /mnt/base. The volume is no longer reachable by that
-//     path and no second record names it, so no comparison of mount-point
-//     strings can see it.
-//   - A mount re-parented by mount --move, which leaves the record where it was
-//     in the file. The covering mount can then be listed FIRST, and "the last
-//     record on a path wins" names the wrong filesystem.
+// A path prefix alone proves nothing, because a mount's parent is at a prefix
+// of its path too. The second rule therefore needs the same parent ID.
 //
-// The shortcut this deliberately does not take is treating a later record whose
-// mount point is a path PREFIX of this one as covering it. That was measured
-// against an ordinary host's 28-record table: it flags 6 pairs with nothing
-// overmounted at all, and 4 of the host's records list their parent after
-// themselves, so order does not rescue it either. Every one of those is a
-// volume Delete would refuse to remove with no way for an operator past it. The
-// tree rule flags exactly one pair on that same host — a real double mount of
-// /proc/sys/fs/binfmt_misc, which the old string rule found too.
-//
-// A bind mount is a separate record with its own place in the tree, so it gets
-// its own answer; binding a path reaches whatever is visible there, so a bind
-// of a covered mount is a mount of the COVERING device, and this reports it
-// under that device rather than this one. A mount that was moved is reported
-// where it is now, because the table describes the tree as it stands.
-//
-// The paths returned are the kernel's, in the kernel's order.
+// A bind mount is a record of its own and gets its own answer. The paths are
+// the kernel's, in the kernel's order.
 func VisibleMountPointsFor(entries []Entry, major, minor uint32) []string {
 	visible := visibility(entries)
 
@@ -605,6 +647,9 @@ type Table interface {
 // answer — an optional interface that silently degraded would be the
 // guard-that-passes-when-it-cannot-check, which is the failure the guard exists
 // to remove.
+//
+// The guard is not the only user of the ID: without this half, a provider does
+// not grow a mounted XFS filesystem, because it could not tell which mount grew.
 type PropagationReader interface {
 	// PropagationOf reports the propagation of the mount that DEVICE has
 	// visible at mountPoint, and the kernel's identity for that mount instance.

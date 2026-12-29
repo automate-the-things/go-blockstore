@@ -125,6 +125,9 @@ type MountTable = mountinfo.Table
 // rather than being quietly waved through. It is separate from MountTable so
 // that a caller injecting its own table is not forced to implement a method for
 // a guard it never turns on.
+//
+// It also gives the ID that tells two mounts of one volume apart. Without it,
+// Resize refuses to grow a mounted XFS filesystem; ext4 does not need it.
 type MountPropagationReader = mountinfo.PropagationReader
 
 // LivenessOracle is the seam through which the provider asks whether an
@@ -178,6 +181,9 @@ type Options struct {
 
 	// MountTable answers what is mounted. It defaults to reading
 	// /proc/self/mountinfo; tests substitute a fake.
+	//
+	// A table that does not implement MountPropagationReader gives no mount IDs,
+	// and Resize then refuses to grow a mounted XFS filesystem.
 	MountTable MountTable
 
 	// BlockDevices copies and zeroes block devices. It defaults to the real
