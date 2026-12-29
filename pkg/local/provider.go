@@ -16,6 +16,7 @@ package local
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"sort"
@@ -483,7 +484,7 @@ func (p *Provider) volumeOverhead(ctx context.Context, volID string, lv lvInfo) 
 		}()
 	}
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(volID))
 	if probeErr != nil {
 		return 0, probeErr
 	}
@@ -801,7 +802,7 @@ func (p *Provider) inspectSource(ctx context.Context, destVolID, snapID string, 
 		err = errors.Join(err, p.restoreOriginActivation(ctx, origin.Name, originWasActive))
 	}()
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(snapID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(snapID))
 	if probeErr != nil {
 		return 0, probeErr
 	}
@@ -1003,7 +1004,7 @@ func (p *Provider) unlockForAttach(ctx context.Context, volID string, lv lvInfo,
 		return "", err
 	}
 
-	fsType, err := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err := p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return "", err
 	}
@@ -1036,17 +1037,13 @@ func (p *Provider) unlockForAttach(ctx context.Context, volID string, lv lvInfo,
 
 // reconcileHeaderTag records the measured header size on a container and removes a header tag from anything else.
 // A failed write is tolerated only for a container that had no tag; every other failure is fatal.
+// fsType comes from settledFSType, since "" removes the tag.
 func (p *Provider) reconcileHeaderTag(ctx context.Context, volID string, lv lvInfo, fsType string) error {
 	existing := lv.luksHeaderTags()
 
 	if fsType != fsTypeLUKS {
 		if len(existing) == 0 {
 			return nil
-		}
-		if fsType == "" {
-			if err := p.requireDevice(ctx, p.lvPath(volID)); err != nil {
-				return err
-			}
 		}
 		return p.deleteHeaderTags(ctx, volID, existing)
 	}
@@ -1101,7 +1098,7 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 		return nil
 	}
 
-	fsType, err := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err := p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return err
 	}
@@ -1117,7 +1114,7 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 
 // closeIfEncrypted tears down the volume's LUKS mapping when probing finds one.
 func (p *Provider) closeIfEncrypted(ctx context.Context, volID string) error {
-	fsType, err := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err := p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return err
 	}
@@ -1443,7 +1440,7 @@ func (p *Provider) growDetachedFilesystem(ctx context.Context, volID string) (er
 		err = errors.Join(err, p.deactivate(ctx, volID))
 	}()
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(volID))
 	if probeErr != nil {
 		return probeErr
 	}
@@ -1467,15 +1464,13 @@ func (p *Provider) growDetachedEncryptedFilesystem(ctx context.Context, volID st
 
 // growFilesystem grows ext2/3/4 (online, or offline after e2fsck -f when the mount table shows it unmounted) and mounted XFS; others are left alone.
 func (p *Provider) growFilesystem(ctx context.Context, volID, device string) error {
-	fsType, err := p.probeFSType(ctx, device)
+	fsType, err := p.settledFSType(ctx, device)
 	if err != nil {
 		return err
 	}
 	// For any other type no tool runs, so where it is mounted must not fail the resize.
 	switch fsType {
 	case "ext2", "ext3", "ext4", "xfs":
-	case "":
-		return p.requireDevice(ctx, device)
 	default:
 		return nil
 	}
@@ -1864,6 +1859,12 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 
 	device, fsType, err := p.resolveDevice(ctx, volID, lv)
 	if err != nil {
+		// A volume deleted since the listing took its device node with it.
+		if errors.Is(err, fs.ErrNotExist) {
+			if _, still, listErr := p.currentLV(ctx, volID); listErr == nil && !still {
+				return common.VolumeStatus{}, volumeNotFound(volID)
+			}
+		}
 		return common.VolumeStatus{}, err
 	}
 
@@ -2023,13 +2024,13 @@ func (p *Provider) attachedDevice(ctx context.Context, volID string, lv lvInfo) 
 	return device, err
 }
 
-// resolveDevice is attachedDevice plus blkid's fsType for the LV ("" when inactive), so Status probes once.
+// resolveDevice is attachedDevice plus blkid's fsType for the LV ("" when inactive), so Status does not probe again.
 func (p *Provider) resolveDevice(ctx context.Context, volID string, lv lvInfo) (device, fsType string, err error) {
 	if !lv.active() {
 		return "", "", nil
 	}
 
-	fsType, err = p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err = p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return "", "", err
 	}
