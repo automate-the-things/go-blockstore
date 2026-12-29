@@ -355,7 +355,7 @@ func TestARefusedMountIsNotUnwoundAfterItIsRestacked(t *testing.T) {
 	if !errors.Is(err, preflight.ErrMountNotPropagated) {
 		t.Errorf("the propagation finding was lost: %v", err)
 	}
-	if !errors.Is(err, errUnwindTargetTakenOver) {
+	if !errors.Is(err, mountguard.ErrTargetTakenOver) {
 		t.Errorf("the un-done rollback was not reported: %v", err)
 	}
 	if got := runner.unmountCalls(); len(got) != 0 {

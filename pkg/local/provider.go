@@ -1208,8 +1208,12 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Observe key-file containment in the mounted filesystem, before the propagation check.
-	if finding := p.checkKeyFileAgainstMountedFilesystem(ctx, target, lvs); finding != nil {
-		return p.unwindRefusedMount(ctx, device, target, finding)
+	if p.keyFile != "" {
+		// Read the ID first: after the check another mount of this volume may be at the target.
+		id, idErr := p.newMountID(ctx, device, target)
+		if finding := p.checkKeyFileAgainstMountedFilesystem(ctx, target, lvs); finding != nil {
+			return p.unwindKeyFileRefusal(ctx, device, target, id, idErr, finding)
+		}
 	}
 
 	// Check the mount is visible to the workload's namespace.

@@ -44,10 +44,6 @@ const (
 	MountPropagationShared = mountguard.Shared
 )
 
-// errUnwindTargetTakenOver reports a rollback that did not happen because the
-// mount at the target stopped being the one this call made.
-var errUnwindTargetTakenOver = mountguard.ErrTargetTakenOver
-
 // mountPropagationSpellings returns the accepted settings values in a stable
 // order, for the error a misspelling produces.
 func mountPropagationSpellings() []string { return mountguard.Spellings() }
