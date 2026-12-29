@@ -96,3 +96,14 @@ func (e *LVMReportError) Error() string {
 }
 
 func (e *LVMReportError) Unwrap() error { return e.Err }
+
+// percentError reports a percentage that strconv could not read as a number.
+type percentError struct {
+	// Err is what strconv said of it. The message leaves it out: the
+	// LVMReportError around it quotes the value already.
+	Err error
+}
+
+func (e *percentError) Error() string { return "not a number" }
+
+func (e *percentError) Unwrap() error { return e.Err }

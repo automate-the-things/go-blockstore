@@ -252,6 +252,35 @@ func TestLVMReportErrorFromEachFault(t *testing.T) {
 	}
 }
 
+// TestLVMPercentCauses: a percentage that is no number keeps its wording and reaches what strconv said of it.
+func TestLVMPercentCauses(t *testing.T) {
+	for _, tc := range []struct {
+		name, value   string
+		cause, absent error
+	}{
+		{"syntax", " lots ", strconv.ErrSyntax, strconv.ErrRange},
+		{"range", "1e999", strconv.ErrRange, strconv.ErrSyntax},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := lvEntry{Name: "s", VG: testVG, Origin: "vol1", Attr: attrActiveSnapshot, DataPercent: tc.value}
+			_, err := e.usedBytes()
+			if err == nil {
+				t.Fatalf("usedBytes(data_percent=%q) returned no error", tc.value)
+			}
+			want := "lvs reported data_percent " + strconv.Quote(tc.value) + " for " + testVG + "/s: not a number"
+			if got := err.Error(); got != want {
+				t.Errorf("Error() = %q, want %q", got, want)
+			}
+			if !errors.Is(err, tc.cause) {
+				t.Errorf("errors.Is(%v, %v) = false, want true", err, tc.cause)
+			}
+			if errors.Is(err, tc.absent) {
+				t.Errorf("errors.Is(%v, %v) = true, want false", err, tc.absent)
+			}
+		})
+	}
+}
+
 // TestParseSnapshotIDRefusals: an ID that cannot be read is an ArgumentError with the wording it always had.
 func TestParseSnapshotIDRefusals(t *testing.T) {
 	p, _ := newTestProvider(t)
