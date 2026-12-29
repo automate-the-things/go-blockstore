@@ -14,6 +14,8 @@
 package guards
 
 import (
+	"bufio"
+	"errors"
 	"runtime"
 	"slices"
 	"strings"
@@ -218,6 +220,93 @@ func TestPrivilegedReadsALongLineInOneCopy(t *testing.T) {
 			few, many := allocated(short), allocated(short*factor)
 			if many > 4*factor*few { // the square would be factor*factor
 				t.Errorf("%d bytes for %d characters, and %d bytes for %d times as many", few, short, many, factor)
+			}
+		})
+	}
+}
+
+// A line that cannot be read takes nothing away from the blocks before it. Only the block
+// it can carry on is left out, because a warning can stand in it.
+func TestPrivilegedKeepsWhatStandsBeforeAReadError(t *testing.T) {
+	tooLong := strings.Repeat("x", 2*1024*1024) // more than the line buffer holds
+	for _, tc := range []struct {
+		name, file, text string
+		// want is what is reported in front of the error, and whole what is without one.
+		want, whole []int
+	}{
+		{"offer on a page", "a.md", "Run it with --privileged.\n\nMore.\n", []int{1}, []int{1}},
+		{"offer in a script", "a.sh", "docker run --privileged image\necho done\n", []int{1}, []int{1}},
+		{"offers in two blocks", "a.md", "Use --privileged.\n\n- Use --privileged.\n\n", []int{1, 3}, []int{1, 3}},
+		{"offer in a comment above a command", "a.sh", "# Use --privileged.\nrun\n", []int{1}, []int{1}},
+		{"warning in a block", "a.md", "--privileged grants everything,\nso do not use --privileged.\n\n", nil, nil},
+
+		{"command in front of the error", "a.sh", "docker run --privileged image\n", []int{1}, []int{1}},
+		{"command of a fence in front of the error", "a.md", "```sh\ndocker run --privileged image\n", []int{2}, []int{2}},
+		{"heading in front of the error", "a.md", "# Use --privileged\n", []int{1}, []int{1}},
+		{"row in front of the error", "a.md", "| Use --privileged |\n", []int{1}, []int{1}},
+
+		{"text that the error cuts off", "a.md", "Use --privileged.\n\nUse --privileged.\nMore.\n", []int{1}, []int{1, 3}},
+		{"comment that the error cuts off", "a.sh", "run --privileged\n# Use --privileged.\n", []int{1}, []int{1, 2}},
+		{"comment of a fence that the error cuts off", "a.md", "```sh\n# Use --privileged.\n", nil, []int{2}},
+		{"print that the error cuts off", "a.sh", "{ echo \"never use --privileged\"\n", nil, nil},
+		{"text whose warning the error cuts off", "a.md", "--privileged grants everything,\n", nil, []int{1}},
+		{"text with a # that the error cuts off", "a.md", "#1: use --privileged.\n", nil, []int{1}},
+		{"error in the first line", "a.md", "", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOffers(t, tc.file, tc.text, 0, tc.whole)
+
+			root := newTree(t, map[string]string{tc.file: tc.text + tooLong + "\nUse --privileged.\n"})
+			result, err := PrivilegedAsRemedy().Scan(root)
+			if !errors.Is(err, bufio.ErrTooLong) {
+				t.Fatalf("Scan = %v, want %v", err, bufio.ErrTooLong)
+			}
+			var got []int
+			for _, finding := range result.Findings {
+				got = append(got, finding.Line)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("reported lines %v, want %v", got, tc.want)
+			}
+			if len(result.Examined) > 0 {
+				t.Errorf("examined = %v, want none", result.Examined)
+			}
+
+			var out strings.Builder
+			if err := Report(&out, root, []Scanner{PrivilegedAsRemedy()}); !errors.Is(err, bufio.ErrTooLong) {
+				t.Errorf("Report = %v, want %v", err, bufio.ErrTooLong)
+			}
+			for _, finding := range result.Findings {
+				if !strings.Contains(out.String(), finding.String()) {
+					t.Errorf("the report has no %q", finding)
+				}
+			}
+		})
+	}
+}
+
+// Behind any other error than a long line, the last line can be half of one.
+func TestPrivilegedLeavesOutALineThatAnErrorCanHaveCut(t *testing.T) {
+	reader := shellReader{rel: "a.sh"}
+	var lines []pageLine
+	for _, line := range []string{"docker run --privileged image", `echo "Use --privileged`} {
+		lines = append(lines, pageLine{text: line, isScript: true, parts: reader.readEachWay(line)})
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"no error", nil, []string{"a.sh:1", "a.sh:2"}},
+		{"a line that is too long", bufio.ErrTooLong, []string{"a.sh:1", "a.sh:2"}},
+		{"another error", errors.New("the disk is gone"), []string{"a.sh:1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := locations(privilegedIn("a.sh", lines, tc.err)); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v", got, tc.want)
+			}
+			if got := privilegedIn("a.sh", nil, tc.err); len(got) > 0 {
+				t.Errorf("findings = %v without a line, want none", got)
 			}
 		})
 	}

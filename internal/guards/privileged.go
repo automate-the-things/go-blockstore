@@ -14,6 +14,8 @@
 package guards
 
 import (
+	"bufio"
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
@@ -813,19 +815,36 @@ func carriesOn(previous, line pageLine) bool {
 		!wholeBlock.MatchString(before) && !wholeBlock.MatchString(after) && !itemStart.MatchString(after)
 }
 
-// scanTextForPrivileged reads a documentation, shell or YAML file block by block. A
-// command is a block by itself.
+// canGoOn reports whether a line that is not known could carry on the prose of this one.
+func (l pageLine) canGoOn() bool {
+	next := pageLine{text: "x", isScript: l.isScript}
+	if l.isComment() {
+		next.text = "#x"
+	}
+	return carriesOn(l, next)
+}
+
+// scanTextForPrivileged reads a documentation, shell or YAML file, and reports also what
+// stands before a line that cannot be read.
 func scanTextForPrivileged(root, rel string) ([]Finding, error) {
 	var lines []pageLine
 	page, script := pageReader{}, shellReader{rel: rel}
-	if err := scanLines(root, rel, func(_ int, _, line string) {
+	err := scanLines(root, rel, func(_ int, _, line string) {
 		if hasExt(rel, ".md") {
 			lines = append(lines, page.read(line))
 			return
 		}
 		lines = append(lines, pageLine{text: line, isScript: true, parts: script.readEachWay(line)})
-	}); err != nil {
-		return nil, err
+	})
+	return privilegedIn(rel, lines, err), err
+}
+
+// privilegedIn judges the lines of a file block by block. A command is a block by itself.
+// err is what ended the reading early, or nil. A block that it can have cut is not judged,
+// because its warning can stand in what is missing.
+func privilegedIn(rel string, lines []pageLine, err error) []Finding {
+	if err != nil && !errors.Is(err, bufio.ErrTooLong) && len(lines) > 0 {
+		lines = lines[:len(lines)-1] // the scanner also hands out half a line
 	}
 	var findings []Finding
 	for start := 0; start < len(lines); {
@@ -837,13 +856,17 @@ func scanTextForPrivileged(root, rel string) ([]Finding, error) {
 			continue
 		}
 		block := []string{lines[start].text}
-		for end := start + 1; end < len(lines) && carriesOn(lines[end-1], lines[end]); end++ {
+		end := start + 1
+		for ; end < len(lines) && carriesOn(lines[end-1], lines[end]); end++ {
 			block = append(block, lines[end].text)
+		}
+		if err != nil && end == len(lines) && lines[end-1].canGoOn() {
+			break
 		}
 		for _, offer := range mentionsWithoutWarning(block) {
 			findings = append(findings, privilegedFinding(rel, start+offer+1))
 		}
-		start += len(block)
+		start = end
 	}
-	return findings, nil
+	return findings
 }
