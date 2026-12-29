@@ -21,6 +21,20 @@ import (
 // privilegedFlag is the thing no document, comment or script may recommend.
 const privilegedFlag = "--privileged"
 
+// These are parts of the patterns that find a sentence which takes its warning back.
+const (
+	theFlag     = `(?:it|(?:this|the|that)\s+(?:flag|option|switch))`
+	instruction = `(?:(?:uses?|pass|adds?|sets?|enables?|keeps?|apply)|runs?\s+(?:\S+\s+)?with)\s+` + theFlag
+	demand      = `(?:` + instruction + `|(?:needs?|requires?|needing|requiring|demands?|(?:rely|relies|depends?)\s+on|` +
+		`calls?\s+for|needs?\s+for|works?\s+only\s+with)\s+(?:(?:to\s+\w+|using|passing|adding|setting)\s+)?` + theFlag + `)`
+	turnWord = `\b(?:but|and|though|although|yet|while|whereas|only)\b`
+	turn     = `(?:[,;:(—]|` + turnWord + `)`
+	adverbs  = `(?:(?:still|also|always|sometimes|only|then|again|indeed|actually|usually|now)\s+){0,2}`
+	being    = `(?:is|becomes|remains|(?:must|should|may|can|could|might|will|would|has\s+to|needs\s+to)\s+be)\s+`
+	wanted   = `(?:required|needed|necessary|mandatory|essential|unavoidable|used|passed|set|allowed|permitted|recommended|` +
+		`acceptable|fine|ok|(?:the|a|an)\s+(?:only\s+)?(?:fix|remedy|solution|answer|way))`
+)
+
 // These recognize a warning that applies to the flag. They match lower-case
 // text without quotes or emphasis, split at the flag: "before" patterns end
 // where the flag starts and "after" patterns begin where it ends.
@@ -65,6 +79,32 @@ var (
 
 	// refusedAfter is "do not use it" in the sentence that the flag stands in.
 	refusedAfter = regexp.MustCompile(`^[^.!?]*?\b(?:do not|dont|never)\s+use\s+(?:it|this)\b`)
+
+	// exceptionBehind limits a refusal, so that the flag is offered for the rest.
+	exceptionBehind = regexp.MustCompile(`\b(?:(?:except(?:ing)?|unless|until)\b|(?:other than|apart from|aside from|save for|` +
+		`with the exception of)\s)|` + turn + `\s*only\s+(?:for|if|when|where|while|during|on|in|to)\b`)
+
+	// noDemand is what demandBehind must not take for a demand: a refusal, a condition
+	// that leads to a harm, as in "if you use it", and "pass it the device".
+	noDemand = regexp.MustCompile(`\b(?:(?:not|never|nor|neither|cannot|cant|dont|doesnt|isnt|wont|shouldnt|mustnt|` +
+		`nothing|nobody|none|no\s+\S+|(?:rather|other) than|instead of)\s+` +
+		`(?:(?:ever|even|really|actually|strictly|longer|here|else|be|is|to|should|must|may|can|has|you|need)\s+){0,3}` +
+		`(?:` + demand + `|` + wanted + `)|` +
+		`(?:if|when|whenever|who|whoever|anyone who)\s+(?:(?:you|we|they|anyone|somebody|someone)\s+)?(?:do\s+)?` + instruction + `|` +
+		`(?:if|when|whenever)\s+(?:it|this)\s+is\s+used|` +
+		`pass\s+it\s+(?:the|a|an|one|cap_\S+))\b`)
+
+	// demandBehind asks for the flag: "but is required", "writes require it", "pass it".
+	// "But CAP_SYS_ADMIN is required" has a subject of its own and asks for another thing.
+	demandBehind = regexp.MustCompile(`\b` + demand + `\b|` +
+		`(?:` + turn + `\s*(?:(?:for|in|on|to|when|with|during)\s+(?:(?:the|a|an|all|any|some|every)\s+)?\S+\s+)?|` +
+		`\b(?:it|this|which|flag|option)\s+)(?:` + adverbs + being + adverbs + wanted + `\b|(?:is|does)\s+(?:for|if|when)\b)|` +
+		`\bits\s+` + adverbs + wanted + `\b|` +
+		`(?:[;:(—]|` + turnWord + `)\s*` + adverbs + wanted + `\b|` +
+		`\b(?:it|this)\s+is\s*(?:[,;:)]|$)`)
+
+	// withoutIt names the flag as the thing whose absence is spoken of.
+	withoutIt = regexp.MustCompile(`\bwithout\s+` + theFlag + `\b`)
 
 	// clauseStart is the end of a text after which the flag begins a clause.
 	clauseStart = regexp.MustCompile(`(?:^|[.!?;:,(—]|\s(?:because|since|as))\s*$`)
@@ -146,8 +186,8 @@ func privilegedFinding(rel string, line int) Finding {
 // X; X is dangerous", is one warning: the mention that only states the harm needs
 // no second one. "X is required" states no harm and is an offer.
 //
-// next is the text that carries the line on, if any. It is read only for what fails
-// without the flag; see needBehind.
+// next is the text that carries the line on, if any. It is read only for what makes the
+// line an offer; see needBehind and takenBack.
 func mentionsWithoutWarning(previous, text, next string) bool {
 	if !strings.Contains(text, privilegedFlag) {
 		return false
@@ -163,9 +203,9 @@ func mentionsWithoutWarning(previous, text, next string) bool {
 			behind += " " + carriedOn
 		}
 		switch {
-		case warnsBefore(before, behind) || warnsAfter(before, after):
+		case warnsBefore(before, behind) || warnsAfter(before, after, behind):
 			warned = true
-		case !clauseStart.MatchString(before) || !harmAfter.MatchString(after):
+		case !clauseStart.MatchString(before) || !harmAfter.MatchString(after) || takenBack(behind):
 			return true
 		default:
 			unexplained = true
@@ -180,8 +220,11 @@ func normalizeProse(text string) string {
 }
 
 // warnsBefore reports whether the text that leads up to the flag refuses it. behind is
-// the text that follows the flag.
+// the text that follows the flag, which can take the refusal back.
 func warnsBefore(before, behind string) bool {
+	if takenBack(behind) {
+		return false
+	}
 	if nothingOffersBefore.MatchString(before) {
 		return true
 	}
@@ -203,21 +246,39 @@ func warnsBefore(before, behind string) bool {
 // something fails, as in "without X, the mount fails". That tells the reader to use the
 // flag. The sentence is read to the end of the line after the flag's, and no further.
 func needBehind(behind string) bool {
-	if end := sentenceEnd.FindStringIndex(behind); end != nil {
-		behind = behind[:end[0]]
+	return failureBehind.MatchString(noFailure.ReplaceAllString(restOfSentence(behind), ""))
+}
+
+// restOfSentence returns text up to the end of its first sentence.
+func restOfSentence(text string) string {
+	if end := sentenceEnd.FindStringIndex(text); end != nil {
+		return text[:end[0]]
 	}
-	return failureBehind.MatchString(noFailure.ReplaceAllString(behind, ""))
+	return text
+}
+
+// takenBack reports whether the sentence goes on, behind its warning, to ask for the
+// flag again, as in "X is not required for reads but is required for writes". It is
+// read as far as needBehind reads. What is not clear counts as asking.
+func takenBack(behind string) bool {
+	rest := restOfSentence(behind)
+	if exceptionBehind.MatchString(rest) || withoutIt.MatchString(rest) && needBehind(rest) {
+		return true
+	}
+	// The mark keeps "it is not needed for writes" from closing up to "it is for writes".
+	return demandBehind.MatchString(noDemand.ReplaceAllString(rest, "~"))
 }
 
 // warnsAfter reports whether the text behind the flag refuses it. "Do not use it" in
 // a later clause can limit an offer, as in "use X for this, but do not use it for
 // that". There it counts only behind a harm that the flag itself is said to do.
-func warnsAfter(before, after string) bool {
-	if warningAfter.MatchString(after) {
-		return true
+// behind is after with the line that carries it on.
+func warnsAfter(before, after, behind string) bool {
+	if warning := warningAfter.FindStringIndex(after); warning != nil {
+		return !takenBack(behind[warning[1]:])
 	}
 	refused := refusedAfter.FindStringIndex(after)
-	if refused == nil {
+	if refused == nil || takenBack(behind[refused[1]:]) {
 		return false
 	}
 	if !clauseBreak.MatchString(after[:refused[1]]) {
