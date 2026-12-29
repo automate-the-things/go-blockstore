@@ -115,8 +115,9 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //     recipe when no rule is open. Such a line is read as a recipe.
 type shellReader struct {
 	rel string
-	// shell is what the shell text so far leaves open.
-	shell shellState
+	// shell is what the shell text so far leaves open, and commands has its commands.
+	shell    shellState
+	commands commandReader
 	// inBlock: the last line was in a YAML block scalar, or opened one, or was in
 	// a recipe. A YAML block has the indent of its first line; until that is
 	// read, indent is negative and parent has the indent of the key.
@@ -136,6 +137,11 @@ type reading struct {
 	command string
 	// comment is what stands behind the command, with its "#".
 	comment string
+	// passages has the text of the command by the place where it stands. Without them
+	// that place is not known, or it is no shell.
+	passages []passage
+	// isGuess: another reading of the line is the likely one.
+	isGuess bool
 }
 
 // behindCommand returns the reading of text whose command is the start of it.
@@ -167,7 +173,7 @@ func (r *shellReader) readEachWay(line string) []reading {
 	if isUnsure || isOpen() || isMakeText {
 		for _, open := range []string{"", `"`, "'"} {
 			command := stripShellComment(line, &shellState{open: []byte(open), isPlain: true})
-			parts = append(parts, reading{command: command})
+			parts = append(parts, reading{command: command, isGuess: true})
 		}
 	}
 	return parts
@@ -180,25 +186,94 @@ func (r *shellReader) readText(text string, isShell bool) reading {
 	switch {
 	case !isShell:
 		r.closeShell()
+		r.commands.isLost = r.inBlock && foldedScalar.MatchString(stripLineComment(text))
+		return r.readLine(text)
 	case r.shell.isLost:
 		return reading{command: text}
 	case len(r.shell.documents) > 0:
 		r.shell.inWord = false
-		// The body has no quotes.
-		if r.shell.documents[0].isEndedBy(text) {
+		// The body has no quotes. Text that a line only prints counts, because another
+		// file can run it.
+		document := r.shell.documents[0]
+		if document.isEndedBy(text) {
 			r.shell.documents = r.shell.documents[1:]
 		}
-	default:
-		r.shell.isMake = !hasExt(r.rel, ".sh", ".yml", ".yaml")
-		return behindCommand(text, stripShellComment(text, &r.shell))
+		line := behindCommand(text, stripLineComment(text))
+		line.passages = document.passages(line.command)
+		return line
 	}
-	// Text that a line only prints counts, because another file can run it.
-	return behindCommand(text, stripLineComment(text))
+	r.shell.isMake = !hasExt(r.rel, ".sh", ".yml", ".yaml")
+	line := behindCommand(text, stripShellComment(text, &r.shell))
+	line.passages = r.readCommands(line.command)
+	return line
 }
 
 // closeShell forgets what the shell text so far leaves open.
 func (r *shellReader) closeShell() {
-	r.shell = shellState{}
+	r.shell, r.commands = shellState{}, commandReader{}
+}
+
+// yamlKey is what stands in front of a command on a line of YAML.
+var yamlKey = regexp.MustCompile(`^\s*(?:- +)*(?:[\w-]+: +)?`)
+
+// foldedScalar opens a block scalar whose lines are joined with blanks.
+var foldedScalar = regexp.MustCompile(`\s>[-+1-9]{0,2}\s*$`)
+
+// readLine returns the reading of a line by itself.
+func (r *shellReader) readLine(text string) reading {
+	line := behindCommand(text, stripLineComment(text))
+	command := line.command
+	if hasExt(r.rel, ".yml", ".yaml") {
+		command = command[len(yamlKey.FindString(command)):]
+	} else {
+		command = withoutReferences(command)
+	}
+	var commands commandReader
+	passages := commands.read(command)
+	if !commands.isOpen() && !commands.isContinued {
+		line.passages = passages
+	}
+	return line
+}
+
+// readCommands returns the passages of the next line of a script, or none when it is not
+// clear what is open. The two readers follow the quotes each in its own way, so where they
+// differ it is not clear.
+func (r *shellReader) readCommands(command string) []passage {
+	isUnclear := r.commands.isLost || r.shell.isLost || r.shell.reference != ""
+	if r.shell.isMake {
+		command = withoutReferences(command)
+	}
+	passages := r.commands.read(command)
+	if isUnclear || r.commands.isOpen() != (len(r.shell.open) > 0) {
+		r.commands.isLost = true
+		return nil
+	}
+	if len(r.commands.documents) == len(r.shell.documents) {
+		for i, command := range r.commands.documents {
+			r.shell.documents[i].command = command
+		}
+	}
+	return passages
+}
+
+// withoutReferences returns a recipe as the shell gets it, with a plain character for each
+// reference of Make, whose text is not known.
+func withoutReferences(recipe string) string {
+	var text strings.Builder
+	for i := 0; i < len(recipe); i++ {
+		switch {
+		case recipe[i] != '$':
+			text.WriteByte(recipe[i])
+		case strings.HasPrefix(recipe[i:], "$$"):
+			text.WriteByte('$')
+			i++
+		default:
+			text.WriteByte('x')
+			i = referenceEnd(recipe, i) - 1
+		}
+	}
+	return text.String()
 }
 
 // These recognize the lines of a Makefile that are no rule. They match text whose
@@ -250,7 +325,9 @@ func (r *shellReader) readMake(line string) []reading {
 	// The lines of a define can be one script or a recipe, where no quote goes over a
 	// line end. Which one is not known here, so both are read.
 	if r.defines > 0 && !continues {
-		parts = append(parts, reading{command: stripLineComment(line)})
+		byItself := r.readLine(line)
+		byItself.comment = ""
+		parts = append(parts, byItself)
 	}
 	return parts
 }
@@ -402,6 +479,22 @@ type openDocument struct {
 	end string
 	// dropsTabs: the operator is "<<-", so tabs can stand before the end.
 	dropsTabs bool
+	// isLiteral: the end is quoted, so the shell runs no substitution in the body.
+	isLiteral bool
+	// command is what reads the document, or nil when that is not known.
+	command *shellCommand
+}
+
+// flagInSubstitution is the flag in a command that the shell runs for a document.
+var flagInSubstitution = regexp.MustCompile("(?i)(?:\\$\\(|`)[^)`]*" + privilegedFlag)
+
+// passages returns the passages of a line of the body, or none when it is not known what
+// reads it.
+func (d openDocument) passages(text string) []passage {
+	if d.command == nil || !d.isLiteral && flagInSubstitution.MatchString(text) {
+		return nil
+	}
+	return []passage{{text: text, command: d.command, isDocument: true}}
 }
 
 // isEndedBy reports whether a line of the body is the end of the document.
@@ -486,7 +579,10 @@ func stripShellComment(line string, state *shellState) string {
 		c, top := line[i], state.top()
 		if c == '<' && state.startsDocument(line[:i]) {
 			if word := hereDocument.FindStringSubmatch(line[i:]); word != nil {
-				state.documents = append(state.documents, openDocument{end: word[2] + word[3] + word[4], dropsTabs: word[1] != ""})
+				state.documents = append(state.documents, openDocument{
+					end: word[2] + word[3] + word[4], dropsTabs: word[1] != "",
+					isLiteral: word[2] == "" || strings.Contains(word[0], `\`),
+				})
 			}
 		}
 		switch {
