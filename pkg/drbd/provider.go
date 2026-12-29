@@ -1045,9 +1045,9 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 // runs mkfs: blkid must name nothing on the device and wipefs must list no
 // signature, because blkid is silent about conflicting ones too. A device with
 // signatures is refused with ErrDeviceHasSignatures, and either tool failing
-// for any other reason leaves the device untouched. A read-only mount never formats — it is refused instead, since creating a
-// filesystem is the one write a caller asking for read-only most clearly did
-// not ask for.
+// for any other reason leaves the device untouched. A read-only mount never
+// formats — it is refused instead, since creating a filesystem is the one write
+// a caller asking for read-only most clearly did not ask for.
 //
 // The target is PINNED before it is mounted on: internal/mount resolves it to a
 // descriptor with symlink resolution refused and mounts against the descriptor,
