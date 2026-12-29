@@ -90,7 +90,8 @@ var skipMethods = map[string]struct{}{
 // that a concrete type there declares is no skip: xml.Decoder has such a Skip. The receiver
 // stays unknown when the source of Go is missing, when the method is one of an interface or
 // a field of the standard library, when a package there has the type from another one that it
-// imports, and when a type that is not read is embedded nearer and could have the name.
+// imports, and when a type that is not read is embedded nearer and could have the name. The
+// same holds for a method or a field of a type of the package below such an embedded type.
 // That last one is seen in the receiver itself, not in a variable that was set from it.
 //
 // The packages of other modules are not read. The receiver is unknown when the package of the
@@ -440,7 +441,8 @@ func (b *skipBuild) markReferences() {
 
 // settleStandard resolves a build again, with the packages of the standard library that it
 // imports, when a reference would be reported because it is open. All that this can settle
-// is that the method is one of a concrete type of the standard library.
+// is that the method is one of a concrete type of the standard library, or that no type of
+// the standard library hides the one that the package declares.
 func (b *skipBuild) settleStandard(standard standardImporter) error {
 	open := slices.DeleteFunc(b.open, func(reference *skipReference) bool {
 		return reference.isTesting || reference.isSettled && !b.canCompile
@@ -453,7 +455,7 @@ func (b *skipBuild) settleStandard(standard standardImporter) error {
 		return err
 	}
 	for _, reference := range open {
-		if isStandardMethod(reference, info) {
+		if isStandardMethod(reference, info) || b.isAsFound(reference, info) {
 			reference.isSettled = true
 		} else {
 			reference.isOpen = reference.isOpen || b.canCompile
@@ -474,32 +476,67 @@ func isStandardMethod(reference *skipReference, info *types.Info) bool {
 		method.Pkg().Path() == testingPath || method.Pkg().Path() == scannedPath {
 		return false
 	}
+	return isCertain(selector, info)
+}
+
+// isAsFound reports whether a reference that was open only because a nearer type was not
+// read is still the same with the standard library in info, and is no skip.
+func (b *skipBuild) isAsFound(reference *skipReference, info *types.Info) bool {
+	selector, ok := reference.expression.(*ast.SelectorExpr)
+	if !ok || b.info.Selections[selector] == nil || info.Selections[selector] == nil {
+		return false
+	}
+	if info.Selections[selector].Obj().Pos() != b.info.Selections[selector].Obj().Pos() || !isCertain(selector, info) {
+		return false
+	}
+	isTesting, isSettled := isTestingMethod(b.info.Selections[selector], b.handles)
+	return isSettled && !isTesting
+}
+
+// isCertain reports whether no type that is not read can hide what a selector selects.
+func isCertain(selector *ast.SelectorExpr, info *types.Info) bool {
 	isKnown := true
 	ast.Inspect(selector, func(node ast.Node) bool { // the receiver can be a selection too
-		if inner, ok := node.(*ast.SelectorExpr); ok && info.Selections[inner] != nil {
-			isKnown = isKnown && !canBeHidden(info.Selections[inner])
+		if inner, ok := node.(*ast.SelectorExpr); ok {
+			if selection := info.Selections[inner]; selection != nil {
+				isKnown = isKnown && !canBeHidden(selection.Recv(), selection.Index(), nil)
+			}
 		}
 		return isKnown
 	})
 	return isKnown
 }
 
+// canBringIn reports whether a type that is not read can bring in the name that a lookup in
+// a type gave object and index for. The unread parts of the types in ignored do not count.
+func canBringIn(of types.Type, object types.Object, index []int, ignored map[types.Type]bool) bool {
+	if object == nil {
+		return embedsUnread(of, ignored)
+	}
+	return canBeHidden(of, index, ignored)
+}
+
 // canBeHidden reports whether a struct embeds a type that is not read nearer to the
 // receiver than what is selected. That type can have the name too, and then it is meant.
-func canBeHidden(selection *types.Selection) bool {
-	level := []types.Type{selection.Recv()}
-	for range len(selection.Index()) - 2 {
+// index is the path to what is selected. The unread parts of the types in ignored do not
+// count.
+func canBeHidden(receiver types.Type, index []int, ignored map[types.Type]bool) bool {
+	level := []types.Type{receiver}
+	for range len(index) - 2 {
 		var embedded []types.Type
 		for _, of := range level {
 			if pointer, ok := of.Underlying().(*types.Pointer); ok {
 				of = pointer.Elem()
+			}
+			if named, ok := types.Unalias(of).(*types.Named); ok {
+				of = named.Origin() // ignored has the generic type and not its instances
 			}
 			structure, ok := of.Underlying().(*types.Struct)
 			if !ok {
 				continue
 			}
 			for field := range structure.Fields() {
-				if !field.Embedded() {
+				if !field.Embedded() || ignored[structure] && isUnread(field.Type()) {
 					continue
 				}
 				inner := field.Type()
@@ -507,7 +544,7 @@ func canBeHidden(selection *types.Selection) bool {
 					inner = pointer.Elem()
 				}
 				// The types that a struct embeds are on the next level.
-				if _, ok := inner.Underlying().(*types.Struct); !ok && embedsUnread(inner, nil) {
+				if _, ok := inner.Underlying().(*types.Struct); !ok && embedsUnread(inner, ignored) {
 					return true
 				}
 				embedded = append(embedded, inner)
@@ -571,7 +608,8 @@ func isTestingReference(reference *skipReference, info *types.Info, handles *ski
 	case info.Selections[selector] == nil:
 		return false, false
 	}
-	return isTestingMethod(info.Selections[selector], handles)
+	isTesting, isSettled = isTestingMethod(info.Selections[selector], handles)
+	return isTesting, isSettled && (isTesting || isCertain(selector, info))
 }
 
 // isTestingMethod reports whether a selection is a method of an interface that one of
@@ -692,12 +730,13 @@ func (h *skipHandles) canSatisfy(of *types.Interface, name string) bool {
 		}
 		for method := range of.Methods() {
 			var object types.Object
+			var index []int
 			if method.Exported() { // another package cannot declare the others, only embed a type that has them
-				object, _, _ = types.LookupFieldOrMethod(handle, false, nil, method.Name())
+				object, index, _ = types.LookupFieldOrMethod(handle, false, nil, method.Name())
 			}
 			own, isMethod := object.(*types.Func)
 			switch {
-			case object == nil && embedsUnread(handle, nil):
+			case canBringIn(handle, object, index, nil):
 			case !isMethod || !canBeSame(method, own):
 				return false
 			}
@@ -831,11 +870,11 @@ func (h *skipHandles) canSkipWith(handle types.Type, of *types.Interface, name s
 	return h.skipsWith(handle, name) != neverSkips || h.canHide(handle, name) && !h.addsNothing(handle, of)
 }
 
-// canHide reports whether a type that shows no method of that name can have it from the
-// testing package, through a type that is not read.
+// canHide reports whether a type that shows no method of that name, or shows one below a type
+// that is not read, can have it from the testing package through that type.
 func (h *skipHandles) canHide(handle types.Type, name string) bool {
-	object, _, _ := types.LookupFieldOrMethod(handle, false, nil, name)
-	return object == nil && embedsUnread(handle, h.standard)
+	object, index, _ := types.LookupFieldOrMethod(handle, false, nil, name)
+	return canBringIn(handle, object, index, h.standard)
 }
 
 // addsNothing reports whether a type shows no method of an interface and has all that is
@@ -1070,10 +1109,10 @@ func selectedInterface(receiver types.Type, index []int) (*types.Interface, bool
 func hasMethods(handle types.Type, of *types.Interface) (has, isSettled bool) {
 	isSettled = true
 	for method := range of.Methods() {
-		object, _, _ := types.LookupFieldOrMethod(handle, false, method.Pkg(), method.Name())
+		object, index, _ := types.LookupFieldOrMethod(handle, false, method.Pkg(), method.Name())
 		own, isMethod := object.(*types.Func)
 		switch {
-		case object == nil && embedsUnread(handle, nil):
+		case canBringIn(handle, object, index, nil):
 			isSettled = false
 		case !isMethod:
 			return false, true

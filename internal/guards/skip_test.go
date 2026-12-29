@@ -1042,6 +1042,73 @@ func Skip(...any) {}
 	}
 }
 
+// TestSkipGuardsKeepsAPromotedMethodOpen: Go calls the method of the type that is embedded
+// nearest. Where that type is not read, the method of the package that is found deeper does
+// not tell what is called.
+func TestSkipGuardsKeepsAPromotedMethodOpen(t *testing.T) {
+	const (
+		read    = "package p\n\nimport \"example.com/q\"\n\n"
+		locked  = "package p\n\nimport \"sync\"\n\nvar _ sync.Locker\n\n"
+		both    = "package p\n\nimport (\n\t\"sync\"\n\n\t\"example.com/q\"\n)\n\nvar _ sync.Locker\n\n"
+		low     = "type low struct{}\n\nfunc (low) SkipNow() {}\n\ntype base struct{ low }\n\n"
+		field   = "type low struct{ SkipNow func() }\n\ntype base struct{ low }\n\n"
+		lexer   = "type low interface {\n\tSkipNow()\n\tToken() int\n}\n\ntype base struct{ low }\n\n"
+		inner   = "type own struct{}\n\nfunc (own) SkipNow() {}\n\ntype low struct{ Own own }\n\ntype base struct{ low }\n\n"
+		generic = "type low struct{}\n\nfunc (low) SkipNow() {}\n\ntype base[V any] struct{ low }\n\n"
+		suite   = "type suite struct {\n\tq.Handle\n\tbase\n}\n\n"
+		guarded = "type suite struct {\n\tsync.Mutex\n\tbase\n}\n\n"
+		use     = "func use(s suite) { s.SkipNow() }\n"
+		through = "func (suite) VolumeID() string { return \"\" }\n\ntype volume interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use(v volume) { v.SkipNow() }\n"
+	)
+	for name, tc := range map[string]struct {
+		source    string
+		isUnknown bool
+	}{
+		"a method":                      {read + low + suite + use, true},
+		"a method of a pointer":         {read + low + suite + "func use(s *suite) { s.SkipNow() }\n", true},
+		"a method value":                {read + low + suite + "func use(s suite) func() { return s.SkipNow }\n", true},
+		"a method expression":           {read + low + suite + "var use = suite.SkipNow\n", true},
+		"a method of a generic type":    {read + generic + strings.Replace(suite, "base", "base[int]", 1) + use, true},
+		"a field":                       {read + field + suite + use, true},
+		"a method of an interface":      {read + lexer + suite + use, true},
+		"a method of what a field is":   {read + inner + suite + "func use(s suite) { s.Own.SkipNow() }\n", true},
+		"a method inside another":       {read + low + "type near struct{ q.Handle }\n\ntype deep struct{ base }\n\ntype suite struct {\n\tnear\n\tdeep\n}\n\n" + use, true},
+		"a method beside a lock":        {both + low + strings.Replace(suite, "\tbase", "\tsync.Mutex\n\tbase", 1) + use, true},
+		"a method through an interface": {read + low + suite + through, true},
+
+		"a nearer method":                          {read + low + "type far struct{ q.Handle }\n\ntype suite struct {\n\tlow\n\tfar\n}\n\n" + use, false},
+		"a nearer method through an interface":     {read + low + "type far struct{ q.Handle }\n\ntype suite struct {\n\tlow\n\tfar\n}\n\n" + through, false},
+		"a nearer field":                           {read + "type far struct{ q.Handle }\n\ntype suite struct {\n\tSkipNow func()\n\tfar\n}\n\n" + use, false},
+		"a method of its own":                      {read + low + suite + "func (suite) SkipNow() {}\n\n" + use, false},
+		"a field that is named":                    {read + low + strings.Replace(suite, "q.Handle", "handle q.Handle", 1) + use, false},
+		"a method behind a lock":                   {locked + low + guarded + use, false},
+		"a field behind a lock":                    {locked + field + guarded + use, false},
+		"a method of an interface behind a lock":   {locked + lexer + guarded + use, false},
+		"a method behind a lock, by an interface":  {locked + low + guarded + through, false},
+		"a method of a generic type behind a lock": {locked + generic + strings.Replace(guarded, "base", "base[int]", 1) + use, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{
+				"go.mod":      "module example.com\n",
+				"q/handle.go": "package q\n\nimport \"testing\"\n\ntype Handle = testing.TB\n",
+				"p/use.go":    tc.source,
+			}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if !tc.isUnknown {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || result.Findings[0].File != "p/use.go" || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+				t.Errorf("findings = %v, want one in p/use.go that cannot tell", result.Findings)
+			}
+		})
+	}
+}
+
 // TestSkipGuardsSaysWhatItCannotTell: a receiver the package does not settle is
 // not called a skip; the message says what is unknown and how to settle it.
 func TestSkipGuardsSaysWhatItCannotTell(t *testing.T) {
