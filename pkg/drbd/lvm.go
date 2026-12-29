@@ -156,7 +156,7 @@ func (e *lvEntry) isSnapshot() bool { return e.Origin != "" }
 func parseLVMPercent(s string) (float64, error) {
 	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 	if err != nil {
-		return 0, errors.New("not a number")
+		return 0, &percentError{Err: err}
 	}
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, errors.New("not finite")
