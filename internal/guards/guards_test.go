@@ -89,6 +89,30 @@ var plantedViolations = map[string][]Finding{
 		// in internal/luks itself but not in one of its providers.
 		{File: "pkg/other/custody_fixture.go", Line: 27}, // enc.WithBytes from pkg/other
 		{File: "internal/luks/manager.go", Line: 47},     // enc.WithBytes from (*Manager).peek
+		// Rule 1 through a method that forwards the borrow.
+		{File: "internal/luks/manager.go", Line: 86},      // lentKey{enc}.WithBytes, called
+		{File: "internal/luks/manager.go", Line: 90},      // the method value
+		{File: "internal/luks/manager.go", Line: 95},      // the method expression
+		{File: "internal/luks/manager.go", Line: 99},      // through a type that embeds lentKey
+		{File: "internal/luks/manager.go", Line: 102},     // in a package-level variable
+		{File: "pkg/other/custody_fixture.go", Line: 116}, // a forwarding method's own borrow, in no window
+		{File: "pkg/other/custody_fixture.go", Line: 120}, // (*relay).WithBytes, declared on a pointer
+		{File: "pkg/other/custody_fixture.go", Line: 129}, // through a narrower interface
+		{File: "pkg/other/custody_fixture.go", Line: 139}, // a wrapper whose WithBytes has another signature
+		// Rule 1 in the forwarding window: what it passes on is not its own callback.
+		{File: "internal/luks/lentkey_linux.go", Line: 21},  // its receiver, replaced
+		{File: "internal/luks/lentkey_linux.go", Line: 24},  // its embedded ByteAccess, replaced
+		{File: "internal/luks/lentkey_linux.go", Line: 28},  // the same, through its address
+		{File: "internal/luks/lentkey_linux.go", Line: 31},  // a method on its pointer
+		{File: "internal/luks/lentkey_linux.go", Line: 35},  // the same, as a method value
+		{File: "internal/luks/lentkey_linux.go", Line: 38},  // a method on a field's pointer
+		{File: "internal/luks/lentkey_linux.go", Line: 40},  // run by go
+		{File: "internal/luks/lentkey_linux.go", Line: 43},  // deferred
+		{File: "internal/luks/lentkey_linux.go", Line: 46},  // in a function literal run by go
+		{File: "internal/luks/lentkey_linux.go", Line: 49},  // in a function literal called at once
+		{File: "internal/luks/lentkey_linux.go", Line: 51},  // its result dropped
+		{File: "internal/luks/lentkey_linux.go", Line: 54},  // a callback of its own
+		{File: "internal/luks/lentkey_windows.go", Line: 9}, // its parameter, assigned to first
 		// Rule 2: each key-taking Backend method, called from outside internal/luks.
 		{File: "pkg/other/custody_fixture.go", Line: 33}, // b.Format
 		{File: "pkg/other/custody_fixture.go", Line: 36}, // b.Open
@@ -198,6 +222,85 @@ func TestEveryScannerHasPlantedViolations(t *testing.T) {
 	}
 	if len(plantedViolations) == 0 {
 		t.Fatal("no scanner has a planted violation, so no scanner has been shown to fire")
+	}
+}
+
+// TestCustodyForwardingWindowOnlyForwards drives lentKey's window with each way its
+// method could hand the enclave's bytes to something other than the callback it was
+// given. Only the plain forward is silent.
+func TestCustodyForwardingWindowOnlyForwards(t *testing.T) {
+	const head = `package luks
+
+import "github.com/jeremyhahn/go-enclave"
+
+type lentKey struct {
+	enclave.ByteAccess
+	slot slot
+}
+
+type slot struct{ n int }
+
+func (s *slot) clear() { s.n = 0 }
+
+func (k *lentKey) swap() { k.ByteAccess = other }
+
+func keep(lentKey) {}
+
+func wrap(err error) error { return err }
+
+var (
+	other   enclave.ByteAccess
+	discard = func([]byte) error { return nil }
+)
+
+func (k lentKey) WithBytes(fn func([]byte) error) error {
+`
+	for name, tc := range map[string]struct {
+		body    string
+		finding bool
+	}{
+		"the callback, unchanged":       {"\treturn k.ByteAccess.WithBytes(fn)\n", false},
+		"its result looked at":          {"\terr := k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"a closure":                     {"\treturn k.ByteAccess.WithBytes(func(b []byte) error { return fn(b) })\n", true},
+		"another function value":        {"\treturn k.ByteAccess.WithBytes(discard)\n", true},
+		"the parameter, assigned first": {"\tfn = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the parameter, assigned later": {"\tdefer func() { fn = discard }()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the parameter, by its address": {"\tp := &fn\n\t*p = discard\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"another enclave":               {"\treturn other.WithBytes(fn)\n", true},
+		"a method value":                {"\tborrow := k.ByteAccess.WithBytes\n\treturn borrow(fn)\n", true},
+		"the receiver, assigned first":  {"\tk = lentKey{ByteAccess: other}\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the field, assigned first":     {"\tk.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, by its address":  {"\tp := &k\n\tp.ByteAccess = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the field, by its address":     {"\tp := &k.ByteAccess\n\t*p = other\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"a method on its pointer":       {"\tk.swap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the same, as a method value":   {"\tswap := k.swap\n\tswap()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the same, on a field":          {"\tk.slot.clear()\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"the receiver, passed on":       {"\tkeep(k)\n\treturn k.ByteAccess.WithBytes(fn)\n", true},
+		"its result defined":            {"\tvar err = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"its result assigned":           {"\tvar err error\n\terr = k.ByteAccess.WithBytes(fn)\n\treturn err\n", false},
+		"its result looked at in an if": {"\tif err := k.ByteAccess.WithBytes(fn); err != nil {\n\t\treturn err\n\t}\n\treturn nil\n", false},
+		"run by go":                     {"\tgo k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"deferred":                      {"\tdefer k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"in a literal run by go":        {"\tgo func() error { return k.ByteAccess.WithBytes(fn) }()\n\treturn nil\n", true},
+		"in a literal called at once":   {"\treturn func() error { return k.ByteAccess.WithBytes(fn) }()\n", true},
+		"its result dropped":            {"\tk.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"its result given to the blank": {"\t_ = k.ByteAccess.WithBytes(fn)\n\treturn nil\n", true},
+		"its result passed on":          {"\treturn wrap(k.ByteAccess.WithBytes(fn))\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTree(t, root, map[string]string{
+				"internal/luks/key.go":  anchorOnly,
+				"internal/luks/lent.go": head + tc.body + "}\n",
+			})
+			result, err := KeyMaterialCustody().Scan(root)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := len(result.Findings) > 0; got != tc.finding {
+				t.Errorf("findings %v, want some: %v", result.Findings, tc.finding)
+			}
+		})
 	}
 }
 

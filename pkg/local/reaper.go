@@ -44,8 +44,9 @@ const (
 	VerdictOrphaned MappingVerdict = "orphaned"
 
 	// VerdictUnattributable means ownership could not be established — no
-	// record, an unreadable one, or a mapping whose backing device is not the
-	// volume its name claims. Reported, never removed.
+	// record, an unreadable one, a mapping whose backing device is not the
+	// volume its name claims, or one whose UUID is not the one a mapping of
+	// the volume's LUKS header has. Reported, never removed.
 	VerdictUnattributable MappingVerdict = "unattributable"
 
 	// VerdictLivenessUnknown means ownership WAS established — this node, the
@@ -135,7 +136,9 @@ func Orphaned(findings []MappingFinding) []MappingFinding {
 //
 // Ownership then has to be POSITIVE and it takes two independent facts that
 // agree: the deterministic name, and the mapping's backing device being the
-// very volume that name encodes. Both come from mechanisms that already fail
+// very volume that name encodes. A mapping whose UUID is not the one a LUKS2
+// mapping of the volume's own header has under that name is not this
+// provider's even then, and neither is one whose header cannot be read. Both facts come from mechanisms that already fail
 // closed — Mapping and Identity refuse a mapping whose backing device cannot be
 // established rather than guessing.
 func (p *Provider) InspectMappings(ctx context.Context) ([]MappingFinding, error) {
@@ -194,7 +197,8 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 		BackingID: info.BackingID,
 	}
 
-	// The mapping must decrypt this volume.
+	// The mapping must decrypt this volume, and have the UUID that a mapping of
+	// this volume's LUKS header under this name has.
 	wantID, idErr := p.luks.Identity(ctx, p.lvPath(lv.Name))
 	switch {
 	case idErr != nil:
@@ -204,6 +208,11 @@ func (p *Provider) inspectMapping(ctx context.Context, lv *lvInfo, self mappingO
 	case info.BackingID != wantID:
 		finding.Verdict = VerdictUnattributable
 		finding.Reason = fmt.Sprintf("the mapping decrypts %s, not this volume (%s)", info.BackingID, wantID)
+		return finding, true, nil
+	}
+	if uuidErr := p.crypt.CheckMappingUUID(ctx, lv.Name, p.lvPath(lv.Name), info); uuidErr != nil {
+		finding.Verdict = VerdictUnattributable
+		finding.Reason = uuidErr.Error()
 		return finding, true, nil
 	}
 

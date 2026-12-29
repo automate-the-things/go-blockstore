@@ -34,6 +34,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -105,6 +106,20 @@ const (
 	// ReplicatedMappingPrefix is pkg/drbd's.
 	ReplicatedMappingPrefix = "bsr-"
 )
+
+// The device-mapper UUIDs of cryptsetup's targets, which go-luks2 gives its own.
+const (
+	cryptUUIDPrefix = "CRYPT-"
+	luks2UUIDPrefix = cryptUUIDPrefix + "LUKS2-"
+	longestDMUUID   = 128 // the kernel's DM_UUID_LEN without its NUL
+)
+
+// mappingUUID returns the UUID go-luks2, like cryptsetup, gives the mapping called name of
+// the container whose header has the UUID header, cut to what the kernel stores.
+func mappingUUID(header, name string) string {
+	uuid := luks2UUIDPrefix + strings.ReplaceAll(header, "-", "") + "-" + name
+	return uuid[:min(len(uuid), longestDMUUID)]
+}
 
 // Manager binds a Backend, a KeyProvider and a mapping namespace into the
 // per-volume operations a provider performs.
@@ -297,6 +312,10 @@ func (m *Manager) DataOffset(ctx context.Context, device string) (int64, error) 
 // adopt: it is a conflict a human has to resolve, and continuing would act on
 // the wrong volume.
 //
+// A mapping over the right device is an error as well unless CheckMappingUUID
+// accepts it: any other target can be stacked on the device under this name,
+// and what it presents is not the volume's plaintext.
+//
 // Only "there is no mapping under that name" is the negative answer. Anything
 // else is reported, because guessing "not open" would make an unlock try to
 // open a volume that is already open, or a teardown skip a mapping it should
@@ -306,7 +325,8 @@ func (m *Manager) IsOpen(ctx context.Context, volID, backing string) (bool, erro
 	return open, err
 }
 
-// ownMapping is the lookup IsOpen and MeasureMapping share: the named mapping, refused unless it is over backing.
+// ownMapping is the lookup IsOpen and MeasureMapping share: the named mapping, refused unless it is over backing
+// and CheckMappingUUID accepts it.
 func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (MappingInfo, bool, error) {
 	name := m.MappingName(volID)
 
@@ -327,7 +347,34 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 			"not over this volume's %s; close it or rename it before operating on this volume",
 			m.errScope, name, info.Backing, backing)
 	}
+	if err := m.CheckMappingUUID(ctx, volID, backing, info); err != nil {
+		return MappingInfo{}, false, err
+	}
 	return info, true, nil
+}
+
+// CheckMappingUUID refuses info, the mapping under the volume's name over backing, unless it has the UUID that a
+// LUKS2 mapping of the header on backing has under that name. go-luks2 and cryptsetup give it to every mapping they
+// make; one without it is another target, or decrypts with another header than the volume has now.
+//
+// A header that cannot be read is an error, as it leaves open whose the mapping is. The header is read only here, so
+// for a mapping that exists: a volume that is not open needs none.
+func (m *Manager) CheckMappingUUID(ctx context.Context, volID, backing string, info MappingInfo) error {
+	name := m.MappingName(volID)
+	if info.UUID == "" {
+		return fmt.Errorf("%s: the mapping %q over %s has no UUID, so it is not one this library made "+
+			"and was left as it is; close it before operating on this volume", m.errScope, name, info.Backing)
+	}
+	header, err := m.backend.HeaderUUID(ctx, backing)
+	if err != nil {
+		return fmt.Errorf("%s: whether the mapping %q is this volume's is not known, and it was left as it is: "+
+			"reading the UUID in the LUKS header on %s: %w", m.errScope, name, backing, err)
+	}
+	if want := mappingUUID(header, name); info.UUID != want {
+		return fmt.Errorf("%s: the mapping %q over %s has the UUID %q, not %q as a mapping of this volume's LUKS header "+
+			"has, and was left as it is; close it before operating on this volume", m.errScope, name, info.Backing, info.UUID, want)
+	}
+	return nil
 }
 
 // MappingSize is how an open mapping's length relates to the device it
@@ -361,8 +408,8 @@ func (s MappingSize) Stale() bool { return s.MappingBytes < s.DataBytes }
 // wrong answer this measurement exists to turn into a refusal.
 //
 // The mapping must be open and must be this volume's; the same ownership check
-// IsOpen makes is made here, and a name held by a mapping over some other
-// device is an error rather than a measurement. Everything else that cannot
+// IsOpen makes is made here, and a name held by a mapping that is not this
+// volume's is an error rather than a measurement. Everything else that cannot
 // be accounted for is an error too, fail-closed: a data offset the header does
 // not state, a backing device no larger than its own header, or a mapping
 // LONGER than the device's data area — which is a device that shrank under a

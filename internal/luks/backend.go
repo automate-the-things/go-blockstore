@@ -84,6 +84,10 @@ type Backend interface {
 	// header costs.
 	DataOffset(ctx context.Context, device string) (int64, error)
 
+	// HeaderUUID reports the UUID in a container's header, which the UUID of
+	// every mapping of that container is made from.
+	HeaderUUID(ctx context.Context, device string) (string, error)
+
 	// Mapping describes an open plaintext mapping, reporting false when there is
 	// no mapping under that name.
 	Mapping(ctx context.Context, name string) (MappingInfo, bool, error)
@@ -110,6 +114,12 @@ type MappingInfo struct {
 	// BackingID is that device's major:minor, and it — not Backing — is what
 	// ownership is decided on. The same device answers to several paths.
 	BackingID string
+
+	// UUID is the mapping's own UUID as device-mapper reports it, and empty
+	// when it has none. go-luks2 makes it from the header's UUID and the
+	// mapping's name, so it tells a mapping of the volume's container from any
+	// other target over the same device: see Manager.CheckMappingUUID.
+	UUID string
 
 	// SizeBytes is the mapping's length: the plaintext capacity the kernel
 	// presents. It was FIXED when the mapping was loaded — go-luks2 computes

@@ -377,6 +377,96 @@ func TestDemoteRefusesAForeignMapping(t *testing.T) {
 	assertNotRun(t, r, "drbdadm secondary vol1")
 }
 
+// TestAMappingWithoutAUUIDIsNotAdopted: no close could remove such a mapping afterwards, so
+// Promote does not take it for this volume's plaintext, and neither Promote nor Demote
+// closes it. Demote leaves the role as well, which the mapping holds.
+func TestAMappingWithoutAUUIDIsNotAdopted(t *testing.T) {
+	setUp := func(t *testing.T) (*Provider, *fakeRunner) {
+		p, r, crypt := newEncryptedProvider(t)
+		provision(t, p, r, defaultSpec())
+		crypt.unlockedWithoutUUID(cryptName(testVolume), devicePath(0))
+		r.reset()
+		r.on(binDRBDAdm, "primary", testVolume).returns("")
+		r.on(binDRBDAdm, "secondary", testVolume).returns("")
+		r.blkidReports(devicePath(0), fsTypeLUKS)
+		return p, r
+	}
+	check := func(t *testing.T, r *fakeRunner, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), cryptName(testVolume)) || !strings.Contains(err.Error(), "has no UUID") {
+			t.Errorf("error = %v, want it to say that the mapping %s has no UUID", err, cryptName(testVolume))
+		}
+		assertNotRun(t, r, "luks close "+cryptName(testVolume))
+		assertNotRun(t, r, "luks open /dev/drbd0 "+cryptName(testVolume))
+		assertNotRun(t, r, "drbdadm secondary vol1")
+	}
+
+	t.Run("Promote", func(t *testing.T) {
+		p, r := setUp(t)
+		r.scriptStatus(primaryStatus(testVolume, 0)) // the role is not this call's to undo
+		check(t, r, p.Promote(context.Background(), testVolume))
+	})
+	t.Run("Demote", func(t *testing.T) {
+		p, r := setUp(t)
+		check(t, r, p.Demote(context.Background(), testVolume))
+	})
+}
+
+// A mapping under the volume's name over the replicated device that is not a
+// LUKS2 mapping of the volume's own header is somebody else's: a promotion
+// does not hand it out as the decrypted device and a demotion does not close
+// it.
+func TestAMappingOfAnotherHeaderIsNotAdopted(t *testing.T) {
+	mappings := map[string]struct {
+		uuid    string
+		readErr error
+		expect  string
+	}{
+		"a linear mapping":             {uuid: "LVM-0000000000000000000000000000000000000000000000000000000000000000", expect: "left as it is"},
+		"a mapping of another header":  {uuid: "CRYPT-LUKS2-11111111111111111111111111111111-" + cryptName(testVolume), expect: "left as it is"},
+		"made under another name":      {uuid: "CRYPT-LUKS2-00000000000000000000000000000000-" + cryptName("vol2"), expect: "left as it is"},
+		"a header that cannot be read": {readErr: errors.New("reading the header: input/output error"), expect: "is not known"},
+	}
+	for mapping, tc := range mappings {
+		setUp := func(t *testing.T) (*Provider, *fakeRunner) {
+			p, r, crypt := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			if tc.readErr != nil {
+				crypt.unlocked(cryptName(testVolume), devicePath(0)).fails("header-uuid", tc.readErr)
+			} else {
+				crypt.unlockedWithUUID(cryptName(testVolume), devicePath(0), tc.uuid)
+			}
+			r.reset()
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			r.blkidReports(devicePath(0), fsTypeLUKS)
+			return p, r
+		}
+		check := func(t *testing.T, r *fakeRunner, err error) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), cryptName(testVolume)) || !strings.Contains(err.Error(), tc.expect) {
+				t.Errorf("error = %v, want it to name the mapping %s and say it %s", err, cryptName(testVolume), tc.expect)
+			}
+			if tc.readErr != nil && !errors.Is(err, tc.readErr) {
+				t.Errorf("error = %v, want it to wrap %v", err, tc.readErr)
+			}
+			assertNotRun(t, r, "luks close "+cryptName(testVolume))
+			assertNotRun(t, r, "luks open /dev/drbd0 "+cryptName(testVolume))
+			assertNotRun(t, r, "drbdadm secondary vol1")
+		}
+
+		t.Run(mapping+"/Promote", func(t *testing.T) {
+			p, r := setUp(t)
+			r.scriptStatus(primaryStatus(testVolume, 0)) // the role is not this call's to undo
+			check(t, r, p.Promote(context.Background(), testVolume))
+		})
+		t.Run(mapping+"/Demote", func(t *testing.T) {
+			p, r := setUp(t)
+			check(t, r, p.Demote(context.Background(), testVolume))
+		})
+	}
+}
+
 // -----------------------------------------------------------------------------
 // The other state changes that need the device free
 // -----------------------------------------------------------------------------

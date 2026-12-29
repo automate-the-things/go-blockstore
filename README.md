@@ -176,6 +176,16 @@ granting the workload `CAP_SYS_ADMIN` has the shape wrong.
 | an LSM profile permitting `mount(2)` | the default AppArmor profile denies it | `--security-opt apparmor=<profile>` | node-level profile |
 | `/dev/mapper/control` | the device-mapper control node | `--device /dev/mapper/control` (**not** a bind mount) | the node must be **allowed**, not merely mounted in |
 | the specific block device | and nothing else under `/dev` | `--device <path>` | `hostPath` |
+| the host's `/run/cryptsetup`, read-write | the lock on a LUKS header is a file in it, and excludes only programs that see the same directory | `--mount type=bind,src=/run/cryptsetup,dst=/run/cryptsetup` | `hostPath` with `type: DirectoryOrCreate` |
+
+**The last row is the one nothing reports.** `/run/cryptsetup` must exist on the
+host before the container starts, and `/run` is normally emptied by a reboot.
+`DirectoryOrCreate` sees to that, and Docker's `--mount` refuses to start without
+the directory. Without the mount this library creates a private directory, takes its lock
+there and carries on: the header is then **not protected** from programs outside
+the container, a `cryptsetup` on the host among them. The library cannot refuse
+this, because a private directory looks exactly like that of a host that has not
+run `cryptsetup` yet.
 
 **Never `--privileged`.** It grants every capability, disables the seccomp
 profile *and* the LSM confinement wholesale, and exposes every host device, so it
@@ -507,7 +517,7 @@ devices, volume groups and LUKS volumes on the host:
 ```
 sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-local
 # or, directly:
-sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 go test -tags local_integration -race ./pkg/local/
+sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 go test -tags local_integration -race -p 1 ./pkg/local/ ./internal/luks/
 ```
 
 They build their own volume group on a loopback file and tear it down again.
@@ -518,16 +528,21 @@ with the loop ioctls rather than by forking `losetup`. Neither are `findmnt`,
 `dd`, `blkdiscard` or `mount`/`umount`: those operations are syscalls and ioctls
 made in-process.
 
-The **one** test that does need `cryptsetup` — the migration gate proving a
-container written by the pre-go-luks2 implementation still opens — lives behind
-its own tag, because the suite above advertises that it needs no such binary:
+`-p 1` runs the two packages one after the other, because both attach the host's
+loop devices.
+
+Two tests do need `cryptsetup`: the migration gate in `pkg/local`, proving a
+container written by the pre-go-luks2 implementation still opens, and the lock
+test in `internal/luks`, proving `cryptsetup` waits for an operation that holds
+the header lock. They live behind their own tag, because the suite above
+advertises that it needs no such binary:
 
 ```
 sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-cryptsetup
 ```
 
-It previously sat in the local suite behind a **runtime skip**, so on any host
-without `cryptsetup` — CI included — the migration gate for every encrypted
+The migration gate previously sat in the local suite behind a **runtime skip**,
+so on any host without `cryptsetup` — CI included — the gate for every encrypted
 volume in the fleet reported success without running. Selecting the tag is an
 operator declaring the binary is present, so its absence is now a hard failure
 rather than a quiet pass. `make guards` is what found it.

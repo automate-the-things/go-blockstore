@@ -310,6 +310,8 @@ func TestProvisionRollsBackWhenTheLUKSCloseFails(t *testing.T) {
 			return []byte(defaultBackingFor("bs-vg0_data")), nil
 		case len(args) > 0 && args[0] == "identity":
 			return []byte(fakeDeviceIdentity(args[len(args)-1])), nil
+		case len(args) > 0 && args[0] == "header-uuid":
+			return []byte(fakeHeaderUUID), nil
 		case len(args) > 0 && args[0] == "close":
 			closeAttempts++
 			if closeAttempts == 1 {

@@ -177,6 +177,72 @@ func TestReaperRefusesAMappingOverAnotherDevice(t *testing.T) {
 	assertNothingClosed(t, runner)
 }
 
+// TestReaperDoesNotAttributeAMappingWithoutAUUID: this provider gives every mapping it makes
+// a UUID, so one without is not its own, whatever the record on the volume says. One over
+// another device is still reported as that.
+func TestReaperDoesNotAttributeAMappingWithoutAUUID(t *testing.T) {
+	cases := map[string]struct {
+		boot    string
+		backing string
+		expect  string
+	}{
+		"recorded on an ended boot":  {boot: priorBoot, backing: "/dev/mapper/vg0-data", expect: "has no UUID"},
+		"recorded on this boot":      {boot: thisBoot, backing: "/dev/mapper/vg0-data", expect: "has no UUID"},
+		"over another device's data": {boot: priorBoot, backing: "/dev/sdb1", expect: "not this volume"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, runner := mappedProvider(t, []string{unlockedBy(thisNode, tc.boot)})
+			runner.withMappingsBackedBy(map[string]string{"bs-vg0_data": tc.backing}).withoutUUID("bs-vg0_data")
+
+			finding := findingFor(t, mustInspect(t, p))
+			if finding.Verdict != VerdictUnattributable {
+				t.Fatalf("verdict = %q, want %q: %s", finding.Verdict, VerdictUnattributable, finding)
+			}
+			if !strings.Contains(finding.Reason, tc.expect) {
+				t.Errorf("the reason does not say %q: %s", tc.expect, finding.Reason)
+			}
+			assertNothingClosed(t, runner)
+		})
+	}
+}
+
+// A mapping over the volume's own device whose UUID is not the one a LUKS2
+// mapping of the volume's header has under that name is not this provider's,
+// whatever the volume records about who unlocked it.
+func TestReaperDoesNotAttributeAMappingOfAnotherHeader(t *testing.T) {
+	cases := map[string]struct {
+		uuid       string
+		unreadable bool
+		expect     string
+	}{
+		"a linear mapping":             {uuid: "LVM-0000000000000000000000000000000000000000000000000000000000000000", expect: "left as it is"},
+		"a mapping of another header":  {uuid: "CRYPT-LUKS2-11111111111111111111111111111111-bs-vg0_data", expect: "left as it is"},
+		"a header that cannot be read": {unreadable: true, expect: "is not known"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, runner := mappedProvider(t, []string{unlockedBy(thisNode, priorBoot)})
+			runner.withMappingsBackedBy(map[string]string{"bs-vg0_data": "/dev/mapper/vg0-data"}).
+				withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
+			if tc.unreadable {
+				runner.withHeaderUUIDFailure("/dev/vg0/data")
+			} else {
+				runner.withMappingUUID("bs-vg0_data", tc.uuid)
+			}
+
+			finding := findingFor(t, mustInspect(t, p))
+			if finding.Verdict != VerdictUnattributable {
+				t.Fatalf("verdict = %q, want %q: %s", finding.Verdict, VerdictUnattributable, finding)
+			}
+			if !strings.Contains(finding.Reason, tc.expect) {
+				t.Errorf("the reason does not say %q: %s", tc.expect, finding.Reason)
+			}
+			assertNothingClosed(t, runner)
+		})
+	}
+}
+
 // TestReaperReportsButDoesNotRemoveByDefault pins the default. Reporting is
 // useful on its own and cannot destroy anything; removal is opt-in.
 func TestReaperReportsButDoesNotRemoveByDefault(t *testing.T) {

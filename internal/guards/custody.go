@@ -22,8 +22,10 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,8 +33,8 @@ import (
 )
 
 // enclavePackage is where the locked-memory primitive lives. Rule 1 is stated
-// against ITS ByteAccess and no other type, which is the whole reason this
-// scanner resolves types rather than matching names.
+// against ITS ByteAccess and what forwards to it, not against a method's name,
+// which is the whole reason this scanner resolves types.
 const enclavePackage = "github.com/jeremyhahn/go-enclave"
 
 // enclaveType is the type whose methods rule 1 is about: go-enclave's
@@ -83,8 +85,8 @@ var materialCarriers = map[string]struct{}{
 	"material": {},
 }
 
-// borrowWindow names one function that is allowed to call
-// ByteAccess.WithBytes, and says why.
+// borrowWindow names one function that is allowed to borrow: to call
+// ByteAccess.WithBytes or a method that forwards to it. It says why.
 type borrowWindow struct {
 	// Dir is the package directory relative to the tree root.
 	Dir string
@@ -98,21 +100,27 @@ type borrowWindow struct {
 	// Why is the reason it borrows, for the reader of this table and for the
 	// finding a call outside every window produces.
 	Why string
+
+	// Forwards limits the window to one kind of borrow: Func is a method that passes
+	// its own function parameter, unchanged, to the WithBytes of the ByteAccess its
+	// receiver embeds. Any other borrow in it is a finding. See forwards.
+	Forwards bool
 }
 
-// borrowWindows lists every function allowed to call WithBytes, with FileKeyProvider as the anchor; (*Manager).withKey is deliberately absent.
+// borrowWindows lists every function allowed to call WithBytes, with FileKeyProvider as the anchor; (*Manager).withKey is deliberately absent. lentKey.WithBytes may only forward.
 var borrowWindows = []borrowWindow{
-	{luksDir, "FileKeyProvider", "a fill borrow: the key file's bytes go from the descriptor into locked pages"},
-	{luksDir, "StaticKeyProvider", "a clone borrow: locked pages are copied into a fresh enclave's locked pages"},
-	{"pkg/drbd", "FileSecretProvider", "a fill borrow: the replication secret file's bytes go into locked pages"},
-	{"pkg/drbd", "(*Provider).writeSharedSecret", "the replication secret's read-out window: validated in place and written to the resource file's descriptor"},
+	{luksDir, "FileKeyProvider", "a fill borrow: the key file's bytes go from the descriptor into locked pages", false},
+	{luksDir, "StaticKeyProvider", "a clone borrow: locked pages are copied into a fresh enclave's locked pages", false},
+	{luksDir, "lentKey.WithBytes", "a forwarded borrow: go-luks2's own callback is passed on unopened, and only the error that comes back is looked at", true},
+	{"pkg/drbd", "FileSecretProvider", "a fill borrow: the replication secret file's bytes go into locked pages", false},
+	{"pkg/drbd", "(*Provider).writeSharedSecret", "the replication secret's read-out window: validated in place and written to the resource file's descriptor", false},
 }
 
 // anchorWindow is the borrow window whose presence proves the scanner is
 // still looking at the right thing. See KeyMaterialCustody.
 var anchorWindow = borrowWindows[0]
 
-// custodyBuildConfigs are the build configurations each package is type-checked under; a file none selects is a scan failure.
+// custodyBuildConfigs are the build configurations each package is type-checked under, with everything it imports; a file none selects is a scan failure.
 var custodyBuildConfigs = []struct {
 	GOOS string
 	Tags []string
@@ -131,7 +139,8 @@ var custodyBuildConfigs = []struct {
 // guarded, kept out of core dumps, wiped on release — and it never becomes
 // bytes in this repository's own code at all: internal/luks.(*Manager).withKey
 // lends the enclave to one Backend call and destroys it, and the Backend hands
-// it straight to go-luks2, which does its own borrowing. pkg/local and pkg/drbd
+// it to go-luks2, which does its own borrowing (through internal/luks.lentKey,
+// which passes the borrow on and keeps go-luks2 from writing the key's error). pkg/local and pkg/drbd
 // call the Manager and never see the key. The reason the enclave rather than a
 // wiped slice is the primitive is stated on internal/luks.KeyProvider: a []byte
 // cannot be taken back, because the collector may already have copied it.
@@ -152,10 +161,27 @@ var custodyBuildConfigs = []struct {
 //  1. Every borrow in a named place. ByteAccess.WithBytes may be called only
 //     from the functions in borrowWindows; anything else is a finding, and
 //     (*Manager).withKey in particular is not in the table, so the passphrase
-//     is not read out where it is lent. The tree has four sites today and the
-//     table says what each one does: the providers fill and clone enclaves with
-//     the method, and pkg/drbd's replication secret has its own read-out
-//     window. The anchor is FileKeyProvider: if the tree borrows from enclaves
+//     is not read out where it is lent. A WithBytes that reaches the same bytes
+//     through another type is the same borrow: that of a type which implements
+//     or embeds ByteAccess, such as internal/luks.lentKey, and that of an
+//     interface whose WithBytes has ByteAccess's signature, or can have it in
+//     an instance of a generic one: a ByteAccess or a wrapper of one can be
+//     in it. That holds in a package that has nothing to do with go-enclave
+//     too, whose callers hand it the value. Taking the method as a value
+//     counts as calling it, where it is taken. Handing an enclave to go-luks2
+//     does not, as no method is selected here. The tree has six sites in five functions today,
+//     and the table says what each function does: the providers fill and clone
+//     enclaves with the method (the clone borrows from both), lentKey forwards
+//     go-luks2's borrow without seeing the bytes, and pkg/drbd's replication
+//     secret has its own read-out window. lentKey's window forwards and does
+//     nothing else: its one allowed borrow passes the method's own callback,
+//     unchanged, to the WithBytes of the ByteAccess it embeds. A closure, another
+//     function value, another enclave and a method value are findings there too, and
+//     so is any other use of the callback or the receiver in the method's body. The
+//     forward must also be evaluated in the method's own body, outside any function
+//     literal, with its result kept: on the right of an assignment or a definition, or
+//     returned. Nothing calls lentKey's own WithBytes
+//     but go-luks2. The anchor is FileKeyProvider: if the tree borrows from enclaves
 //     at all, it must exist and contain exactly one WithBytes, or the scan
 //     reports that it has lost its anchor — a scanner that would keep passing
 //     after the window it is anchored on was removed would be passing
@@ -212,7 +238,9 @@ var custodyBuildConfigs = []struct {
 //
 // Every non-test Go file under the tree, type-checked under each configuration
 // in custodyBuildConfigs, with a scan failure for any file no configuration
-// selected. _test.go files are not examined: the tests hold fakes whose whole
+// selected. What a package imports is resolved under the same configuration, and
+// a configuration that cannot be resolved on this host is a scan failure too:
+// the host's own definitions never stand in for it. _test.go files are not examined: the tests hold fakes whose whole
 // job is to accept a key and look at it. A type error is a scan failure, not a
 // pass, because incomplete type information is exactly what would let a rule
 // keyed on types miss its target.
@@ -254,25 +282,19 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 
 	modulePath := custodyModulePath(root)
 
-	// pkg/factory imports the drbd-tagged pkg/drbd, so the importer context gets the tag for the scan and is restored after.
-	savedTags := build.Default.BuildTags
-	build.Default.BuildTags = append(append([]string(nil), savedTags...), "drbd")
-	defer func() { build.Default.BuildTags = savedTags }()
-
 	custodyLoader.Lock()
 	defer custodyLoader.Unlock()
 	if custodyLoader.fset == nil {
 		custodyLoader.fset = token.NewFileSet()
-		custodyLoader.imp = importer.ForCompiler(custodyLoader.fset, "source", nil)
+		custodyLoader.importers = newCustodyImporters(custodyLoader.fset)
 	}
-	fset := custodyLoader.fset
+	fset, importers := custodyLoader.fset, custodyLoader.importers
 
 	var (
-		examined  = map[string]struct{}{}
-		findings  = map[string]Finding{}
-		order     []string
-		anchor    = custodyAnchor{}
-		typeCheck = types.Config{Importer: custodyLoader.imp}
+		examined = map[string]struct{}{}
+		findings = map[string]Finding{}
+		order    []string
+		anchor   = custodyAnchor{}
 	)
 
 	// Group the files by directory: a package is a directory, and the type
@@ -288,13 +310,17 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 	}
 	sort.Strings(dirs)
 
+	// All packages are type-checked before the first is judged: what an interface in one
+	// of them can hold is decided by go-enclave's type, which only another may import.
+	// The packages are kept by configuration, as each has types of its own.
+	var (
+		scans   []custodyPackage
+		sources [][]*ast.File // those of each scan
+		checked = make([][]*types.Package, len(custodyBuildConfigs))
+	)
 	for _, dir := range dirs {
-		for _, config := range custodyBuildConfigs {
-			ctxt := build.Default
-			ctxt.GOOS = config.GOOS
-			ctxt.BuildTags = append(append([]string(nil), savedTags...), config.Tags...)
-
-			pkg, err := ctxt.ImportDir(filepathJoin(root, dir), 0)
+		for i, config := range custodyBuildConfigs {
+			pkg, err := importers[i].context.ImportDir(filepathJoin(root, dir), 0)
 			if err != nil {
 				var none *build.NoGoError
 				if errors.As(err, &none) {
@@ -325,31 +351,46 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 				Selections: map[*ast.SelectorExpr]*types.Selection{},
 			}
 			var typeErrors []error
-			typeCheck.Error = func(err error) { typeErrors = append(typeErrors, err) }
+			typeCheck := types.Config{
+				Importer: importers[i],
+				Error:    func(err error) { typeErrors = append(typeErrors, err) },
+			}
 			pkgPath := modulePath + "/" + dir
 			if dir == "." {
 				pkgPath = modulePath
 			}
-			if _, err := typeCheck.Check(pkgPath, fset, parsed, info); err != nil || len(typeErrors) > 0 {
+			typed, checkErr := typeCheck.Check(pkgPath, fset, parsed, info)
+			if checkErr != nil || len(typeErrors) > 0 {
 				return Result{}, evidence, fmt.Errorf("custody: %s does not type-check under GOOS=%s tags=%v, so its key material cannot be followed: %w",
 					dir, config.GOOS, config.Tags, errors.Join(typeErrors...))
 			}
 
-			scan := custodyPackage{
+			scans = append(scans, custodyPackage{
 				root:     root,
 				dir:      dir,
+				config:   i,
 				fset:     fset,
 				info:     info,
 				anchor:   &anchor,
 				evidence: &evidence,
-			}
-			for _, file := range parsed {
-				for _, finding := range scan.file(file) {
-					key := fmt.Sprintf("%s:%d:%s", finding.File, finding.Line, finding.Message)
-					if _, dup := findings[key]; !dup {
-						findings[key] = finding
-						order = append(order, key)
-					}
+			})
+			sources = append(sources, parsed)
+			checked[i] = append(checked[i], typed)
+		}
+	}
+
+	enclaves, enclaveErr := enclavesOf(checked, importers)
+	if enclaveErr != nil {
+		return Result{}, evidence, enclaveErr
+	}
+	for i, scan := range scans {
+		scan.enclave = enclaves[scan.config]
+		for _, file := range sources[i] {
+			for _, finding := range scan.file(file) {
+				key := fmt.Sprintf("%s:%d:%s", finding.File, finding.Line, finding.Message)
+				if _, dup := findings[key]; !dup {
+					findings[key] = finding
+					order = append(order, key)
 				}
 			}
 		}
@@ -402,11 +443,49 @@ func scanCustody(root string) (Result, custodyEvidence, error) {
 	return result, evidence, nil
 }
 
-// custodyLoader is the one source importer every scan in a process shares; the lock guards it.
+// custodyLoader holds the importers every scan in a process shares, one for each of
+// custodyBuildConfigs and in its order. The lock guards them, and build.Default while one
+// of them imports.
 var custodyLoader struct {
 	sync.Mutex
-	fset *token.FileSet
-	imp  types.Importer
+	fset      *token.FileSet
+	importers []*custodyImporter
+}
+
+// custodyImporter resolves imports with the files one build configuration selects, and
+// keeps what it has loaded. An imported package can be another one on each platform, so
+// no configuration sees what another has loaded.
+type custodyImporter struct {
+	context build.Context
+	source  types.Importer
+}
+
+// newCustodyImporters returns an importer for each of custodyBuildConfigs. None uses cgo:
+// for another platform than the host's it would need that one's C compiler and headers,
+// and the standard library has files without it for each.
+func newCustodyImporters(fset *token.FileSet) []*custodyImporter {
+	importers := make([]*custodyImporter, 0, len(custodyBuildConfigs))
+	for _, config := range custodyBuildConfigs {
+		context := build.Default
+		context.GOOS = config.GOOS
+		context.CgoEnabled = false
+		context.BuildTags = slices.Concat(context.BuildTags, config.Tags)
+		importers = append(importers, &custodyImporter{
+			context: context,
+			source:  importer.ForCompiler(fset, "source", nil),
+		})
+	}
+	return importers
+}
+
+// Import imports path under the importer's configuration. The source importer has no
+// context of its own and reads build.Default, which is therefore the configuration's for
+// as long as the import takes. The caller holds custodyLoader's lock.
+func (i *custodyImporter) Import(path string) (*types.Package, error) {
+	saved := build.Default
+	defer func() { build.Default = saved }()
+	build.Default = i.context
+	return i.source.Import(path)
 }
 
 // custodyAnchor records what the scan saw of the anchor window.
@@ -456,12 +535,18 @@ func sortFindings(findings []Finding) {
 
 // custodyPackage scans one type-checked package under one configuration.
 type custodyPackage struct {
-	root     string
-	dir      string
-	fset     *token.FileSet
-	info     *types.Info
+	root   string
+	dir    string
+	config int // the configuration, by its index in custodyBuildConfigs
+	fset   *token.FileSet
+	info   *types.Info
+	// enclave is the enclave.ByteAccess of the configuration, whatever this package imports.
+	// It is nil when no package of the tree reaches go-enclave: then the tree has none.
+	enclave  *types.Named
 	anchor   *custodyAnchor
 	evidence *custodyEvidence
+	// decl is the top-level function being scanned, or nil outside one.
+	decl *ast.FuncDecl
 }
 
 // file reports every custody finding in one file.
@@ -475,6 +560,11 @@ func (p custodyPackage) file(file *ast.File) []Finding {
 			findings = append(findings, p.funcDecl(rel, decl)...)
 		case *ast.GenDecl:
 			findings = append(findings, p.genDecl(rel, decl)...)
+			for _, spec := range decl.Specs {
+				if value, ok := spec.(*ast.ValueSpec); ok {
+					findings = append(findings, p.methodUses(rel, value, value.Names[0].Name)...)
+				}
+			}
 		}
 	}
 	return findings
@@ -496,6 +586,7 @@ func (p custodyPackage) line(pos token.Pos) int {
 func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 	var findings []Finding
 	name := funcDeclName(decl)
+	p.decl = decl
 
 	// The anchor's whereabouts, for the count at the end of the scan.
 	if p.dir == anchorWindow.Dir && name == anchorWindow.Func {
@@ -512,27 +603,7 @@ func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 		return findings
 	}
 
-	// Rules 1 and 2 on every selection in the body, and rule 1's bookkeeping.
-	ast.Inspect(decl.Body, func(node ast.Node) bool {
-		sel, ok := node.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		selection, ok := p.info.Selections[sel]
-		if !ok || selection.Kind() == types.FieldVal {
-			return true
-		}
-		fn, ok := selection.Obj().(*types.Func)
-		if !ok {
-			return true
-		}
-		recv := receiverNamed(fn)
-		if recv == nil {
-			return true
-		}
-		findings = append(findings, p.methodUse(rel, sel, fn, recv, name)...)
-		return true
-	})
+	findings = append(findings, p.methodUses(rel, decl.Body, name)...)
 
 	// Rule 4 on the declaration and every closure inside it.
 	findings = append(findings, p.borrowedKeys(rel, decl.Type, decl.Body)...)
@@ -545,8 +616,42 @@ func (p custodyPackage) funcDecl(rel string, decl *ast.FuncDecl) []Finding {
 	return findings
 }
 
-// methodUse applies rules 1 and 2 to one method selection, called or not.
-func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, fn *types.Func, recv *types.Named, enclosing string) []Finding {
+// methodUses applies rules 1 and 2 to every method selected in a function's body,
+// or in a declaration outside one, and does rule 1's bookkeeping.
+func (p custodyPackage) methodUses(rel string, within ast.Node, enclosing string) []Finding {
+	var findings []Finding
+	calls := map[ast.Expr]*ast.CallExpr{} // by the function called; a call is met before it
+	ast.Inspect(within, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			calls[ast.Unparen(call.Fun)] = call
+		}
+		sel, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		selection, ok := p.info.Selections[sel]
+		if !ok || selection.Kind() == types.FieldVal {
+			return true
+		}
+		if fn, ok := selection.Obj().(*types.Func); ok {
+			findings = append(findings, p.methodUse(rel, sel, calls[sel], fn, enclosing)...)
+		}
+		return true
+	})
+	return findings
+}
+
+// methodUse applies rules 1 and 2 to one method selection, called or not: call is
+// the call of it, or nil.
+func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, call *ast.CallExpr, fn *types.Func, enclosing string) []Finding {
+	if p.borrows(fn) {
+		return p.borrow(rel, sel, call, fn, enclosing)
+	}
+
+	recv := receiverNamed(fn)
+	if recv == nil {
+		return nil
+	}
 	recvPkg := ""
 	if recv.Obj().Pkg() != nil {
 		recvPkg = recv.Obj().Pkg().Path()
@@ -554,48 +659,314 @@ func (p custodyPackage) methodUse(rel string, sel *ast.SelectorExpr, fn *types.F
 	method := fn.Name()
 	line := p.line(sel.Sel.Pos())
 
-	switch {
-	case recvPkg == enclavePackage && recv.Obj().Name() == enclaveType:
-		if method != borrowMethod {
-			return nil
-		}
-		return p.borrow(rel, sel, enclosing)
+	if !strings.HasSuffix(recvPkg, "/"+luksDir) || recv.Obj().Name() != backendType {
+		return nil
+	}
+	if _, keyTaking := keyTakingMethods[method]; !keyTaking || p.dir == luksDir {
+		return nil
+	}
+	return []Finding{{
+		File: rel, Line: line,
+		Message: fmt.Sprintf("this calls luks.%s.%s, which takes the passphrase enclave, from outside %s. Only the code that owns the enclave's lifetime may hand it over: "+
+			"call the corresponding luks.Manager method instead, and let it take a fresh enclave from the KeyProvider and destroy it for you.",
+			backendType, method, luksDir),
+	}}
+}
 
-	case strings.HasSuffix(recvPkg, "/"+luksDir) && recv.Obj().Name() == backendType:
-		if _, keyTaking := keyTakingMethods[method]; !keyTaking || p.dir == luksDir {
-			return nil
+// borrows reports whether a method exposes an enclave's contents: ByteAccess's own
+// WithBytes, or one that can forward to it. It looks at the type that declares the
+// method, so a type that only gets it by embedding is covered as well.
+func (p custodyPackage) borrows(fn *types.Func) bool {
+	if fn.Name() != borrowMethod || p.enclave == nil {
+		return false
+	}
+	recv := fn.Signature().Recv()
+	if recv == nil {
+		return false
+	}
+	declaring := recv.Type()
+	if ptr, ok := declaring.(*types.Pointer); ok {
+		declaring = ptr.Elem()
+	}
+
+	if p.isEnclave(declaring) {
+		return true
+	}
+	switch t := declaring.Underlying().(type) {
+	case *types.Interface:
+		// What it holds can be a ByteAccess or a wrapper that has the method from one,
+		// whatever else it asks for. The method's own type is all that both share. An
+		// interface that constrains a type parameter comes here too.
+		return canBe(fn.Signature(), borrowMethodOf(p.enclave).Signature())
+	case *types.Struct:
+		// Its WithBytes can have another signature, and then it is no ByteAccess.
+		for field := range t.Fields() {
+			if field.Embedded() && p.isEnclave(field.Type()) {
+				return true
+			}
 		}
-		return []Finding{{
-			File: rel, Line: line,
-			Message: fmt.Sprintf("this calls luks.%s.%s, which takes the passphrase enclave, from outside %s. Only the code that owns the enclave's lifetime may hand it over: "+
-				"call the corresponding luks.Manager method instead, and let it take a fresh enclave from the KeyProvider and destroy it for you.",
-				backendType, method, luksDir),
-		}}
+	}
+	return false
+}
+
+// isEnclave reports whether t, or a pointer to it, implements enclave.ByteAccess.
+func (p custodyPackage) isEnclave(t types.Type) bool {
+	access, ok := p.enclave.Underlying().(*types.Interface)
+	return ok && (types.Implements(t, access) || types.Implements(types.NewPointer(t), access))
+}
+
+// canBe reports whether t is want, or can be for some type arguments: a generic function
+// is judged once, and not for each of its instances. Each type parameter stands for one
+// type in the whole of t.
+func canBe(t, want types.Type) bool {
+	return bindings{}.canBe(t, want)
+}
+
+// bindings holds, for one comparison, the type each type parameter met so far was
+// taken to be. A type parameter is one type wherever it occurs, so its second
+// occurrence must meet the type its first one did. Each comparison starts with none. One
+// that is refused can leave some behind, so it is over, or was made on a copy.
+type bindings map[*types.TypeParam]types.Type
+
+func (b bindings) canBe(t, want types.Type) bool {
+	t, want = types.Unalias(t), types.Unalias(want)
+	switch t := t.(type) {
+	case *types.TypeParam:
+		if bound, ok := b[t]; ok {
+			return types.Identical(bound, want)
+		}
+		// It is bound first: a constraint can lead back to its own type parameter, which
+		// then has its type and is not judged again.
+		b[t] = want
+		return b.canMeet(want, t.Constraint())
+	case *types.Slice:
+		want, ok := want.(*types.Slice)
+		return ok && b.canBe(t.Elem(), want.Elem())
+	case *types.Signature:
+		want, ok := want.(*types.Signature)
+		return ok && t.Variadic() == want.Variadic() &&
+			b.canAllBe(t.Params(), want.Params()) && b.canAllBe(t.Results(), want.Results())
+	}
+	return types.Identical(t, want)
+}
+
+// canMeet reports whether want can satisfy a constraint, or an element of one, for some
+// type arguments of the type parameters in it. What a constraint with type parameters
+// asks for in methods is not judged, so that alone refuses nothing.
+func (b bindings) canMeet(want, constraint types.Type) bool {
+	if union, ok := types.Unalias(constraint).(*types.Union); ok {
+		return b.canMeetOneOf(want, union)
+	}
+	iface, ok := constraint.Underlying().(*types.Interface)
+	switch {
+	case !ok:
+		return b.canBe(constraint, want)
+	case !mentionsTypeParam(constraint):
+		return types.Satisfies(want, iface)
+	}
+	for element := range iface.EmbeddedTypes() {
+		if !b.canMeet(want, element) {
+			return false
+		}
+	}
+	return true
+}
+
+// canMeetOneOf is canMeet for a union. Each term is tried on a copy of the bindings. When
+// several can be met, a type parameter is bound only if each of them binds it to the same
+// type: any of them can be the one that holds in the rest of the comparison.
+func (b bindings) canMeetOneOf(want types.Type, union *types.Union) bool {
+	var common bindings
+	for term := range union.Terms() {
+		tried, wanted := maps.Clone(b), want
+		if term.Tilde() {
+			wanted = want.Underlying()
+		}
+		if !tried.canMeet(wanted, term.Type()) {
+			continue
+		}
+		if common == nil {
+			common = tried
+			continue
+		}
+		maps.DeleteFunc(common, func(param *types.TypeParam, bound types.Type) bool {
+			other, ok := tried[param]
+			return !ok || !types.Identical(bound, other)
+		})
+	}
+	maps.Copy(b, common)
+	return common != nil
+}
+
+// canAllBe is canBe for each of a signature's parameters or results.
+func (b bindings) canAllBe(t, want *types.Tuple) bool {
+	if t.Len() != want.Len() {
+		return false
+	}
+	for i := range t.Len() {
+		if !b.canBe(t.At(i).Type(), want.At(i).Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+// mentionsTypeParam reports whether t is written with a type parameter. What a defined
+// type is made of can only have those it is given as arguments.
+func mentionsTypeParam(t types.Type) bool {
+	var parts []types.Type
+	switch t := types.Unalias(t).(type) {
+	case *types.TypeParam:
+		return true
+	case *types.Named:
+		parts = slices.Collect(t.TypeArgs().Types())
+	case *types.Map:
+		parts = []types.Type{t.Key(), t.Elem()}
+	case interface{ Elem() types.Type }: // an array, a channel, a pointer or a slice
+		parts = []types.Type{t.Elem()}
+	case *types.Signature:
+		parts = []types.Type{t.Params(), t.Results()}
+	case *types.Tuple:
+		for v := range t.Variables() {
+			parts = append(parts, v.Type())
+		}
+	case *types.Struct:
+		for field := range t.Fields() {
+			parts = append(parts, field.Type())
+		}
+	case *types.Union:
+		for term := range t.Terms() {
+			parts = append(parts, term.Type())
+		}
+	case *types.Interface:
+		parts = slices.Collect(t.EmbeddedTypes())
+		for method := range t.ExplicitMethods() {
+			parts = append(parts, method.Signature())
+		}
+	}
+	return slices.ContainsFunc(parts, mentionsTypeParam)
+}
+
+// borrowMethodOf returns the WithBytes of an enclave type, or nil if it has none.
+func borrowMethodOf(enclave *types.Named) *types.Func {
+	method, _, _ := types.LookupFieldOrMethod(enclave, false, nil, borrowMethod)
+	if fn, ok := method.(*types.Func); ok {
+		return fn
 	}
 	return nil
 }
 
+// enclavesOf returns the enclave.ByteAccess of each configuration, given the packages of
+// the tree checked under it: a type loaded under one is identical to none of another's.
+// All are nil when the tree reaches go-enclave under no configuration. When it does under
+// one, a package of another can still read an enclave, through an interface of its own, so
+// go-enclave is loaded for that one too.
+func enclavesOf(checked [][]*types.Package, importers []*custodyImporter) ([]*types.Named, error) {
+	enclaves := make([]*types.Named, len(checked))
+	used := false
+	for i, pkgs := range checked {
+		access, err := byteAccessOf(pkgs)
+		if err != nil {
+			return nil, err
+		}
+		enclaves[i] = access
+		used = used || access != nil
+	}
+	for i, pkgs := range checked {
+		if !used || enclaves[i] != nil || len(pkgs) == 0 {
+			continue
+		}
+		pkg, err := importers[i].Import(enclavePackage)
+		if err != nil {
+			return nil, fmt.Errorf("custody: the tree uses %s, which cannot be loaded under GOOS=%s tags=%v: %w",
+				enclavePackage, custodyBuildConfigs[i].GOOS, custodyBuildConfigs[i].Tags, err)
+		}
+		if enclaves[i], err = byteAccessOf([]*types.Package{pkg}); err != nil {
+			return nil, err
+		}
+	}
+	return enclaves, nil
+}
+
+// byteAccessOf returns the one enclave.ByteAccess of the packages of a tree, found among
+// everything they import, directly or not. It is nil when none of them reaches
+// go-enclave. When one does and the type is not there as the rules know it, or there are
+// two of it, which no comparison of types would find equal, that is an error: the scan
+// would judge nothing and pass.
+func byteAccessOf(pkgs []*types.Package) (*types.Named, error) {
+	var enclave *types.Package
+	visited := map[*types.Package]struct{}{}
+	pending := slices.Clone(pkgs)
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if _, seen := visited[next]; seen {
+			continue
+		}
+		visited[next] = struct{}{}
+		if next.Path() == enclavePackage {
+			if enclave != nil {
+				return nil, fmt.Errorf("custody: %s was loaded twice, so its types cannot be compared", enclavePackage)
+			}
+			enclave = next
+			continue
+		}
+		pending = append(pending, next.Imports()...)
+	}
+	if enclave == nil {
+		return nil, nil
+	}
+
+	if object := enclave.Scope().Lookup(enclaveType); object != nil {
+		if access, ok := object.Type().(*types.Named); ok && types.IsInterface(access) && borrowMethodOf(access) != nil {
+			return access, nil
+		}
+	}
+	return nil, fmt.Errorf("custody: the tree uses %s, which has no interface %s with a method %s; "+
+		"the model has moved and the scanner must be pointed at it rather than left passing vacuously",
+		enclavePackage, enclaveType, borrowMethod)
+}
+
 // borrow records one WithBytes site and reports it if it is outside every
-// named window.
-func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, enclosing string) []Finding {
+// named window, or in a forwarding window and no forward. A site in a file that several
+// configurations select is recorded once and judged in each: the types its judgement rests
+// on can be declared in a file of one platform.
+func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, call *ast.CallExpr, fn *types.Func, enclosing string) []Finding {
 	site := fmt.Sprintf("%s:%d:%d", rel, p.line(sel.Sel.Pos()), p.fset.Position(sel.Sel.Pos()).Column)
 	if p.anchor.seen == nil {
 		p.anchor.seen = map[string]struct{}{}
 	}
-	if _, dup := p.anchor.seen[site]; dup {
-		return nil
+	_, dup := p.anchor.seen[site]
+	if !dup {
+		p.anchor.seen[site] = struct{}{}
+		p.anchor.borrowsSeen++
 	}
-	p.anchor.seen[site] = struct{}{}
-	p.anchor.borrowsSeen++
 
 	for _, window := range borrowWindows {
 		if window.Dir != p.dir || window.Func != enclosing {
 			continue
 		}
-		p.evidence.windowsSeen[window.Dir+":"+window.Func]++
-		if window == anchorWindow {
-			p.anchor.count++
+		if !dup {
+			p.evidence.windowsSeen[window.Dir+":"+window.Func]++
+			if window == anchorWindow {
+				p.anchor.count++
+			}
 		}
+		if window.Forwards && !p.forwards(sel, call) {
+			return []Finding{{
+				File: rel, Line: p.line(sel.Sel.Pos()),
+				Message: fmt.Sprintf("%s.%s is a forwarding window: it may only pass its own callback, unchanged, to the %s of the %s it embeds (%s), "+
+					"in its own body and outside any function literal, keeping the result: assigned, defined or returned. "+
+					"This borrow hands the bytes to another function, through another value or from another enclave, or the method uses its callback or its receiver elsewhere, where either can be changed or handed on, "+
+					"or the borrow can outlive the method or lose its error.",
+					p.dir, enclosing, borrowMethod, enclaveType, window.Why),
+			}}
+		}
+		return nil
+	}
+	if dup {
+		// A place is outside every window in all configurations or in none. The finding
+		// names the method, which can be another in each, so a second would not be the same.
 		return nil
 	}
 
@@ -603,12 +974,111 @@ func (p custodyPackage) borrow(rel string, sel *ast.SelectorExpr, enclosing stri
 	for _, window := range borrowWindows {
 		allowed = append(allowed, window.Dir+"."+window.Func)
 	}
+	method := enclaveType + "." + borrowMethod
+	if recv := receiverNamed(fn); recv == nil || recv.Obj().Name() != enclaveType {
+		method = fn.FullName() + ", which can forward to " + method + ","
+	}
 	return []Finding{{
 		File: rel, Line: p.line(sel.Sel.Pos()),
-		Message: fmt.Sprintf("%s.%s is called from %s.%s, which is not a borrow window. Key material becomes bytes only inside the functions named in internal/guards/custody.go (%s); "+
+		Message: fmt.Sprintf("%s is called from %s.%s, which is not a borrow window. Key material becomes bytes only inside the functions named in internal/guards/custody.go (%s); "+
 			"route the operation through luks.Manager, which borrows for you — or, if this really is a new place the model must expose bytes, add it to borrowWindows with its reason.",
-			enclaveType, borrowMethod, p.dir, enclosing, strings.Join(allowed, ", ")),
+			method, p.dir, enclosing, strings.Join(allowed, ", ")),
 	}}
+}
+
+// forwards reports whether call, the call of the borrow sel in the method p.decl, passes
+// that method's own function parameter to the WithBytes of the ByteAccess its receiver
+// embeds, the method uses that parameter and its receiver nowhere else, and it keeps the
+// call's result in its own body (resultUsed).
+func (p custodyPackage) forwards(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
+	decl := p.decl
+	if call == nil || len(call.Args) != 1 || decl == nil || decl.Recv == nil ||
+		len(decl.Recv.List) != 1 || len(decl.Recv.List[0].Names) != 1 {
+		return false
+	}
+	field, ok := ast.Unparen(sel.X).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	recv, ok := ast.Unparen(field.X).(*ast.Ident)
+	own := p.info.Defs[decl.Recv.List[0].Names[0]]
+	if !ok || own == nil || p.info.Uses[recv] != own {
+		return false
+	}
+	embedded, ok := p.info.Selections[field]
+	if !ok || embedded.Kind() != types.FieldVal || len(embedded.Index()) != 1 {
+		return false
+	}
+	if v, isVar := embedded.Obj().(*types.Var); !isVar || !v.Embedded() || !types.Identical(v.Type(), p.enclave) {
+		return false
+	}
+
+	arg, ok := ast.Unparen(call.Args[0]).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	param := p.info.Uses[arg]
+	isParam := false
+	for _, params := range decl.Type.Params.List {
+		for _, name := range params.Names {
+			isParam = isParam || param != nil && p.info.Defs[name] == param
+		}
+	}
+	return isParam && resultUsed(decl.Body, call) && p.usedOnlyBy(decl.Body, recv, arg)
+}
+
+// usedOnlyBy reports whether body uses what the identifiers in call refer to, the receiver
+// and the callback of a forward, there and nowhere else. Any other use can change them or
+// hand them on: an assignment, an address, a method call or a method value on either or on
+// a field of the receiver (Go takes the address itself for a method on a pointer), passing
+// either on, or a function literal that captures it. A read of the receiver's other fields
+// would be harmless, but no forward needs one, so it is refused as well.
+func (p custodyPackage) usedOnlyBy(body ast.Node, call ...*ast.Ident) bool {
+	objects := map[types.Object]bool{}
+	for _, id := range call {
+		objects[p.info.Uses[id]] = true
+	}
+	only := true
+	ast.Inspect(body, func(node ast.Node) bool {
+		if id, ok := node.(*ast.Ident); ok && objects[p.info.Uses[id]] && !slices.Contains(call, id) {
+			only = false
+		}
+		return only
+	})
+	return only
+}
+
+// resultUsed reports whether call is evaluated in body itself, outside every function
+// literal, as the whole of an operand whose value is kept: the right side of an
+// assignment or a definition to a name other than _, or a result of a return. Only then
+// has the borrow ended when the method goes on, and its error reaches somebody. A call
+// run by go or deferred, one in a function literal, and one whose result is dropped, given
+// to _ or passed on, are none of these.
+func resultUsed(body ast.Node, call *ast.CallExpr) bool {
+	is := func(expr ast.Expr) bool { return ast.Unparen(expr) == call }
+	kept := func(name ast.Expr) bool {
+		id, ok := name.(*ast.Ident)
+		return !ok || id.Name != "_"
+	}
+	used := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.AssignStmt:
+			for i, rhs := range n.Rhs {
+				used = used || is(rhs) && len(n.Lhs) == len(n.Rhs) && kept(n.Lhs[i])
+			}
+		case *ast.ValueSpec:
+			for i, value := range n.Values {
+				used = used || is(value) && len(n.Names) == len(n.Values) && kept(n.Names[i])
+			}
+		case *ast.ReturnStmt:
+			used = used || slices.ContainsFunc(n.Results, is)
+		}
+		return !used
+	})
+	return used
 }
 
 // genDecl applies rule 4 to exported interface methods and func types.

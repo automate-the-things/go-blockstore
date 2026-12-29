@@ -65,6 +65,7 @@ type Keyslot struct {
 	KeySize int `json:"key_size"`
 	Area    struct {
 		Encryption string `json:"encryption"`
+		KeySize    int    `json:"key_size"` // the area's own key, in bytes
 		Offset     string `json:"offset"`
 	} `json:"area"`
 	KDF struct {
