@@ -201,8 +201,9 @@ func privilegedFinding(rel string, line int) Finding {
 // Each mention is judged by the text on both sides of it, so a warning excuses
 // its own mention only. A sentence that names the flag twice, as in "do not use
 // X; X is dangerous", is one warning: the mention that only states the harm needs
-// no second one, whichever comes first. A warning in a later sentence does not
-// excuse it. "X is required" states no harm and is an offer.
+// no second one, whichever comes first. A warning in another sentence, earlier or
+// later, does not excuse it: "never use X. X grants all that is needed" ends with an
+// offer. "X is required" states no harm and is an offer.
 func mentionsWithoutWarning(block []string) []int {
 	var text strings.Builder
 	var lineOf []int // the line of each mention
@@ -234,7 +235,7 @@ func mentionsWithoutWarning(block []string) []int {
 			if !warned {
 				offers = append(offers, unexplained...)
 			}
-			unexplained = nil
+			unexplained, warned = nil, false
 		}
 	}
 	slices.Sort(offers)
