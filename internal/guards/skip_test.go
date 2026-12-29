@@ -313,7 +313,7 @@ func TestSkipGuardsComparesTheWholeInterface(t *testing.T) {
 	)
 	for name, tc := range map[string]struct{ source, message string }{
 		"a lexer":                      {read + "type Token int\n\ntype elsewhere interface {\n\tSkipNow()\n\tToken() Token\n}" + use, ""},
-		"a lexer with unread tokens":   {unread + "type elsewhere interface {\n\tSkipNow()\n\tToken() other.Token\n}" + use, ""},
+		"a lexer with unread tokens":   {unread + "type elsewhere interface {\n\tSkipNow()\n\tToken() other.Token\n}" + use, unknown},
 		"an unexported method":         {read + "type elsewhere interface {\n\tSkipNow()\n\tprivate()\n}" + use, ""},
 		"Helper":                       {read + "type elsewhere interface {\n\tSkipNow()\n\tHelper()\n}" + use, isSkip},
 		"Name":                         {read + "type elsewhere interface {\n\tSkipNow()\n\tName() string\n}" + use, isSkip},
@@ -331,7 +331,9 @@ func TestSkipGuardsComparesTheWholeInterface(t *testing.T) {
 		"an unread interface":          {unread + "type elsewhere interface {\n\tother.T\n\tSkipNow()\n}" + use, unknown},
 		"an unread interface below":    {unread + "type base interface{ other.T }\n\ntype elsewhere interface {\n\tbase\n\tSkipNow()\n}" + use, unknown},
 		"an unread interface, renamed": {unread + "type base other.T\n\ntype elsewhere interface {\n\tbase\n\tSkipNow()\n}" + use, unknown},
-		"a lexer with an unread part":  {unread + "type elsewhere interface {\n\tother.T\n\tSkipNow()\n\tToken() int\n}" + use, ""},
+		"a lexer with an unread part":  {unread + "type elsewhere interface {\n\tother.T\n\tSkipNow()\n\tToken() int\n}" + use, unknown},
+		"a lexer with standard tokens": {"package p\n\nimport \"go/token\"\n\ntype elsewhere interface {\n\tSkipNow()\n\tToken() token.Token\n}" + use, ""},
+		"a lexer with a standard part": {"package p\n\nimport \"io\"\n\ntype elsewhere interface {\n\tio.Closer\n\tSkipNow()\n\tToken() int\n}" + use, ""},
 		"a circle":                     {read + "type base interface{ elsewhere }\n\ntype elsewhere interface {\n\tbase\n\tSkipNow()\n}" + use, unknown},
 		"a constraint":                 {read + "type base interface {\n\tSkipNow()\n\tToken() int\n}\n\nfunc use[H base](handle H) { handle.SkipNow() }\n", ""},
 		"a handle in a struct":         {read + "type base interface{ SkipNow() }\n\ntype inner struct{ base }\n\ntype elsewhere struct {\n\tint\n\t*inner\n}" + use, isSkip},
@@ -580,6 +582,90 @@ func TestSkipGuardsComparesTheTypesOfOtherPackages(t *testing.T) {
 			}
 			if len(result.Findings) != 1 || result.Findings[0].File != "p/use.go" || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
 				t.Errorf("findings = %v, want one in p/use.go that cannot tell", result.Findings)
+			}
+		})
+	}
+}
+
+// TestSkipGuardsKeepsATypeOfAnotherModuleOpen: a fixture package of another module can wrap
+// a testing handle and add the method that no bare one has. Its source is not read, so the
+// receiver is open wherever such a type can reach the call.
+func TestSkipGuardsKeepsATypeOfAnotherModuleOpen(t *testing.T) {
+	const (
+		module   = "module example.com/tree\n"
+		plain    = "type elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		outside  = "import \"example.org/fixture\"\n\nvar _ fixture.Suite\n\n"
+		helper   = "import \"example.com/tree/q\"\n\nvar _ q.Helper\n\n"
+		standard = "import (\n\t\"context\"\n\t\"encoding/xml\"\n\t\"testing\"\n)\n\nvar (\n\t_ context.Context\n\t_ xml.Decoder\n\t_ testing.TB\n)\n\n"
+		own      = "type Helper struct{}\n"
+		sized    = "type elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n\tSize() int\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		outer    = "type volumeSkipper interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\ntype Outer struct{ volumeSkipper }\n\nfunc (Outer) Size() int { return 0 }\n"
+	)
+	with := func(method string) string { return strings.Replace(plain, "SkipNow()\n", method+"\n", 1) }
+	constraint := func(listed string) string {
+		return "type elsewhere interface {\n\t" + listed + "\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use[H elsewhere](handle H) { handle.SkipNow() }\n"
+	}
+	for name, tc := range map[string]struct {
+		files     map[string]string
+		isUnknown bool
+	}{
+		"an imported package":              {map[string]string{"p/use.go": "package p\n\n" + outside + plain}, true},
+		"one that a test imports":          {map[string]string{"p/use.go": "package p\n\n" + plain, "p/use_test.go": "package p\n\n" + outside}, true},
+		"one in a test of another package": {map[string]string{"p/use_test.go": "package p_test\n\n" + outside + plain}, true},
+		"one without a name":               {map[string]string{"p/use.go": "package p\n\nimport _ \"example.org/fixture\"\n\n" + plain}, true},
+		"one with Skip": {map[string]string{
+			"p/use.go": "package p\n\n" + outside + strings.ReplaceAll(with("Skip(args ...any)"), "handle.SkipNow", "handle.Skip"),
+		}, true},
+		"one through a package of the tree": {map[string]string{"p/use.go": "package p\n\n" + helper + plain, "q/q.go": "package q\n\n" + outside + own}, true},
+		"one through two": {map[string]string{
+			"p/use.go": "package p\n\n" + helper + plain,
+			"q/q.go":   "package q\n\nimport \"example.com/tree/a\"\n\ntype Helper = a.Helper\n",
+			"a/a.go":   "package a\n\n" + outside + own,
+		}, true},
+		"one through a circle": {map[string]string{
+			"p/use.go": "package p\n\n" + helper + plain,
+			"q/q.go":   "package q\n\nimport \"example.com/tree/a\"\n\ntype Helper = a.Helper\n",
+			"a/a.go":   "package a\n\nimport \"example.com/tree/q\"\n\nvar _ q.Helper\n",
+			"a/b.go":   "package a\n\n" + outside + own,
+		}, true},
+		"one for a type that has an interface":   {map[string]string{"p/use.go": "package p\n\n" + sized, "q/q.go": "package q\n\n" + outside + outer}, true},
+		"one for a constraint":                   {map[string]string{"p/use.go": "package p\n\n" + outside + constraint("comparable")}, true},
+		"one that a constraint lists":            {map[string]string{"p/use.go": "package p\n\n" + outside + constraint("*fixture.Suite")}, true},
+		"one that a constraint lists in a union": {map[string]string{"p/use.go": "package p\n\n" + outside + constraint("~int | *fixture.Suite")}, true},
+
+		"a constraint that lists numbers": {map[string]string{"p/use.go": "package p\n\n" + outside + constraint("~int | ~uint")}, false},
+		"an unexported method":            {map[string]string{"p/use.go": "package p\n\n" + outside + strings.ReplaceAll(plain, "VolumeID", "volumeID")}, false},
+		"a SkipNow with a result":         {map[string]string{"p/use.go": "package p\n\n" + outside + with("SkipNow() error")}, false},
+		"a SkipNow with a parameter":      {map[string]string{"p/use.go": "package p\n\n" + outside + with("SkipNow(count int)")}, false},
+		"a SkipNow with an unread result": {map[string]string{"p/use.go": "package p\n\n" + outside + with("SkipNow() fixture.Token")}, false},
+		"a Skip of a lexer": {map[string]string{
+			"p/use.go": "package p\n\n" + outside + strings.ReplaceAll(with("Skip() error"), "handle.SkipNow", "handle.Skip"),
+		}, false},
+		"no import":                         {map[string]string{"p/use.go": "package p\n\n" + plain}, false},
+		"the standard library":              {map[string]string{"p/use.go": "package p\n\n" + standard + plain}, false},
+		"C":                                 {map[string]string{"p/use.go": "package p\n\nimport \"C\"\n\n" + plain}, false},
+		"the tree alone":                    {map[string]string{"p/use.go": "package p\n\n" + helper + plain, "q/q.go": "package q\n\n" + standard + own}, false},
+		"the root of the tree":              {map[string]string{"p/use.go": "package p\n\nimport \"example.com/tree\"\n\nvar _ tree.Helper\n\n" + plain, "tree.go": "package tree\n\n" + own}, false},
+		"a test of a package of the tree":   {map[string]string{"p/use.go": "package p\n\n" + helper + plain, "q/q.go": "package q\n\n" + own, "q/q_test.go": "package q\n\n" + outside}, false},
+		"a command beside such a package":   {map[string]string{"p/use.go": "package p\n\n" + helper + plain, "q/q.go": "package q\n\n" + own, "q/gen.go": "//go:build ignore\n\npackage main\n\n" + outside}, false},
+		"a package that is not imported":    {map[string]string{"p/use.go": "package p\n\n" + plain, "q/q.go": "package q\n\n" + outside + own}, false},
+		"a file that is in no build of it":  {map[string]string{"p/use.go": "//go:build x\n\npackage p\n\n" + plain, "p/other.go": "//go:build !x\n\npackage p\n\n" + outside}, false},
+		"a method that a bare handle lacks": {map[string]string{"p/use.go": "package p\n\n" + standard + with("SkipNow()\n\tHelper()")}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.files["go.mod"] = module
+			result, err := SkipGuards().Scan(newTree(t, tc.files))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if !tc.isUnknown {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || !strings.HasPrefix(result.Findings[0].File, "p/") || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+				t.Errorf("findings = %v, want one in p that cannot tell", result.Findings)
 			}
 		})
 	}
