@@ -774,7 +774,7 @@ func TestTheTargetIsAskedAboutEvenWhenTheMountTableGoesBlind(t *testing.T) {
 		}
 		// The device node is gone by the time the observation looks, so every
 		// mount-table lookup reports it absent and is continued past.
-		runner.failMountTable(os.ErrNotExist)
+		runner.failMountTable(&mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrNotExist})
 	})
 
 	// The cross-volume question really cannot see it: same fixture, same

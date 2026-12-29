@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
@@ -340,6 +341,40 @@ func TestAKeyInsideAnotherVolumeIsRefused(t *testing.T) {
 	}
 	if got := runner.mountCalls(); len(got) != 0 {
 		t.Errorf("mounted %v despite refusing", got)
+	}
+}
+
+// TestAnAbsentMountTableIsNotAMissingDevice: a table that is not there wraps the same error as a
+// missing device node, and says nothing about where the volumes are mounted.
+func TestAnAbsentMountTableIsNotAMissingDevice(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": "ext4"}).
+		failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist})
+	p := keyed(t, runner, filepath.Join(t.TempDir(), "volume.key"))
+
+	err := p.Mount(context.Background(), "data", t.TempDir(), common.MountOptions{})
+	var refused *KeyPathError
+	if !errors.As(err, &refused) || !errors.Is(err, ErrKeyFileUnresolvable) {
+		t.Errorf("Mount = %v, want a KeyPathError with ErrKeyFileUnresolvable", err)
+	}
+	var unread *mountinfo.ReadError
+	if !errors.As(err, &unread) {
+		t.Errorf("Mount = %v, want the failed read as the cause", err)
+	}
+	if got := runner.mountCalls(); len(got) != 0 {
+		t.Errorf("mounted %v without having looked where the volumes are mounted", got)
+	}
+}
+
+// TestAMissingDeviceHasNoMountsToCheck: a volume without a device node is mounted nowhere, so the check goes on.
+func TestAMissingDeviceHasNoMountsToCheck(t *testing.T) {
+	runner := newFakeRunner().
+		failMountTable(&mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrNotExist})
+	p := keyed(t, runner, filepath.Join(t.TempDir(), "volume.key"))
+
+	if err := p.checkKeyFileOutsideOurVolumes(context.Background(), []lvInfo{{Name: "data"}}); err != nil {
+		t.Errorf("checkKeyFileOutsideOurVolumes = %v, want a missing device skipped", err)
 	}
 }
 

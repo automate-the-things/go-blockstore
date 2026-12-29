@@ -710,6 +710,7 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 	p, r := newTestProvider(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	inWindow := make(chan struct{})
 	release := make(chan struct{})
@@ -737,10 +738,9 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 		attachErr <- err
 	}()
 
-	if firedWithin(broughtUp, lockedOutWindow) {
+	if why := lock.keptOut(broughtUp, "the resource was brought up while a delete sat between its status probe and its lvremove"); why != "" {
 		close(release)
-		t.Fatalf("the resource was brought up while a delete sat between its status probe "+
-			"and its lvremove:\n  %s", strings.Join(r.commands(), "\n  "))
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -801,6 +801,7 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	p, r := newTestProvider(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	inWindow := make(chan struct{})
 	release := make(chan struct{})
@@ -825,10 +826,9 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	promoteErr := make(chan error, 1)
 	go func() { promoteErr <- p.Promote(context.Background(), testVolume) }()
 
-	if firedWithin(promoted, lockedOutWindow) {
+	if why := lock.keptOut(promoted, "the volume was promoted while a detach sat between its role check and its teardown"); why != "" {
 		close(release)
-		t.Fatalf("the volume was promoted while a detach sat between its role check "+
-			"and its teardown:\n  %s", strings.Join(r.commands(), "\n  "))
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2108,6 +2108,7 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 	p, r := newTestProvider(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	inWindow := make(chan struct{})
 	release := make(chan struct{})
@@ -2138,14 +2139,11 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 	demoteErr := make(chan error, 1)
 	go func() { demoteErr <- p.Demote(context.Background(), testVolume) }()
 
-	// The demotion is now racing a snapshot that is parked mid-window. Held
-	// off by the lock it cannot reach drbdadm at all; unserialized it gets
-	// there as soon as the goroutine is scheduled, which is far inside this
-	// window — that asymmetry is what makes removing the lock fail the test.
-	if firedWithin(demoted, lockedOutWindow) {
+	// The demotion is now racing a snapshot that is parked mid-window: it either
+	// waits for the lock or reaches drbdadm.
+	if why := lock.keptOut(demoted, "the volume was demoted while a snapshot sat between its Primary check and its lvcreate"); why != "" {
 		close(release)
-		t.Fatalf("the volume was demoted while a snapshot sat between its Primary check "+
-			"and its lvcreate:\n  %s", strings.Join(r.commands(), "\n  "))
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2556,6 +2554,7 @@ func TestNonPrefixedLabelsPassThrough(t *testing.T) {
 // TestProvisionDoesNotPublishUntilComplete: lock-free readers see no volume mid-provision, and Attach waits for it.
 func TestProvisionDoesNotPublishUntilComplete(t *testing.T) {
 	p, r := newTestProvider(t)
+	lock := watchLock(p)
 	r.scriptProvision(testVolume, testSize)
 	// Provision leaves the resource up, so the waiting Attach converges.
 	r.scriptStatus(secondaryStatus(testVolume, 0))
@@ -2581,8 +2580,8 @@ func TestProvisionDoesNotPublishUntilComplete(t *testing.T) {
 			}()
 			// It must not get past the lock while this hook — and so the
 			// provision — is still running.
-			if firedWithin(attachDone, lockedOutWindow) {
-				t.Errorf("Attach completed with %v while the provision still held the lock", attachErr)
+			if why := lock.keptOut(attachDone, "Attach completed while the provision was still running"); why != "" {
+				t.Error(why)
 			}
 		})
 
@@ -3606,6 +3605,7 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 		t.Fatalf("loadMeta: %v", err)
 	}
 	r.reset()
+	lock := watchLock(p)
 
 	const dev = "/dev/drbd0"
 	var once sync.Once
@@ -3659,10 +3659,9 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	}()
 
 	// Nothing may recycle the minor while the mount is parked on it.
-	if firedWithin(removed, lockedOutWindow) {
+	if why := lock.keptOut(removed, "vol1 was torn down while a mount sat between its lookup and its probe"); why != "" {
 		close(release)
-		t.Fatalf("vol1 was torn down while a mount sat between its lookup and its probe:\n  %s",
-			strings.Join(r.commands(), "\n  "))
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -3703,6 +3702,7 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	p, r, m := newTestProviderWithMounter(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	const dev = "/dev/drbd0"
 	var once sync.Once
@@ -3732,10 +3732,9 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	deleted := make(chan error, 1)
 	go func() { deleted <- p.Delete(context.Background(), testVolume) }()
 
-	if firedWithin(removed, lockedOutWindow) {
+	if why := lock.keptOut(removed, "vol1 was removed while an unmount was still resolving its target"); why != "" {
 		close(release)
-		t.Fatalf("vol1 was removed while an unmount was still resolving its target:\n  %s",
-			strings.Join(r.commands(), "\n  "))
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)

@@ -606,6 +606,11 @@ var drbdControlCauses = map[unix.Errno]Cause{
 	unix.EPROTONOSUPPORT: CauseKernelUnsupported,
 }
 
+// isSocketUnsupported reports whether the socket itself was refused, by the kernel or by a policy, before any lookup.
+func isSocketUnsupported(err error) bool {
+	return errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)
+}
+
 // classifyDRBDControl turns the family lookup's answer into a typed finding, or
 // nil when the control interface is present.
 func classifyDRBDControl(err error) *CapabilityError {
