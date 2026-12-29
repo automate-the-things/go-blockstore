@@ -128,6 +128,30 @@ func TestRunReportsAFailedScan(t *testing.T) {
 	}
 }
 
+// TestRunShowsTheFindingsBesideAScanError: a file that cannot be read hides no finding
+// of the files before it, and the run still counts as one that could not scan.
+func TestRunShowsTheFindingsBesideAScanError(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{"go.mod": "module example.org/tree\n", "a.sh": "cmd || true\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "nothing-is-here"), filepath.Join(dir, "b.sh")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	var out, errOut strings.Builder
+	if code := run(&out, &errOut, dir, []guards.Scanner{guards.FailOpenShell()}); code != exitCannotScan {
+		t.Errorf("run = %d, want %d\n%s", code, exitCannotScan, out.String())
+	}
+	for _, want := range []string{"FAIL", "b.sh", "a.sh:1: "} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the output does not have %q: %q", want, out.String())
+		}
+	}
+}
+
 // TestExitStatusesAreDistinct pins the three apart. They are separate constants
 // precisely so a caller can tell "the tree is dirty" from "the scan did not
 // happen", and two of them colliding would silently remove that distinction.

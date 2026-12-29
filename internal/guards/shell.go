@@ -70,7 +70,8 @@ func FailOpenShell() Scanner {
 	}
 }
 
-// scanShellForFailOpen reads one file and reports unexplained exit-swallows.
+// scanShellForFailOpen reads one file and reports unexplained exit-swallows, also those
+// before a line that cannot be read.
 func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 	var findings []Finding
 	reader := shellReader{rel: rel}
@@ -86,10 +87,7 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 				"comment on this line or the one above.",
 		})
 	})
-	if err != nil {
-		return nil, err
-	}
-	return findings, nil
+	return findings, err
 }
 
 // shellReader follows the shell text of one file from line to line. It is no
