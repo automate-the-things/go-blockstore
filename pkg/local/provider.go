@@ -1452,7 +1452,10 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 	if err != nil {
 		return err
 	}
-	if fsType == "" {
+	// For any other type no tool runs, so where it is mounted must not fail the resize.
+	switch fsType {
+	case "ext2", "ext3", "ext4", "xfs":
+	default:
 		return nil
 	}
 
