@@ -76,8 +76,8 @@ var skipReceivers = map[string]struct{}{
 // By its declared type, whatever its name: a parameter, a variable or a struct
 // field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
 // a package are resolved together, in every combination their build tags allow.
-// Other packages are not read. A receiver that no build settles is reported as
-// unknown, because a helper package can hand out a testing handle.
+// Other packages are not read. A receiver that one build leaves open is reported
+// as unknown, because a helper package can hand out a testing handle.
 func SkipGuards() Scanner {
 	return Scanner{
 		Name: "no-runtime-skip",
@@ -100,7 +100,8 @@ type skipCall struct {
 	selector *ast.SelectorExpr
 	// isTesting: it is the testing package's in at least one build.
 	// isSettled: at least one build tells whose it is.
-	isTesting, isSettled bool
+	// isOpen: at least one build that can compile does not tell.
+	isTesting, isSettled, isOpen bool
 }
 
 // scanTreeForSkips parses each file of the tree once and reports every runtime
@@ -192,27 +193,44 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 			builds = append(builds, []*skipFile{file})
 		}
 	}
-	for _, build := range builds {
-		uses, err := resolveUses(fset, build)
+	declared := map[token.Pos]bool{} // the names that some build declares
+	undefined, open := make([][]token.Pos, len(builds)), make([][]*skipCall, len(builds))
+	for i, build := range builds {
+		uses, missing, err := resolveUses(fset, build)
 		if err != nil {
 			return errors.Join(buildsErr, err)
+		}
+		undefined[i] = missing
+		for name := range uses {
+			declared[name.Pos()] = true
 		}
 		for _, file := range build {
 			for _, call := range file.calls {
 				isTesting, isSettled := isTestingCall(call.selector, uses)
 				call.isTesting = call.isTesting || isTesting
 				call.isSettled = call.isSettled || isSettled
+				if !isSettled {
+					open[i] = append(open[i], call)
+				}
+			}
+		}
+	}
+	for i, calls := range open {
+		// A build that lacks a name which another build declares does not compile, so nothing runs in it.
+		if !slices.ContainsFunc(undefined[i], func(name token.Pos) bool { return declared[name] }) {
+			for _, call := range calls {
+				call.isOpen = true
 			}
 		}
 	}
 	return buildsErr
 }
 
-// findings reports the calls that are a skip and those that no build settles.
+// findings reports the calls that are a skip and those that a build leaves open.
 func (f *skipFile) findings(fset *token.FileSet) []Finding {
 	var findings []Finding
 	for _, call := range f.calls {
-		if call.isSettled && !call.isTesting {
+		if !call.isTesting && call.isSettled && !call.isOpen {
 			continue
 		}
 		name := types.ExprString(call.selector)
@@ -220,7 +238,7 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 			"Fix the environment, or gate the test behind a declared build tag whose tier actually provides " +
 			"what it needs (conventions/testing-guidelines.md §No Skip Guards)."
 		switch {
-		case !call.isSettled:
+		case !call.isTesting:
 			message = name + ": the scanner cannot tell what the receiver is, and a testing handle would make this " +
 				"test report SUCCESS without having run. Give the value a type declared in this package, or rename " +
 				"the method (conventions/testing-guidelines.md §No Skip Guards)."
@@ -269,11 +287,12 @@ func isInterfaceMethod(object types.Object) bool {
 
 // resolveUses maps the identifiers of one build of a package to what they refer
 // to, as far as its files and the testing package settle it. Everything else
-// has no entry: type errors are expected, since no other import is read.
-func resolveUses(fset *token.FileSet, files []*skipFile) (map[*ast.Ident]types.Object, error) {
+// has no entry: type errors are expected, since no other import is read. undefined
+// has the places of the names that the build does not declare.
+func resolveUses(fset *token.FileSet, files []*skipFile) (uses map[*ast.Ident]types.Object, undefined []token.Pos, err error) {
 	stub, err := testingStub()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	syntax := make([]*ast.File, len(files))
 	for i, file := range files {
@@ -283,13 +302,18 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (map[*ast.Ident]types.O
 	config := types.Config{
 		Importer:    testingImporter{stub},
 		FakeImportC: true,
-		Error:       func(error) {},
+		Error: func(err error) {
+			var typeError types.Error
+			if errors.As(err, &typeError) && strings.HasPrefix(typeError.Msg, "undefined: ") {
+				undefined = append(undefined, typeError.Pos)
+			}
+		},
 	}
 	var typeError types.Error
 	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
-		return nil, err
+		return nil, nil, err
 	}
-	return info.Uses, nil
+	return info.Uses, undefined, nil
 }
 
 // testingPath is the import path of the testing package, and scannedPath stands
