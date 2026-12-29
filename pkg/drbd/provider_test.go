@@ -4260,7 +4260,6 @@ func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
 	}
 }
 
-// noIDTable can report propagation and answers without a mount ID.
 // TestMountCountsAGrowOnlyOnTheMountItMade: another mount of the same device takes the target
 // after this Mount identified its own, and nothing about it counts for this Mount.
 func TestMountCountsAGrowOnlyOnTheMountItMade(t *testing.T) {
@@ -4309,6 +4308,7 @@ func TestMountCountsAGrowOnlyOnTheMountItMade(t *testing.T) {
 	}
 }
 
+// noIDTable can report propagation and answers without a mount ID.
 type noIDTable struct{ *fakeRunner }
 
 func (n noIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
