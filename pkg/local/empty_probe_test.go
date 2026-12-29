@@ -259,7 +259,7 @@ var statusSteps = map[string]struct {
 	"mounts": {
 		script: func(r *fakeRunner) {
 			r.withBlkid(map[string]string{dataDevice: fsTypeLUKS}).withOpenMappings("bs-vg0_data").
-				failMountTable(&mountinfo.DeviceError{Path: dataMapping, Err: os.ErrNotExist})
+				failMountTableAfter(1, &mountinfo.DeviceError{Path: dataMapping, Err: os.ErrNotExist})
 		},
 		cause: func(err error) bool { return errors.Is(err, os.ErrNotExist) },
 	},
@@ -400,6 +400,118 @@ func TestSettledFSType(t *testing.T) {
 			}
 			if n := tc.runner.probesOf(dataDevice); n != tc.probes {
 				t.Errorf("%d probes, want %d", n, tc.probes)
+			}
+		})
+	}
+}
+
+// TestATypeOnAPathThatIsNoDeviceIsRefused: blkid reads a regular file as readily as a device, so an image at the
+// volume's path would be handed out as the volume, or cost the real one its header tag.
+func TestATypeOnAPathThatIsNoDeviceIsRefused(t *testing.T) {
+	ctx := context.Background()
+	calls := map[string]func(*Provider) (string, error){
+		"Attach": func(p *Provider) (string, error) {
+			info, err := p.Attach(ctx, "data", "node-a")
+			return info.DevicePath, err
+		},
+		"Detach": func(p *Provider) (string, error) { return "", p.Detach(ctx, "data", "node-a") },
+		"Resize": func(p *Provider) (string, error) { return "", p.Resize(ctx, "data", 2*gib) },
+	}
+	tables := map[string]error{
+		"own table":      &mountinfo.DeviceError{Path: dataDevice, Err: mountinfo.ErrNotBlockDevice},
+		"caller's table": &fs.PathError{Op: "stat", Path: dataDevice, Err: mountinfo.ErrNotBlockDevice},
+	}
+	for _, fsType := range []string{"ext4", fsTypeLUKS} {
+		for probe, silent := range map[string][]int{"first probe": nil, "second probe": {1}} {
+			for table, cause := range tables {
+				for method, call := range calls {
+					t.Run(strings.Join([]string{method, fsType, probe, table}, "/"), func(t *testing.T) {
+						runner := luksVolume(true).withOpenMappings("bs-vg0_data").
+							withBlkid(map[string]string{dataDevice: fsType, dataMapping: "ext4"}).
+							silenceProbes(dataDevice, silent...).
+							failMountTable(cause)
+
+						device, err := call(newTestProvider(t, runner, withKey))
+						var failed *LVMError
+						if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != dataDevice ||
+							!errors.Is(err, mountinfo.ErrNotBlockDevice) {
+							t.Errorf("%s = %v, want an LVMError for %s with ErrNotBlockDevice", method, err, dataDevice)
+						}
+						if device != "" {
+							t.Errorf("%s returned the device %q", method, device)
+						}
+						assertTagKept(t, runner)
+						runner.mustNotRun(t, "lvextend")
+						assertNoLine(t, runner, "luks close bs-vg0_data")
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestATypeFoundByTheSecondProbeNeedsTheDeviceToo: the path can stop being a device between the two probes.
+func TestATypeFoundByTheSecondProbeNeedsTheDeviceToo(t *testing.T) {
+	runner := luksVolume(true, 1).
+		failMountTableAfter(1, &mountinfo.DeviceError{Path: dataDevice, Err: mountinfo.ErrNotBlockDevice})
+
+	fsType, err := newTestProvider(t, runner).settledFSType(context.Background(), dataDevice)
+	if fsType != "" || !errors.Is(err, mountinfo.ErrNotBlockDevice) {
+		t.Errorf("settledFSType = %q, %v, want no type and ErrNotBlockDevice", fsType, err)
+	}
+}
+
+// TestATypeCountsWhenTheMountTableCannotBeRead: such a table says nothing about the device, which blkid has read.
+func TestATypeCountsWhenTheMountTableCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	for table, cause := range map[string]error{
+		"unreadable": &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission},
+		"no lookup":  errNoLookup,
+	} {
+		for fsType, want := range map[string]string{"ext4": dataDevice, fsTypeLUKS: dataMapping} {
+			t.Run(table+"/"+fsType, func(t *testing.T) {
+				var tags []string
+				if fsType == fsTypeLUKS {
+					tags = []string{encryptedTagFor(luksHeaderBytes)}
+				}
+				runner := luksVolume(true).
+					withLVs(lvFixture{Name: "data", SizeBytes: gib + luksHeaderBytes, Active: true, Tags: tags}).
+					withBlkid(map[string]string{dataDevice: fsType, dataMapping: "ext4"}).
+					failMountTable(cause)
+				p := newTestProvider(t, runner, withKey)
+
+				info, err := p.Attach(ctx, "data", "node-a")
+				if err != nil || info.DevicePath != want {
+					t.Errorf("Attach = %q, %v, want %q", info.DevicePath, err, want)
+				}
+				if err := p.Detach(ctx, "data", "node-a"); err != nil {
+					t.Errorf("Detach: %v", err)
+				}
+				assertTagKept(t, runner)
+				if n := runner.probesOf(dataDevice); n != 2 {
+					t.Errorf("%d probes, want one for each call", n)
+				}
+			})
+		}
+	}
+}
+
+// TestATypeDoesNotCountWhenTheContextEnded: the lookup ended before it looked at the device.
+func TestATypeDoesNotCountWhenTheContextEnded(t *testing.T) {
+	for _, fsType := range []string{"ext4", fsTypeLUKS} {
+		t.Run(fsType, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runner := luksVolume(true).on("blkid", func([]string, []byte) ([]byte, error) {
+				cancel()
+				return []byte("TYPE=" + fsType + "\n"), nil
+			})
+			p := newTestProvider(t, runner, withKey, func(o *Options) { o.MountTable = mountinfo.System{} })
+
+			got, err := p.settledFSType(ctx, dataDevice)
+			var failed *LVMError
+			if got != "" || !errors.As(err, &failed) || failed.Ref != dataDevice || !errors.Is(err, context.Canceled) {
+				t.Errorf("settledFSType = %q, %v, want an LVMError for %s with context.Canceled", got, err, dataDevice)
 			}
 		})
 	}
