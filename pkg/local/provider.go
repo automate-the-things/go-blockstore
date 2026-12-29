@@ -117,8 +117,9 @@ type Mounter = mount.Mounter
 // have the right things mounted.
 //
 // A table reports a missing device with an *fs.PathError that wraps fs.ErrNotExist
-// and whose Path is the device path it was given, as os.Stat returns it. Any other
-// error means that the table could not be read.
+// and whose Path is the device path it was given, as os.Stat returns it. One with that
+// Path and another cause means that the path is no usable device. Any other error means
+// that the table could not be read.
 type MountTable = mountinfo.Table
 
 // MountPropagationReader is the optional half of the mount-table seam: the
