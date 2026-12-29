@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-enclave"
@@ -305,6 +306,35 @@ var unseenDevices = map[string]unseenDevice{
 		},
 		cause: os.ErrPermission,
 	},
+}
+
+// mountedDevices script a device blkid says nothing about, which at least one lookup of the mount table reports as mounted.
+var mountedDevices = map[string]func(r *fakeRunner, dev string){
+	"mounted at both lookups": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.scriptMount(dev, "/mnt/elsewhere")
+	},
+	"mounted only at the first lookup": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.scriptMount(dev, "/mnt/elsewhere")
+		r.onMountTable(func() { r.scriptMount(dev, "") })
+	},
+	"mounted only at the second lookup": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.onMountTable(func() { r.scriptMount(dev, "/mnt/elsewhere") })
+	},
+}
+
+// assertMountedRefusal requires the refusal to format a mounted device, naming it.
+func assertMountedRefusal(t *testing.T, err error, dev string) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Device != dev || !errors.Is(err, ErrDeviceMounted) {
+		t.Fatalf("err = %v, want a DeviceError for %s with ErrDeviceMounted", err, dev)
+	}
+	if !strings.Contains(err.Error(), dev) {
+		t.Errorf("err = %v, want it to name %s", err, dev)
+	}
 }
 
 // assertUnseen requires the refusal of a device the mount table did not identify.
