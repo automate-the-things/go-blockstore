@@ -610,6 +610,108 @@ func TestATableWithoutIDsFailsAMountThatRequiresPropagation(t *testing.T) {
 	}
 }
 
+// lostIDTable gives no mount ID at the reads whose number, from 1, is in lost.
+type lostIDTable struct {
+	scriptedReadsTable
+	lost map[int]bool
+}
+
+func (l *lostIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	id, propagates, spelling, err := l.scriptedReadsTable.PropagationOf(ctx, device, target)
+	if l.lost[l.reads] {
+		id = mountguard.UnknownID
+	}
+	return id, propagates, spelling, err
+}
+
+// TestAPassedCheckWithoutAnIDIsRefusedWhenTheMountHadOne: the mount was identified, but the check
+// that passed gives no ID to compare with it, so it may have passed for another mount.
+func TestAPassedCheckWithoutAnIDIsRefusedWhenTheMountHadOne(t *testing.T) {
+	const device = "/dev/vg0/data"
+	outcomes := []error{mountguard.ErrMountUnidentified, mountguard.ErrTargetTakenOver}
+	for name, tc := range map[string]struct {
+		lost        map[int]bool
+		restackedAt int
+		unchecked   bool
+		noKeyFile   bool
+		accepted    bool
+		left        error // nil: the rollback removed the mount
+	}{
+		"the ID is there again at the rollback": {
+			lost: map[int]bool{2: true},
+		},
+		"the ID is missing at the rollback too": {
+			lost: map[int]bool{2: true, 3: true},
+			left: mountguard.ErrMountUnidentified,
+		},
+		"another mount of the device is there at the rollback": {
+			lost: map[int]bool{2: true}, restackedAt: 3,
+			left: mountguard.ErrTargetTakenOver,
+		},
+		"propagation is not required": {
+			lost: map[int]bool{2: true}, unchecked: true, accepted: true,
+		},
+		// The only read is the check itself, so there is no other ID to compare with.
+		"there is no key file": {
+			lost: map[int]bool{1: true}, noKeyFile: true, accepted: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+			p, runner := mountable(t, func(o *Options) {
+				if !tc.unchecked {
+					requireShared(o)
+				}
+				if !tc.noKeyFile {
+					o.KeyProvider = FileKeyProvider(keyFile)
+					o.luksKeyFile = keyFile
+				}
+			})
+			p.mountTable = &lostIDTable{lost: tc.lost, scriptedReadsTable: scriptedReadsTable{
+				fakeRunner: runner,
+				before: func(read int) error {
+					if read == tc.restackedAt {
+						runner.restack(device, target)
+					}
+					return nil
+				},
+			}}
+			runner.OnMount(func() {
+				runner.withMounts(map[string][]string{device: {target}}).withPropagation(target, "shared:7")
+			})
+
+			err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+			got := runner.unmountCalls()
+			if tc.accepted {
+				if err != nil || len(got) != 0 {
+					t.Fatalf("Mount = %v with unmounts %v, want nil and the mount left standing", err, got)
+				}
+				return
+			}
+
+			var finding *preflight.CapabilityError
+			if !errors.As(err, &finding) || finding.Capability != preflight.CapabilityMountPropagation ||
+				finding.Cause != preflight.CauseIndeterminate || !errors.Is(finding, mountguard.ErrNoMountID) {
+				t.Fatalf("Mount = %v, want an indeterminate propagation finding with ErrNoMountID", err)
+			}
+			if !strings.Contains(finding.Probe, device) || !strings.Contains(finding.Probe, target) {
+				t.Errorf("Probe = %q, want it to name the device and the target", finding.Probe)
+			}
+			for _, outcome := range outcomes {
+				if want := errors.Is(tc.left, outcome); errors.Is(err, outcome) != want {
+					t.Errorf("Mount = %v, reports %q: %v, want %v", err, outcome, !want, want)
+				}
+			}
+			if tc.left == nil && (len(got) != 1 || got[0] != target) {
+				t.Errorf("unmount calls = %v, want [%s]", got, target)
+			}
+			if tc.left != nil && len(got) != 0 {
+				t.Errorf("unmounted %v, which is not known to be the mount this call made", got)
+			}
+		})
+	}
+}
+
 // TestAMountFoundAbsentRightAfterItWasMadeIsAFailure: the first ID read then has an answer, that the
 // mount is not what is at the target. A read that failed says nothing, and fails a Mount only when
 // propagation is required.
