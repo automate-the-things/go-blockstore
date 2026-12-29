@@ -26,6 +26,7 @@ import (
 	"github.com/jeremyhahn/go-enclave"
 
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
@@ -1582,6 +1583,88 @@ func TestResizeGrowsMountedXFS(t *testing.T) {
 		t.Fatalf("Resize: %v", err)
 	}
 	assertLine(t, runner, "xfs_growfs /mnt/data")
+}
+
+// plainMountTable hides the optional propagation half of the fake's mount table.
+type plainMountTable struct{ MountTable }
+
+// TestResizeCountsAnXFSGrowOnlyOnTheSameMount: xfs_growfs opens the path by
+// itself, so a mount that landed there meanwhile may be what it grew.
+func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
+	const device, target = "/dev/vg0/data", "/mnt/data"
+	unreadable := errors.New("the mount table went away")
+	covered := func(r *fakeRunner) { r.overMount(target, "/dev/other") }
+
+	for name, tc := range map[string]struct {
+		during func(r *fakeRunner)
+		plain  bool  // the mount table cannot report an ID
+		cause  error // what the error wraps; nil when the grow counts
+	}{
+		"nothing changes":              {during: func(*fakeRunner) {}},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true},
+		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountinfo.ErrNotVisibleThere},
+		"another mount of the volume": {
+			during: func(r *fakeRunner) { r.restack(device, target) }, cause: mountguard.ErrMountReplaced,
+		},
+		"the table cannot be read": {
+			during: func(r *fakeRunner) { r.failMountTable(unreadable) }, cause: unreadable,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{device: "xfs"}).
+				withMounts(map[string][]string{device: {target}})
+			runner.on("xfs_growfs", func([]string, []byte) ([]byte, error) {
+				tc.during(runner)
+				return nil, nil
+			})
+			p := newTestProvider(t, runner, func(o *Options) {
+				if tc.plain {
+					o.MountTable = plainMountTable{runner}
+				}
+			})
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			assertLine(t, runner, "xfs_growfs "+target)
+			if tc.cause == nil {
+				if err != nil {
+					t.Fatalf("Resize = %v, want the grow to count", err)
+				}
+				return
+			}
+			var refused *VolumeError
+			if !errors.As(err, &refused) || refused.Op != opGrowFS {
+				t.Fatalf("Resize = %v, want a *VolumeError of the grow", err)
+			}
+			if !errors.Is(err, tc.cause) {
+				t.Errorf("Resize = %v, want it to wrap %v", err, tc.cause)
+			}
+			if !strings.Contains(err.Error(), "may have reached another filesystem") {
+				t.Errorf("Resize = %v, want it to say what the tool may have grown", err)
+			}
+		})
+	}
+}
+
+// TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
+// is nothing to compare with after it, so the tool does not run.
+func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": "xfs"}).
+		withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
+	p := newTestProvider(t, runner)
+	unreadable := errors.New("the mount table went away")
+	p.mountTable = &onceUnreadableTable{fakeRunner: runner, err: unreadable}
+
+	err := p.Resize(context.Background(), "data", 2*gib)
+	var refused *VolumeError
+	if !errors.As(err, &refused) || !errors.Is(err, unreadable) {
+		t.Fatalf("Resize = %v, want a *VolumeError wrapping the failed read", err)
+	}
+	runner.mustNotRun(t, "xfs_growfs")
 }
 
 // TestResizeLeavesUnmountedXFSAlone records the documented limitation: XFS has

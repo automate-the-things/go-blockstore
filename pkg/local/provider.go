@@ -1433,11 +1433,32 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 		if path == "" {
 			return nil
 		}
+		// xfs_growfs opens the path itself, so the grow counts only if the same mount
+		// is there before and after. A mount that lands and leaves again while the tool
+		// runs goes unseen.
+		guard := p.mountGuard()
+		id, err := guard.MountID(ctx, device, path)
+		if err != nil {
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "the xfs filesystem at " + path + " was not grown, because its mount could not be identified",
+				Err:    err,
+			}
+		}
 		if _, err := p.runner.Run(ctx, nil, "xfs_growfs", path); err != nil {
 			return &VolumeError{
 				Op:     opGrowFS,
 				ID:     volID,
 				Reason: "growing xfs filesystem at " + path,
+				Err:    err,
+			}
+		}
+		if err := guard.CheckMountID(ctx, device, path, id); err != nil {
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "the grow at " + path + " does not count as done, because xfs_growfs may have reached another filesystem",
 				Err:    err,
 			}
 		}
