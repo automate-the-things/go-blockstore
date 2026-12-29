@@ -65,13 +65,14 @@ var ErrTargetTakenOver = errors.New(
 	"the refused mount was left in place: the mount visible at the target is no longer the one this call made, and unmounting the path would detach that one instead")
 
 // ErrMountUnidentified reports a rollback that did not happen because the
-// identity of the refused mount was never read. pkg/drbd also reports it for a
-// deferred grow it did not try, because it could not have rolled it back.
+// refused mount could not be identified: its ID was never read, or the table gave
+// none for the mount at the target when the rollback looked. pkg/drbd also reports
+// it for a deferred grow it did not try, because it could not have rolled it back.
 //
 // Nothing read later can supply it: a mount that took the place of the refused
 // one looks the same. The mount may still be there, so an operator has to look.
 var ErrMountUnidentified = errors.New(
-	"nothing was unmounted, because the identity of the refused mount is unknown: the filesystem may still be mounted at the target; check what is mounted there and unmount it by hand")
+	"nothing was unmounted, because the refused mount could not be identified: the filesystem may still be mounted at the target; check what is mounted there and unmount it by hand")
 
 // ErrMountReplaced reports that the mount at the target is not the one that was
 // there before: another mount of the same device has taken its place.
@@ -279,7 +280,8 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 //
 // With UnknownID there is nothing to compare, so it unmounts nothing and reports
 // ErrMountUnidentified. An identity read here would be that of whatever mount is
-// at the path by now, which can be another mount of the same device.
+// at the path by now, which can be another mount of the same device. The same
+// holds when the table gives no ID here: that does not show a takeover.
 //
 // The guard's finding is what the caller gets back either way. A failure to
 // unwind — the check, the unmount, or a target that is no longer ours — is
@@ -303,6 +305,9 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 	current, _, _, err := reader.PropagationOf(ctx, device, target)
 	if err != nil {
 		return errors.Join(finding, err)
+	}
+	if current == UnknownID {
+		return errors.Join(finding, ErrMountUnidentified)
 	}
 	if current != id {
 		return errors.Join(finding, ErrTargetTakenOver)
