@@ -802,7 +802,7 @@ func (p *Provider) inspectSource(ctx context.Context, destVolID, snapID string, 
 		err = errors.Join(err, p.restoreOriginActivation(ctx, origin.Name, originWasActive))
 	}()
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(snapID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(snapID))
 	if probeErr != nil {
 		return 0, probeErr
 	}
