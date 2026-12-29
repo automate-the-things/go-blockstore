@@ -458,7 +458,7 @@ func (r *pageReader) read(line string) pageLine {
 		return pageLine{text: line}
 	case r.fence == "":
 		return pageLine{text: line}
-	case mark != nil && mark[2] == "" && strings.HasPrefix(mark[3], r.fence) && strings.TrimSpace(mark[4]) == "":
+	case len(mark) > 4 && mark[2] == "" && strings.HasPrefix(mark[3], r.fence) && strings.TrimSpace(mark[4]) == "":
 		r.fence = ""
 		return pageLine{text: line}
 	}
