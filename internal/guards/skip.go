@@ -70,15 +70,14 @@ var skipMethods = map[string]struct{}{
 // a package are resolved together, in every combination their build tags allow.
 // Other packages are not read. A method of an interface counts when a testing handle
 // has every method of that interface with the same signature: *testing.T, *testing.B,
-// *testing.F, or a named type of the package that embeds one of them or testing.TB. A
-// receiver that one build leaves open is reported as unknown, because a helper package
-// can hand out a testing handle. So is one whose signatures cannot be compared, as with
-// a type of another package or a type parameter.
+// *testing.F, or a type of the package, with or without a name, that embeds one of them
+// or testing.TB. A receiver that one build leaves open is reported as unknown, because a
+// helper package can hand out a testing handle. So is one whose signatures cannot be
+// compared, as with a type of another package or a type parameter.
 //
 // Some types with a testing handle inside stay unseen when the interface names a method
-// that no bare handle has: a type of another package, a type without a name, and one
-// that has the handle in an interface which the package declares with its own Skip,
-// Skipf or SkipNow.
+// that no bare handle has: a type of another package, and one that has the handle in an
+// interface which the package declares with its own Skip, Skipf or SkipNow.
 //
 // # Why a skip counts where it is not called
 //
@@ -339,21 +338,39 @@ func isTestingMethod(selection *types.Selection, handles []types.Type) (isTestin
 }
 
 // testingHandles returns pointers to T, B and F and to every type of one build that has
-// a skip method from the testing package.
-func testingHandles(stub *types.Package, info *types.Info) []types.Type {
+// a skip method from the testing package, with a name or as a struct without one.
+func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) []types.Type {
 	var handles []types.Type
 	for _, name := range []string{"T", "B", "F"} {
 		handles = append(handles, types.NewPointer(stub.Scope().Lookup(name).Type()))
 	}
-	for _, object := range info.Defs {
-		declared, ok := object.(*types.TypeName)
-		if !ok || types.IsInterface(declared.Type()) { // a type parameter counts as one
-			continue
-		}
-		handle := types.NewPointer(declared.Type())
+	add := func(of types.Type) {
+		handle := types.NewPointer(of)
 		if skipsWith(handle, "Skip") || skipsWith(handle, "Skipf") || skipsWith(handle, "SkipNow") {
 			handles = append(handles, handle)
 		}
+	}
+	for _, object := range info.Defs {
+		declared, ok := object.(*types.TypeName)
+		if ok && !types.IsInterface(declared.Type()) { // a type parameter counts as one
+			add(declared.Type())
+		}
+	}
+	// The struct of a type declaration is left out: its name stands for it, and can have
+	// a skip method of its own.
+	named := map[ast.Expr]bool{}
+	for _, file := range syntax {
+		ast.Inspect(file, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.TypeSpec: // visited before the type it declares
+				named[ast.Unparen(node.Type)] = true
+			case *ast.StructType:
+				if of := info.TypeOf(node); of != nil && !named[node] {
+					add(of)
+				}
+			}
+			return true
+		})
 	}
 	return handles
 }
@@ -478,6 +495,7 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (info *types.Info, hand
 		syntax[i] = file.syntax
 	}
 	info = &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
 		Defs:       map[*ast.Ident]types.Object{},
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
@@ -496,7 +514,7 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (info *types.Info, hand
 	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
 		return nil, nil, nil, err
 	}
-	return info, testingHandles(stub, info), undefined, nil
+	return info, testingHandles(stub, info, syntax), undefined, nil
 }
 
 // testingPath is the import path of the testing package, and scannedPath stands

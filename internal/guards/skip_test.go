@@ -363,6 +363,7 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 		read    = "package p\n\nimport \"testing\"\n\n"
 		unread  = "package p\n\nimport (\n\t\"testing\"\n\n\t\"example.com/other\"\n)\n\nvar _ other.T\n\n"
 		volume  = "\n\nfunc (suite) VolumeID() string { return \"\" }\n"
+		volumes = read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\n"
 		plain   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
 		tokens  = "package p\n\nimport \"example.com/other\"\n\ntype elsewhere interface {\n\tSkipNow()\n\tToken() other.Token\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
 	)
@@ -401,9 +402,16 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 			read + "type suite struct{ *testing.T }" + volume, unknown,
 		},
 
+		"a type without a name":               {plain, volumes + "var suite = struct {\n\t*testing.T\n\tvolume\n}{}\n", isSkip},
+		"one in a function":                   {plain, volumes + "func make(t *testing.T) any {\n\treturn struct {\n\t\t*testing.T\n\t\tvolume\n\t}{T: t}\n}\n", isSkip},
+		"one of a parameter":                  {plain, volumes + "func with(suite struct {\n\t*testing.T\n\tvolume\n}) {\n}\n", isSkip},
+		"one of a field":                      {plain, volumes + "type outer struct {\n\tsuite struct {\n\t\t*testing.T\n\t\tvolume\n\t}\n}\n", isSkip},
+		"one without a method":                {plain, volumes + "var suite = struct{ *testing.T }{}\n", ""},
+		"a named one with its own SkipNow":    {plain, volumes + "type suite struct {\n\t*testing.T\n\tvolume\n}\n\nfunc (suite) SkipNow() {}\n", ""},
+		"the same with parentheses around it": {plain, volumes + "type suite (struct {\n\t*testing.T\n\tvolume\n})\n\nfunc (suite) SkipNow() {}\n", ""},
+
 		// The limits that the comment of SkipGuards states.
 		"a type of another package":  {plain, unread + "type suite struct{ *other.Suite }" + volume, ""},
-		"a type without a name":      {plain, read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nvar suite = struct {\n\t*testing.T\n\tvolume\n}{}\n", ""},
 		"an own interface inside it": {plain, read + "type base interface{ SkipNow() }\n\nvar _ base = (*testing.T)(nil)\n\ntype suite struct{ base }" + volume, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
