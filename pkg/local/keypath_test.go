@@ -16,6 +16,8 @@ package local
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -375,6 +377,83 @@ func TestAMissingDeviceHasNoMountsToCheck(t *testing.T) {
 
 	if err := p.checkKeyFileOutsideOurVolumes(context.Background(), []lvInfo{{Name: "data"}}); err != nil {
 		t.Errorf("checkKeyFileOutsideOurVolumes = %v, want a missing device skipped", err)
+	}
+}
+
+// outsideTable is a MountTable as a caller outside this module can write it: no volume is mounted, and no
+// mapping is open, which lookup reports for the device it is given.
+type outsideTable struct {
+	lookup func(device string) error
+}
+
+func (o outsideTable) MountPointsFor(_ context.Context, device string) ([]string, error) {
+	if strings.HasPrefix(device, "/dev/mapper/") {
+		return nil, o.lookup(device)
+	}
+	return nil, nil
+}
+
+func (o outsideTable) VisibleMountPointsFor(ctx context.Context, device string) ([]string, error) {
+	return o.MountPointsFor(ctx, device)
+}
+
+// TestATableFromOutsideReportsAMissingDevice: a path error that names the device is an answer; any other
+// missing file leaves open where the volumes are mounted.
+func TestATableFromOutsideReportsAMissingDevice(t *testing.T) {
+	missing := func(path string) error {
+		return &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+	}
+	for name, tc := range map[string]struct {
+		lookup  func(device string) error
+		refuses bool
+	}{
+		"a path error of the device": {lookup: missing},
+		"the same, wrapped once more": {
+			lookup: func(device string) error { return fmt.Errorf("looking up mounts: %w", missing(device)) },
+		},
+		"a path error of the mount table": {
+			lookup: func(string) error { return missing("/proc/self/mountinfo") }, refuses: true,
+		},
+		"a bare os.ErrNotExist": {
+			lookup: func(string) error { return os.ErrNotExist }, refuses: true,
+		},
+	} {
+		for method, fsType := range map[string]string{"Attach": fsTypeLUKS, "Mount": "ext4"} {
+			t.Run(method+"/"+name, func(t *testing.T) {
+				keyFile := filepath.Join(t.TempDir(), "volume.key")
+				if err := os.WriteFile(keyFile, []byte("passphrase"), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				runner := newFakeRunner().
+					withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+					withBlkid(map[string]string{"/dev/vg0/data": fsType})
+				p := newTestProvider(t, runner, func(o *Options) {
+					o.KeyProvider = FileKeyProvider(keyFile)
+					o.luksKeyFile = keyFile
+					o.MountTable = outsideTable{tc.lookup}
+				})
+
+				var err error
+				if method == "Attach" {
+					_, err = p.Attach(context.Background(), "data", "node-a")
+				} else {
+					err = p.Mount(context.Background(), "data", t.TempDir(), common.MountOptions{})
+				}
+				if !tc.refuses {
+					if err != nil {
+						t.Errorf("%s = %v, want nil", method, err)
+					}
+					return
+				}
+				if !errors.Is(err, ErrKeyFileUnresolvable) || !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s = %v, want ErrKeyFileUnresolvable with the cause", method, err)
+				}
+				if got := runner.mountCalls(); len(got) != 0 {
+					t.Errorf("mounted %v without having looked where the volumes are mounted", got)
+				}
+				assertNoLine(t, runner, "luks open /dev/vg0/data bs-vg0_data")
+			})
+		}
 	}
 }
 
