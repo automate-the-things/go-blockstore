@@ -68,10 +68,13 @@ var skipMethods = map[string]struct{}{
 // By its declared type, whatever its name: a parameter, a variable or a struct
 // field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
 // a package are resolved together, in every combination their build tags allow.
-// Other packages are not read. A method of an interface counts when a testing
-// handle has it with the same signature. A receiver that one build leaves open
-// is reported as unknown, because a helper package can hand out a testing
-// handle.
+// Other packages are not read. A method of an interface counts when *testing.T,
+// *testing.B or *testing.F has every method of that interface with the same
+// signature. A receiver that one build leaves open is reported as unknown, because
+// a helper package can hand out a testing handle.
+//
+// One limit stays: a type that embeds a testing handle and adds methods, used through
+// an interface that names one of the added methods, is not seen.
 //
 // # Why a skip counts where it is not called
 //
@@ -220,17 +223,17 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 	declared := map[token.Pos]bool{} // the names that some build declares
 	undefined, open := make([][]token.Pos, len(builds)), make([][]*skipReference, len(builds))
 	for i, build := range builds {
-		uses, missing, err := resolveUses(fset, build)
+		info, missing, err := resolveUses(fset, build)
 		if err != nil {
 			return errors.Join(buildsErr, err)
 		}
 		undefined[i] = missing
-		for name := range uses {
+		for name := range info.Uses {
 			declared[name.Pos()] = true
 		}
 		for _, file := range build {
 			for _, reference := range file.references {
-				isTesting, isSettled := isTestingReference(reference, uses)
+				isTesting, isSettled := isTestingReference(reference, info)
 				reference.isTesting = reference.isTesting || isTesting
 				reference.isSettled = reference.isSettled || isSettled
 				if !isSettled {
@@ -287,8 +290,8 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 
 // isTestingReference reports whether a reference with a watched name belongs to the
 // testing package, and whether this build settles that.
-func isTestingReference(reference *skipReference, uses map[*ast.Ident]types.Object) (isTesting, isSettled bool) {
-	object := uses[reference.name]
+func isTestingReference(reference *skipReference, info *types.Info) (isTesting, isSettled bool) {
+	object := info.Uses[reference.name]
 	selector, isSelector := reference.expression.(*ast.SelectorExpr)
 	switch {
 	case object != nil && object.Pkg() != nil && object.Pkg().Path() == testingPath:
@@ -299,49 +302,119 @@ func isTestingReference(reference *skipReference, uses map[*ast.Ident]types.Obje
 		// No testing handle has this method. Only the package has the function,
 		// and it is unresolved when the file does not import the package.
 		receiver, isIdent := selector.X.(*ast.Ident)
-		return isIdent && receiver.Name == testingPath && uses[receiver] == nil, true
-	case object == nil:
+		return isIdent && receiver.Name == testingPath && info.Uses[receiver] == nil, true
+	case info.Selections[selector] == nil:
 		return false, false
 	}
-	return isTestingMethod(object)
+	return isTestingMethod(info.Selections[selector])
 }
 
-// isTestingMethod reports whether an object is an interface method that a
-// testing handle has too, and whether this build settles that.
-func isTestingMethod(object types.Object) (isTesting, isSettled bool) {
-	function, ok := object.(*types.Func)
-	if !ok {
-		return false, true
-	}
-	signature := function.Signature()
-	if signature.Recv() == nil || !types.IsInterface(signature.Recv().Type()) {
+// isTestingMethod reports whether a selection is a method of an interface that a
+// testing handle satisfies, and whether this build settles that.
+func isTestingMethod(selection *types.Selection) (isTesting, isSettled bool) {
+	function, ok := selection.Obj().(*types.Func)
+	if !ok || !types.IsInterface(function.Signature().Recv().Type()) {
 		return false, true
 	}
 	stub, err := testingStub()
-	if err != nil {
+	receiver, ok := selectedInterface(selection)
+	if err != nil || !ok {
 		return false, false
 	}
-	method, _, _ := types.LookupFieldOrMethod(stub.Scope().Lookup("TB").Type(), false, stub, function.Name())
-	if types.Identical(signature, method.Type()) {
-		return true, true
-	}
-	for parameter := range signature.Params().Variables() {
-		of := types.Unalias(parameter.Type())
-		if slice, ok := of.(*types.Slice); ok {
-			of = types.Unalias(slice.Elem())
+	isSettled = true
+	for _, name := range []string{"T", "B", "F"} {
+		has, settled := hasMethods(types.NewPointer(stub.Scope().Lookup(name).Type()), receiver)
+		if has && !embedsUnread(receiver) {
+			return true, true
 		}
-		if of == types.Typ[types.Invalid] {
-			return false, false // the type is from a package that is not read
-		}
+		isSettled = isSettled && settled && !has
 	}
-	return false, true
+	return false, isSettled
 }
 
-// resolveUses maps the identifiers of one build of a package to what they refer
-// to, as far as its files and the testing package settle it. Everything else
+// selectedInterface returns the interface that a selected method is called through,
+// which can be a field that a struct embeds. The method itself only names the
+// interface that declares it, and another one can embed that.
+func selectedInterface(selection *types.Selection) (*types.Interface, bool) {
+	receiver, index := selection.Recv(), selection.Index()
+	for _, field := range index[:len(index)-1] {
+		if pointer, ok := receiver.Underlying().(*types.Pointer); ok {
+			receiver = pointer.Elem()
+		}
+		structure, ok := receiver.Underlying().(*types.Struct)
+		if !ok {
+			return nil, false
+		}
+		receiver = structure.Field(field).Type()
+	}
+	of, ok := receiver.Underlying().(*types.Interface)
+	return of, ok
+}
+
+// hasMethods reports whether a testing handle has every method of an interface, and
+// whether the signatures settle that. A name that the handle lacks does.
+func hasMethods(handle types.Type, of *types.Interface) (has, isSettled bool) {
+	isSettled = true
+	for method := range of.Methods() {
+		object, _, _ := types.LookupFieldOrMethod(handle, false, method.Pkg(), method.Name())
+		switch {
+		case object == nil:
+			return false, true
+		case types.Identical(method.Type(), object.Type()):
+		case !namesUnread(method.Type()):
+			return false, true
+		default:
+			isSettled = false
+		}
+	}
+	return isSettled, isSettled
+}
+
+// namesUnread reports whether a type is, or is made of, one from a package that is
+// not read.
+func namesUnread(of types.Type) bool {
+	switch of := types.Unalias(of).(type) {
+	case *types.Signature:
+		for _, list := range []*types.Tuple{of.Params(), of.Results()} {
+			for variable := range list.Variables() {
+				if namesUnread(variable.Type()) {
+					return true
+				}
+			}
+		}
+		return false
+	case *types.Map:
+		return namesUnread(of.Key()) || namesUnread(of.Elem())
+	case interface{ Elem() types.Type }: // a pointer, a slice, an array or a channel
+		return namesUnread(of.Elem())
+	default:
+		return of == types.Typ[types.Invalid]
+	}
+}
+
+// embedsUnread reports whether an interface embeds one from a package that is not
+// read, whose methods are unknown.
+func embedsUnread(of *types.Interface) bool {
+	for embedded := range of.EmbeddedTypes() {
+		switch below := embedded.Underlying().(type) {
+		case *types.Basic:
+			if below == types.Typ[types.Invalid] {
+				return true
+			}
+		case *types.Interface:
+			if embedsUnread(below) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveUses maps the identifiers and selectors of one build of a package to what they
+// refer to, as far as its files and the testing package settle it. Everything else
 // has no entry: type errors are expected, since no other import is read. undefined
 // has the places of the names that the build does not declare.
-func resolveUses(fset *token.FileSet, files []*skipFile) (uses map[*ast.Ident]types.Object, undefined []token.Pos, err error) {
+func resolveUses(fset *token.FileSet, files []*skipFile) (info *types.Info, undefined []token.Pos, err error) {
 	stub, err := testingStub()
 	if err != nil {
 		return nil, nil, err
@@ -350,7 +423,7 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (uses map[*ast.Ident]ty
 	for i, file := range files {
 		syntax[i] = file.syntax
 	}
-	info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+	info = &types.Info{Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
 	config := types.Config{
 		Importer:    testingImporter{stub},
 		FakeImportC: true,
@@ -365,7 +438,7 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (uses map[*ast.Ident]ty
 	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
 		return nil, nil, err
 	}
-	return info.Uses, undefined, nil
+	return info, undefined, nil
 }
 
 // testingPath is the import path of the testing package, and scannedPath stands
@@ -377,17 +450,64 @@ const (
 
 // testingSource declares what the scanner has to know of the testing package,
 // so that a scan does not load the standard library.
+// A method has no body, and unread stands for a type from a package that is not
+// read: no type that the scanner resolves is identical to it.
 const testingSource = `package testing
+
+type unread struct{}
 
 type common struct{}
 
-func (*common) Skip(args ...any)                 {}
-func (*common) Skipf(format string, args ...any) {}
-func (*common) SkipNow()                         {}
+func (*common) ArtifactDir() string
+func (*common) Attr(key, value string)
+func (*common) Chdir(dir string)
+func (*common) Cleanup(f func())
+func (*common) Context() unread
+func (*common) Error(args ...any)
+func (*common) Errorf(format string, args ...any)
+func (*common) Fail()
+func (*common) FailNow()
+func (*common) Failed() bool
+func (*common) Fatal(args ...any)
+func (*common) Fatalf(format string, args ...any)
+func (*common) Helper()
+func (*common) Log(args ...any)
+func (*common) Logf(format string, args ...any)
+func (*common) Name() string
+func (*common) Output() unread
+func (*common) Setenv(key, value string)
+func (*common) Skip(args ...any)
+func (*common) SkipNow()
+func (*common) Skipf(format string, args ...any)
+func (*common) Skipped() bool
+func (*common) TempDir() string
 
 type T struct{ common }
+
+func (*T) Deadline() (deadline unread, ok bool)
+func (*T) Parallel()
+func (*T) Run(name string, f func(t *T)) bool
+
 type B struct{ common }
+
+func (*B) Elapsed() unread
+func (*B) Loop() bool
+func (*B) ReportAllocs()
+func (*B) ReportMetric(n float64, unit string)
+func (*B) ResetTimer()
+func (*B) Run(name string, f func(b *B)) bool
+func (*B) RunParallel(body func(*PB))
+func (*B) SetBytes(n int64)
+func (*B) SetParallelism(p int)
+func (*B) StartTimer()
+func (*B) StopTimer()
+
+type PB struct{}
+
 type F struct{ common }
+
+func (*F) Add(args ...any)
+func (*F) Fuzz(ff any)
 
 type TB interface {
 	Skip(args ...any)
@@ -395,7 +515,7 @@ type TB interface {
 	SkipNow()
 }
 
-func Short() bool { return false }
+func Short() bool
 `
 
 // testingStub type-checks testingSource once.
@@ -405,7 +525,8 @@ var testingStub = sync.OnceValues(func() (*types.Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	return new(types.Config).Check(testingPath, fset, []*ast.File{file}, nil)
+	config := types.Config{IgnoreFuncBodies: true}
+	return config.Check(testingPath, fset, []*ast.File{file}, nil)
 })
 
 // testingImporter provides the testing package and no other.
