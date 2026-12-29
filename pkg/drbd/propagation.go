@@ -76,6 +76,9 @@ const (
 // rather than being quietly waved through. It is separate from MountTable so
 // that a caller injecting its own table is not forced to implement a method for
 // a guard it never turns on.
+//
+// It also gives the ID that tells two mounts of one volume apart. Without it, a
+// mounted XFS filesystem is not grown.
 type MountPropagationReader = mountinfo.PropagationReader
 
 // mountGuard is this provider's policy over its mount table, built at each call site.

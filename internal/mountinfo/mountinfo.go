@@ -647,6 +647,9 @@ type Table interface {
 // answer — an optional interface that silently degraded would be the
 // guard-that-passes-when-it-cannot-check, which is the failure the guard exists
 // to remove.
+//
+// The guard is not the only user of the ID: without this half, a provider does
+// not grow a mounted XFS filesystem, because it could not tell which mount grew.
 type PropagationReader interface {
 	// PropagationOf reports the propagation of the mount that DEVICE has
 	// visible at mountPoint, and the kernel's identity for that mount instance.

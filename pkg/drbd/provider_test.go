@@ -4025,7 +4025,7 @@ func TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered(t *testing.T) {
 // xfsGrowCase is what happens to the volume's mount while xfs_growfs runs.
 type xfsGrowCase struct {
 	during func(r *fakeRunner)
-	plain  bool  // the mount table cannot report an ID
+	plain  bool  // the mount table cannot report an ID, so the tool does not run
 	cause  error // what the error wraps; nil when the grow counts
 }
 
@@ -4036,9 +4036,9 @@ func xfsGrowCases() map[string]xfsGrowCase {
 	covered := func(r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") }
 	return map[string]xfsGrowCase{
 		"nothing changes":              {during: func(*fakeRunner) {}},
-		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true, cause: mountguard.ErrNoMountID},
 		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
-		"another device covers, no ID": {during: covered, plain: true, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountguard.ErrNoMountID},
 		"another mount of the volume": {
 			during: func(r *fakeRunner) { r.restack(devicePath(0), testMountPoint) },
 			cause:  mountguard.ErrMountReplaced,
@@ -4109,15 +4109,23 @@ func TestMountCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 			if replaced && !errors.Is(err, mountguard.ErrTargetTakenOver) {
 				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
 			}
-			assertNoUnmount(t, m)
+			if !tc.plain {
+				assertNoUnmount(t, m)
+			}
 		})
 	}
 }
 
-// checkXFSGrow: the tool ran once, and the debt is cleared only by a grow that counts.
+// checkXFSGrow: the tool ran if the mount had an ID, and the debt is cleared only by a grow that counts.
 func checkXFSGrow(t *testing.T, p *Provider, r *fakeRunner, tc xfsGrowCase, err error) {
 	t.Helper()
-	r.assertRan(t, "xfs_growfs "+testMountPoint)
+	want := "may have reached another filesystem"
+	if tc.plain {
+		want = "could not be identified"
+		r.assertNotRan(t, "xfs_growfs")
+	} else {
+		r.assertRan(t, "xfs_growfs "+testMountPoint)
+	}
 	if tc.cause == nil {
 		if err != nil {
 			t.Fatalf("err = %v, want the grow to count", err)
@@ -4134,8 +4142,8 @@ func checkXFSGrow(t *testing.T, p *Provider, r *fakeRunner, tc xfsGrowCase, err 
 	if !errors.Is(err, tc.cause) {
 		t.Errorf("err = %v, want it to wrap %v", err, tc.cause)
 	}
-	if !strings.Contains(err.Error(), "may have reached another filesystem") {
-		t.Errorf("err = %v, want it to say what the tool may have grown", err)
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %v, want it to say %q", err, want)
 	}
 	if !growIsOwed(t, p) {
 		t.Error("the debt was cleared by a grow that may have reached another filesystem")
