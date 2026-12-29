@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -582,8 +584,13 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 		{"without, a failure in the next command", "a.sh", "# Without --privileged\nmount /dev/sdb /mnt || echo fails", false},
 		{"without, a failure behind the next line's sentence", "a.md", "Without --privileged the container\nis confined. A mount fails if the path is absent", false},
 
-		// The limit that needBehind states: only one more line is read.
-		{"needed, two lines on", "a.md", "Without --privileged the mount\nof a volume on any node of the cluster\nfails", false},
+		{"needed, two lines on", "a.md", "Without --privileged the mount\nof a volume on any node of the cluster\nfails", true},
+		{"needed, three lines on in a comment", "a.sh", "# Without --privileged the mount\n# of a volume\n# on any node of the cluster\n# fails", true},
+		{"without, a failure in a later sentence, lines on", "a.md", "Without --privileged the container\nis confined on every node\nof the cluster. A mount\nfails if the path is absent", false},
+		{"without, a failure behind a blank line with spaces", "a.md", "Without --privileged the container\nis confined\n  \nThe mount fails", false},
+		{"without, a failure behind an empty comment", "a.sh", "# Without --privileged the container\n# is confined\n#\n# The mount fails", false},
+		{"without, a failure in the item after a wrapped one", "a.md", "- Without --privileged the container\n  is confined\n- The mount fails", false},
+		{"without, a failure behind a code fence", "a.md", "Run the container\nwithout --privileged\n```\nmount /dev/sdb /mnt || echo it fails without it\n```", false},
 
 		{"warning, then a need", "a.md", "`--privileged` is not required for reads but is required for writes", true},
 		{"warning, then a need on the next line", "a.md", "`--privileged` is not required for reads\nbut is required for writes", true},
@@ -630,6 +637,13 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 
 		{"wrapped prose", "a.md", "no script that\noffers `--privileged` as a fix", false},
 		{"wrapped comment", "a.sh", "# Do not use\n# --privileged here", false},
+		{"prohibition two lines before", "a.md", "Do not\never, on any node,\nuse --privileged", false},
+		{"prohibition two lines before in a comment", "a.sh", "# Do not\n# ever, on any node,\n# use --privileged", false},
+		{"prohibition with an aside", "a.md", "Operators must not, under any circumstances, use --privileged", false},
+		{"condition with an aside", "a.md", "If they do not, on old nodes, use --privileged", true},
+		{"aside, then another instruction", "a.md", "Do not, on any node, use host networking, and pass --privileged", true},
+		{"prohibition that ended two lines before", "a.md", "Do not use host networking\non any node.\nRun it with --privileged", true},
+		{"warning, then a need two lines on", "a.md", "`--privileged` is not required\nfor reads of a volume\nbut is required for writes", true},
 
 		{"next item", "a.md", "- Do not use host networking\n- Run with --privileged", true},
 		{"next item, other marks", "a.md", "* Do not use host networking\n+ Run with --privileged", true},
@@ -646,6 +660,11 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 		{"prose after a heading in a comment", "a.sh", "# # Do not use host networking\n# Run with --privileged", true},
 		{"prose after a blank line", "a.md", "Do not use host networking\n\nRun with --privileged", true},
 		{"prose after a blank line in a comment", "a.sh", "# Do not use host networking\n#\n# Run with --privileged", true},
+		{"prose after a blank line with spaces", "a.md", "Do not use host networking\n  \nRun with --privileged", true},
+		{"prose after a rule", "a.md", "Do not use host networking\n---\nRun with --privileged", true},
+		{"prose after a rule in a comment", "a.sh", "# Do not use host networking\n# -----\n# Run with --privileged", true},
+		{"command in a code fence", "a.md", "Never use\n```\ndocker run --privileged busybox\n```", true},
+		{"prose after a tag", "a.md", "Do not use host networking\n</details>\nRun with --privileged", true},
 		{"wrapped item", "a.md", "- Do not use\n  --privileged here", false},
 		{"wrapped number", "a.md", "1. Do not use\n   --privileged here", false},
 		{"wrapped item in a comment", "a.sh", "# - Do not use\n#   --privileged here", false},
@@ -662,6 +681,120 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 			}
 			if got := len(result.Findings) > 0; got != tc.reported {
 				t.Errorf("reported = %v, want %v for %q", got, tc.reported, tc.text)
+			}
+			requireSameAnswerWrapped(t, tc.file, tc.text, tc.reported)
+		})
+	}
+}
+
+// startsBlock matches a wrapped line that no longer carries on the one before it: its
+// first word is the mark of a list item.
+var startsBlock = regexp.MustCompile(`\n(?:[-*+]|\d+[.)])(?:\s|$)`)
+
+// requireSameAnswerWrapped wraps one line of prose at each space, and at each two, and
+// requires the answer of the unwrapped line. Document prose is also tried as a comment.
+// A heading, a table row and text of several lines are not one line of prose. A wrap
+// that makes a new list item is left out, because it changes what the text says.
+func requireSameAnswerWrapped(t *testing.T, file, text string, reported bool) {
+	t.Helper()
+	comment := strings.HasPrefix(text, "# ")
+	if strings.Contains(text, "\n") || strings.HasPrefix(text, "|") || hasExt(file, ".md") && strings.HasPrefix(text, "#") {
+		return
+	}
+	words := strings.Split(strings.TrimPrefix(text, "# "), " ")
+	var wraps []string
+	for i := 1; i < len(words); i++ {
+		head := strings.Join(words[:i], " ") + "\n"
+		wraps = append(wraps, head+strings.Join(words[i:], " "))
+		for j := i + 1; j < len(words); j++ {
+			wraps = append(wraps, head+strings.Join(words[i:j], " ")+"\n"+strings.Join(words[j:], " "))
+		}
+	}
+
+	// All wraps go in one document and one script, with an empty line between them.
+	lines := map[string][]string{}
+	wrapOf := map[string]map[int]string{"a.md": {}, "a.sh": {}} // by line number
+	add := func(name, wrapped string) {
+		for _, line := range strings.Split(wrapped, "\n") {
+			lines[name] = append(lines[name], line)
+			wrapOf[name][len(lines[name])] = wrapped
+		}
+		lines[name] = append(lines[name], "")
+	}
+	for _, wrapped := range wraps {
+		if startsBlock.MatchString(wrapped) {
+			continue
+		}
+		if !comment {
+			add("a.md", wrapped)
+		}
+		add("a.sh", "# "+strings.ReplaceAll(wrapped, "\n", "\n# "))
+	}
+	if len(lines) == 0 {
+		t.Fatalf("%q was not wrapped anywhere", text)
+	}
+
+	root := t.TempDir()
+	for name, content := range lines {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(strings.Join(content, "\n")), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	result, err := PrivilegedAsRemedy().Scan(root)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	found := map[string]bool{}
+	for _, finding := range result.Findings {
+		wrapped := wrapOf[finding.File][finding.Line]
+		found[wrapped] = true
+		if line := lines[finding.File][finding.Line-1]; !strings.Contains(line, privilegedFlag) {
+			t.Errorf("reported %q, which does not hold the flag, of %q", line, wrapped)
+		}
+	}
+	for name := range lines {
+		for _, wrapped := range wrapOf[name] {
+			if found[wrapped] != reported {
+				t.Fatalf("reported = %v, want %v as in one line, for %q", found[wrapped], reported, wrapped)
+			}
+		}
+	}
+}
+
+// TestPrivilegedReportsEachMentionAtItsLine: a block is judged as a whole, and each
+// mention in it is still reported by itself, once, where it stands.
+func TestPrivilegedReportsEachMentionAtItsLine(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, text string
+		want             []int
+	}{
+		{"offers on three lines", "a.md", "Use --privileged\nor pass --privileged\nand keep --privileged", []int{1, 2, 3}},
+		{"two offers on a line", "a.md", "The mount\nuses --privileged or adds --privileged\non each node", []int{2}},
+		{"warning, then an offer", "a.md", "Never use --privileged\non a node. For a disk,\npass --privileged", []int{3}},
+		{"offer, then a warning", "a.md", "Run it with --privileged\non a node.\nNever use --privileged", []int{1}},
+		{"offer between two warnings", "a.sh", "# Never use --privileged.\n# Try --privileged here.\n# Avoid --privileged.", []int{2}},
+		{"need behind the second mention", "a.md", "Run it without --privileged\non a node. Without --privileged\nthe mount of a volume\nfails", []int{2}},
+		{"warning, then its harm", "a.md", "Do not use --privileged;\n--privileged\nis dangerous", nil},
+		{"harm, then the warning of its sentence", "a.md", "--privileged grants everything,\nso on any node\ndo not use --privileged", nil},
+		{"harm, then the warning of a later sentence", "a.md", "--privileged grants everything.\nThe plugin mounts disks.\nNever use --privileged", []int{1}},
+		{"offers in two blocks", "a.md", "Use --privileged\n\nNever use it.\n\n- Use\n  --privileged", []int{1, 6}},
+		{"commands", "a.sh", "docker run --privileged a\ndocker run --privileged b", []int{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, tc.file), []byte(tc.text+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			result, err := PrivilegedAsRemedy().Scan(root)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			var got []int
+			for _, finding := range result.Findings {
+				got = append(got, finding.Line)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("reported lines %v, want %v for %q", got, tc.want, tc.text)
 			}
 		})
 	}
