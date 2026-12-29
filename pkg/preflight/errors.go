@@ -241,8 +241,8 @@ func (e *CapabilityError) Is(target error) bool {
 //
 // It is looked up per (capability, cause) first and falls back to a per-cause
 // answer, so a new capability inherits something useful rather than nothing.
-// For the drbd family lookup the underlying error decides as well: an absent
-// family and a refused socket have the same cause and not the same fix.
+// For the drbd family lookup the underlying error decides as well: a refused
+// socket whose errno names no cause still has a fix of its own.
 // No remedy suggests --privileged as a way around a refusal: that grants every
 // capability, drops the seccomp profile AND the LSM confinement, and exposes
 // every host device, which is the opposite of the deployment this package is
@@ -251,7 +251,7 @@ func (e *CapabilityError) Is(target error) bool {
 // true, so that remedy names it, for the storage component alone.
 func (e *CapabilityError) Remedy() string {
 	var refused *genlSocketError
-	if e.Capability == CapabilityDRBDControl && e.Cause == CauseKernelUnsupported && errors.As(e.Err, &refused) {
+	if e.Capability == CapabilityDRBDControl && e.Cause == CauseIndeterminate && errors.As(e.Err, &refused) && refused.policyOrKernel {
 		return genericNetlinkRemedy
 	}
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
@@ -263,12 +263,18 @@ func (e *CapabilityError) Remedy() string {
 	return "This is not a condition this package knows a fix for; the error above is the kernel's own answer."
 }
 
-// genericNetlinkRemedy answers a drbd family lookup that had no generic netlink to ask.
+// genericNetlinkRemedy answers a refused socket whose errno does not say whether a policy or the kernel refused it.
 const genericNetlinkRemedy = "The socket for the lookup was refused. The lookup never reached the registry, so nothing is known about the drbd module, and loading drbd will not fix this. A policy on address families and a kernel without generic netlink give the same error, which does not say which of them it is. Check the policy first: allow AF_NETLINK in RestrictAddressFamilies= of the systemd unit, or in the policy of the container runtime. If the policy allows it, run the node on a kernel with networking and generic netlink."
 
 // genlSocketError is a failure to open the socket of the drbd family lookup. The errno alone cannot say so,
 // because a later step can answer with the same one. It is declared here because Remedy builds everywhere.
-type genlSocketError struct{ err error }
+type genlSocketError struct {
+	err error
+
+	// policyOrKernel marks an errno that an address-family policy and a kernel without generic netlink
+	// both give. The Linux code sets it, because not every system can name these errnos.
+	policyOrKernel bool
+}
 
 func (e *genlSocketError) Error() string {
 	return "opening the generic netlink socket: " + e.err.Error()
