@@ -15,272 +15,213 @@ package guards
 
 import (
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/build/constraint"
 	"io"
+	"path"
 	"slices"
 	"strings"
 )
 
-// maxBuilds bounds how many combinations of files one package is resolved in.
+// maxBuilds bounds how many settings of its build terms one package is read in.
 const maxBuilds = 256
 
-// errTooManyBuilds reports a package whose build tags allow more combinations
-// than maxBuilds. Leaving some out could lose a finding without a word.
-var errTooManyBuilds = errors.New("guards: too many combinations of build tags declare the same names")
+// errTooManyBuilds reports a package whose build terms allow more settings than
+// maxBuilds. Leaving some out could lose a finding without a word.
+var errTooManyBuilds = errors.New("guards: too many combinations of build tags")
 
-// declarations maps what a group of files declares to whether the declaration
-// can give another file a type.
-type declarations map[string]bool
+const (
+	// testTerm holds in a test build. No tag can be spelled like it.
+	testTerm = "test build"
+	// scriptTag marks files that are run by name and are in no build.
+	scriptTag = "ignore"
+)
 
-// buildGroup holds files that are always compiled together.
-type buildGroup struct {
-	files    []*skipFile
-	declares declarations
-}
-
-// packageBuilds returns the sets of files that can be compiled together, each
-// as large as possible. Files with different build tags can declare the same
-// name, and only one of them is in a build; every build is part of some set.
+// packageBuilds returns the distinct sets of files that are compiled together
+// under some setting of the build terms the files use.
 func packageBuilds(files []*skipFile) ([][]*skipFile, error) {
-	groups, optional := buildGroups(files)
-	conflicts := make([][]bool, len(groups)+len(optional))
-	for i := range conflicts {
-		conflicts[i] = make([]bool, len(conflicts))
+	settings, err := buildSettings(files)
+	if err != nil {
+		return nil, err
 	}
-	for i := range groups {
-		for j := range i {
-			clash := groups[i].declares.clash(groups[j].declares)
-			conflicts[i][j], conflicts[j][i] = clash, clash
+	var builds [][]*skipFile
+	for _, setting := range settings {
+		var build []*skipFile
+		for _, file := range files {
+			if file.compiledIn(setting) {
+				build = append(build, file)
+			}
+		}
+		same := func(other []*skipFile) bool { return slices.Equal(other, build) }
+		if len(build) > 0 && !slices.ContainsFunc(builds, same) {
+			builds = append(builds, build)
 		}
 	}
-	// The entries past the groups hold no file: each stands for a build without
-	// the group it excludes.
-	for i, group := range optional {
-		absent := len(groups) + i
-		conflicts[group][absent], conflicts[absent][group] = true, true
-	}
-
-	sets, complete := independentSets(conflicts, maxBuilds)
-	if !complete {
-		return nil, errTooManyBuilds
-	}
-	builds := make([][]*skipFile, len(sets))
-	for i, set := range sets {
-		for _, group := range set {
-			if group < len(groups) {
-				builds[i] = append(builds[i], groups[group].files...)
-			}
+	// A file that no setting compiles is still read, alone.
+	for _, file := range files {
+		holds := func(build []*skipFile) bool { return slices.Contains(build, file) }
+		if !slices.ContainsFunc(builds, holds) {
+			builds = append(builds, []*skipFile{file})
 		}
 	}
 	return builds, nil
 }
 
-// buildGroups splits files by their build constraint. optional are the groups
-// whose absence changes a call without leaving a name undeclared: a method with
-// a watched name hides the one of an embedded testing handle.
-func buildGroups(files []*skipFile) (groups []buildGroup, optional []int) {
-	var keys []string
-	byKey := map[string][]*skipFile{}
+// compiledIn reports whether the file is compiled when exactly the terms of the
+// setting hold.
+func (f *skipFile) compiledIn(setting []string) bool {
+	for _, expr := range f.constraints {
+		if !expr.Eval(func(tag string) bool {
+			return slices.Contains(setting, tag) || tag == scriptTag && slices.Contains(setting, f.scriptTerm())
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// scriptTerm holds when the file is the only script of the build.
+func (f *skipFile) scriptTerm() string { return scriptTag + " " + f.rel }
+
+// buildSettings lists the settings of the terms in the files' constraints that
+// can hold together, each as the terms that hold.
+func buildSettings(files []*skipFile) ([][]string, error) {
+	var terms []string
+	// Scripts can repeat a name, so each is read alone, and all of them together.
+	scripts := [][]string{nil, {scriptTag}}
 	for _, file := range files {
-		key := buildKey(file)
-		if byKey[key] == nil {
-			keys = append(keys, key)
-		}
-		byKey[key] = append(byKey[key], file)
-	}
-	for _, key := range keys {
-		first := len(groups)
-		together, compiles := declarations{}, true
-		for _, file := range byKey[key] {
-			own := declared(file.syntax)
-			compiles = compiles && !own.clash(together)
-			for name, givesType := range own {
-				together[name] = together[name] || givesType
-			}
-			groups = append(groups, buildGroup{[]*skipFile{file}, own})
-		}
-		// Files that repeat a name are not one package: scripts, each run alone.
-		if compiles {
-			groups = append(groups[:first], buildGroup{byKey[key], together})
-		}
-		for i := first; key != "" && i < len(groups); i++ {
-			if groups[i].hidesHandle() {
-				optional = append(optional, i)
-			}
-		}
-	}
-	return groups, optional
-}
-
-// hidesHandle reports whether the group declares a method with a watched name.
-func (g buildGroup) hidesHandle() bool {
-	for name := range g.declares {
-		if _, method, isMethod := strings.Cut(name, "."); isMethod {
-			if _, watched := skipMethods[method]; watched {
+		isScript := false
+		for _, expr := range file.constraints {
+			expr.Eval(func(tag string) bool {
+				isScript = isScript || tag == scriptTag
+				if !slices.Contains(terms, tag) {
+					terms = append(terms, tag)
+				}
 				return true
-			}
+			})
+		}
+		if isScript {
+			scripts = append(scripts, []string{file.scriptTerm()})
 		}
 	}
-	return false
-}
 
-// clash reports whether both declare one name in a way that matters to a third
-// file. Two functions without a result give it nothing to tell them apart.
-func (d declarations) clash(other declarations) bool {
-	for name, givesType := range d {
-		if otherGivesType, both := other[name]; both && (givesType || otherGivesType) {
-			return true
-		}
-	}
-	return false
-}
-
-// declared collects the package-level names of a file; a method is "Type.Name".
-func declared(file *ast.File) declarations {
-	names := declarations{}
-	for _, decl := range file.Decls {
-		switch decl := decl.(type) {
-		case *ast.FuncDecl:
-			name := decl.Name.Name
-			if decl.Recv != nil && len(decl.Recv.List) > 0 {
-				name = receiverName(decl.Recv.List[0].Type) + "." + name
+	// One choice of each list is made. The nil entries of the first two stand
+	// for a system and an architecture that no file names.
+	systems, architectures := [][]string{nil}, [][]string{nil}
+	var free [][][]string
+	for _, term := range terms {
+		isSystem, isArchitecture := platformTerm(term)
+		switch {
+		case isSystem:
+			// go/build knows what else holds: unix, and linux for android.
+			context := build.Context{GOOS: term}
+			systems = append(systems, slices.DeleteFunc(slices.Clone(terms), func(other string) bool {
+				return !matches(context, "x.go", "//go:build "+other)
+			}))
+		case isArchitecture:
+			architectures = append(architectures, []string{term})
+		case term == "unix":
+			systems = append(systems, []string{term})
+		case strings.HasPrefix(term, "go1."):
+			if slices.Contains(build.Default.ReleaseTags, term) {
+				free = append(free, [][]string{{term}})
 			}
-			names[name] = decl.Type.Results != nil
-		case *ast.GenDecl:
-			for _, spec := range decl.Specs {
-				switch spec := spec.(type) {
-				case *ast.TypeSpec:
-					names[spec.Name.Name] = true
-				case *ast.ValueSpec:
-					for _, name := range spec.Names {
-						names[name.Name] = true
-					}
-				}
-			}
-		}
-	}
-	delete(names, "_")
-	return names
-}
-
-// receiverName is the name of a method's receiver type, without pointer and
-// type parameters.
-func receiverName(expr ast.Expr) string {
-	for {
-		switch e := expr.(type) {
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.ParenExpr:
-			expr = e.X
-		case *ast.IndexExpr:
-			expr = e.X
-		case *ast.IndexListExpr:
-			expr = e.X
-		case *ast.Ident:
-			return e.Name
+		case term == scriptTag:
+			free = append(free, scripts)
 		default:
-			return ""
+			free = append(free, [][]string{nil, {term}})
 		}
 	}
+
+	settings := [][]string{nil}
+	for _, choices := range append(free, systems, architectures) {
+		if len(settings)*len(choices) > maxBuilds {
+			return nil, errTooManyBuilds
+		}
+		var extended [][]string
+		for _, setting := range settings {
+			for _, choice := range choices {
+				extended = append(extended, slices.Concat(setting, choice))
+			}
+		}
+		settings = extended
+	}
+	return settings, nil
 }
 
-// buildKey names what decides whether a file is compiled. Files with one key
-// are compiled together or not at all; the empty key is always compiled.
-func buildKey(file *skipFile) string {
-	var parts []string
-	for _, group := range file.syntax.Comments {
+// buildConstraints returns the conditions that all have to hold for the go
+// command to compile a file: its constraint lines, its name and its use of cgo.
+func buildConstraints(rel string, syntax *ast.File) ([]constraint.Expr, error) {
+	var exprs, plusBuild []constraint.Expr
+	for _, group := range syntax.Comments {
 		for _, comment := range group.List {
-			if comment.Pos() < file.syntax.Package && (constraint.IsGoBuild(comment.Text) || constraint.IsPlusBuild(comment.Text)) {
-				parts = append(parts, comment.Text)
+			isGoBuild := constraint.IsGoBuild(comment.Text)
+			// A +build line counts only with a blank line before the package clause.
+			isPlusBuild := group != syntax.Doc && constraint.IsPlusBuild(comment.Text)
+			if comment.Pos() > syntax.Package || !isGoBuild && !isPlusBuild {
+				continue
+			}
+			expr, err := constraint.Parse(comment.Text)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", rel, err)
+			}
+			if isGoBuild {
+				exprs = append(exprs, expr)
+			} else {
+				plusBuild = append(plusBuild, expr)
 			}
 		}
 	}
-	for _, spec := range file.syntax.Imports {
-		if spec.Path.Value == `"C"` {
-			parts = append(parts, "cgo")
-		}
+	if len(exprs) == 0 {
+		exprs = plusBuild
 	}
+	require := func(term string) { exprs = append(exprs, &constraint.TagExpr{Tag: term}) }
 
-	name := strings.TrimSuffix(file.rel[strings.LastIndexByte(file.rel, '/')+1:], ".go")
-	if trimmed, isTest := strings.CutSuffix(name, "_test"); isTest {
-		name = trimmed
-		parts = append(parts, "test")
+	if slices.ContainsFunc(syntax.Imports, func(spec *ast.ImportSpec) bool { return spec.Path.Value == `"C"` }) {
+		require("cgo")
 	}
-	words := strings.Split(name, "_")
-	for _, word := range words[max(1, len(words)-2):] {
-		if isPlatform(word) {
-			parts = append(parts, word)
+	name := path.Base(rel)
+	if strings.HasSuffix(name, "_test.go") {
+		require(testTerm)
+	}
+	if name[0] == '_' || name[0] == '.' {
+		// The go command compiles such a file only when it is named, like a script.
+		require(scriptTag)
+	}
+	stem, _, _ := strings.Cut(name, ".")
+	words := strings.Split(strings.TrimSuffix(stem, "_test"), "_")
+	if last := len(words) - 1; last > 0 {
+		isSystem, isArchitecture := platformTerm(words[last])
+		if isSystem || isArchitecture {
+			require(words[last])
+		}
+		if isArchitecture && last > 1 {
+			if isSystem, _ := platformTerm(words[last-1]); isSystem {
+				require(words[last-1])
+			}
 		}
 	}
-	return strings.Join(parts, "\n")
+	return exprs, nil
 }
 
-// isPlatform reports whether a file name that ends in word is compiled for one
-// platform only. go/build knows the list and does not export it.
-func isPlatform(word string) bool {
-	context := build.Context{
-		GOOS: "none", GOARCH: "none", Compiler: "gc",
-		OpenFile: func(string) (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader("package p\n")), nil
-		},
+// platformTerm reports whether word is a GOOS or a GOARCH. go/build does not
+// export its lists, but it leaves out a file whose name ends in another one.
+func platformTerm(word string) (isSystem, isArchitecture bool) {
+	if matches(build.Context{}, "x_"+word+".go", "") {
+		return false, false
 	}
-	match, err := context.MatchFile("", "x_"+word+".go")
-	return err == nil && !match
+	isSystem = !matches(build.Context{GOARCH: "amd64"}, "x_"+word+"_amd64.go", "")
+	return isSystem, !isSystem
 }
 
-// independentSets returns the largest sets of members without a conflict: no
-// other member fits into any of them. It gives up after limit sets.
-func independentSets(conflicts [][]bool, limit int) (sets [][]int, complete bool) {
-	without := func(members []int, member int) []int {
-		var kept []int
-		for _, other := range members {
-			if other != member && !conflicts[member][other] {
-				kept = append(kept, other)
-			}
-		}
-		return kept
+// matches reports whether go/build compiles a file of this name that starts
+// with this line.
+func matches(context build.Context, name, line string) bool {
+	context.OpenFile = func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(line + "\n\npackage p\n")), nil
 	}
-
-	// Bron and Kerbosch: extend chosen by each candidate; done holds the
-	// members whose sets are already complete.
-	var extend func(chosen, candidates, done []int) bool
-	extend = func(chosen, candidates, done []int) bool {
-		if len(candidates) == 0 {
-			if len(done) == 0 {
-				sets = append(sets, chosen)
-			}
-			return len(sets) <= limit
-		}
-		// A set without the pivot holds something the pivot conflicts with, so
-		// only those branches are needed. The pivot with the fewest is taken.
-		var branches []int
-		for i, pivot := range slices.Concat(candidates, done) {
-			var needed []int
-			for _, candidate := range candidates {
-				if candidate == pivot || conflicts[pivot][candidate] {
-					needed = append(needed, candidate)
-				}
-			}
-			if i == 0 || len(needed) < len(branches) {
-				branches = needed
-			}
-		}
-		for _, member := range branches {
-			if !extend(append(slices.Clone(chosen), member), without(candidates, member), without(done, member)) {
-				return false
-			}
-			candidates = slices.DeleteFunc(slices.Clone(candidates), func(other int) bool { return other == member })
-			done = append(slices.Clone(done), member)
-		}
-		return true
-	}
-
-	all := make([]int, len(conflicts))
-	for i := range all {
-		all[i] = i
-	}
-	complete = extend(nil, all, nil)
-	return sets, complete
+	match, err := context.MatchFile("", name)
+	return err == nil && match
 }
