@@ -72,3 +72,58 @@ func TestFailOpenReportsAScriptThatPrintsCommands(t *testing.T) {
 		})
 	}
 }
+
+// TestFailOpenFollowsAnOpenQuote: a "#" inside a quote that an earlier line
+// opened is no comment, and prose never opens such a quote.
+func TestFailOpenFollowsAnOpenQuote(t *testing.T) {
+	const (
+		workflow = "jobs:\n  x:\n    steps:\n"
+		comment  = "# not cmd || true\n"
+	)
+	for name, tc := range map[string]struct {
+		file, text string
+		want       []string
+	}{
+		"single quotes":                   {"a.sh", "cmd 'one\n# two' || true\n", []string{"a.sh:2"}},
+		"double quotes":                   {"a.sh", "cmd \"one\n# two\" || true\n", []string{"a.sh:2"}},
+		"three lines":                     {"a.sh", "cmd 'one\ntwo\n# three' || true\n", []string{"a.sh:3"}},
+		"an escaped quote":                {"a.sh", "cmd \"one \\\"\n# two\" || true\n", []string{"a.sh:2"}},
+		"a comment after the quote":       {"a.sh", "cmd 'one\n# two' # || true\n" + comment, nil},
+		"a quote that opens again":        {"a.sh", "cmd 'one\ntwo' it's # || true\n", []string{"a.sh:2"}},
+		"a line that counts by itself":    {"a.sh", "cmd 'one\ntwo' # three' || true\n", []string{"a.sh:2"}},
+		"a marker on the line":            {"a.sh", "cmd 'one\n# two' || true # guard:fail-open cmd may find nothing\n", nil},
+		"an apostrophe in a comment":      {"a.sh", "# it's prose\n" + comment, nil},
+		"an apostrophe after a command":   {"a.sh", "cmd # it's prose\n" + comment, nil},
+		"a here-document":                 {"a.sh", "cat <<EOF\nit's prose\nEOF\n" + comment, nil},
+		"a quoted here-document":          {"a.sh", "cat <<'EOF' >file\nit's prose\nEOF\n" + comment, nil},
+		"a here-document with tabs":       {"a.sh", "cat <<-EOF\n\tit's prose\n\tEOF\n" + comment, nil},
+		"two here-documents":              {"a.sh", "cmd <<A <<\"B\"\nit's\nA\nit's\nB\n" + comment, nil},
+		"a here-document in a quote":      {"a.sh", "x=\"$(cat <<EOF\nsay \"it's\nEOF\n)\"\n" + comment, nil},
+		"a swallow in a here-document":    {"a.sh", "cat <<EOF\nit's prose\ncmd || true\nEOF\n", []string{"a.sh:3"}},
+		"a quote after a here-document":   {"a.sh", "cat <<EOF\nit's prose\nEOF\ncmd 'one\n# two' || true\n", []string{"a.sh:5"}},
+		"a here-string":                   {"a.sh", "cat <<<word\ncmd 'one\n# two' || true\n", []string{"a.sh:3"}},
+		"a shift":                         {"a.sh", "n=$((1 <<BITS))\ncmd 'one\n# two' || true\n", []string{"a.sh:3"}},
+		"a quoted here-document operator": {"a.sh", "echo 'cat <<EOF'\ncmd 'one\n# two' || true\n", []string{"a.sh:3"}},
+
+		"single quotes in a run block":     {"a.yml", workflow + "      - run: |\n          cmd 'one\n          # two' || true\n", []string{"a.yml:6"}},
+		"double quotes in a run block":     {"a.yml", workflow + "      - run: >-  # why\n\n          cmd \"one\n          # two\" || true\n", []string{"a.yml:7"}},
+		"a here-document in a run block":   {"a.yml", workflow + "      - run: |\n          cat <<EOF\n          it's prose\n          EOF\n          " + comment, nil},
+		"a quote that ends with the block": {"a.yml", workflow + "      - name: x\n        about: |\n          it's prose\n        " + comment + "        run: |\n          " + comment, nil},
+		"an apostrophe outside a block":    {"a.yml", "about: it's prose\n" + comment, nil},
+
+		"a recipe":                        {"Makefile", "all:\n\t@cmd 'one \\\n\t# two' || true\n", []string{"Makefile:3"}},
+		"a recipe without a second tab":   {"Makefile", "all:\n\t@cmd 'one \\\n# two' || true\n", []string{"Makefile:3"}},
+		"a quote that ends with a recipe": {"Makefile", "all:\n\t$(info it's prose)\n\n" + comment + "other:\n\t" + comment, nil},
+		"an apostrophe outside a recipe":  {"Makefile", "TEXT = it's prose\n" + comment, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := FailOpenShell().Scan(newTree(t, map[string]string{tc.file: tc.text}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
