@@ -1118,8 +1118,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	if meta.FSGrowPending && !opts.ReadOnly {
 		if id == mountguard.UnknownID {
 			// Read before the grow: afterwards another mount may be at the target.
-			if id, err = p.identifyOwnMount(ctx, &meta, target); err != nil {
-				return err
+			if id, finding = p.identifyOwnMount(ctx, &meta, target); finding != nil {
+				return finding
 			}
 		}
 		if err := p.payDeferredGrow(ctx, &meta, target, id); err != nil {
