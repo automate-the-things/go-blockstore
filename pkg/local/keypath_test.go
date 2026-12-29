@@ -120,6 +120,7 @@ func TestKeyFileOutsideTheMountIsAccepted(t *testing.T) {
 	runner := newFakeRunner().
 		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
 		withBlkid(map[string]string{"/dev/vg0/data": "ext4"})
+	runner.OnMount(func() { runner.withMounts(map[string][]string{"/dev/vg0/data": {target}}) })
 	p := keyed(t, runner, keyFile)
 
 	if err := p.Mount(context.Background(), "data", target, common.MountOptions{}); err != nil {
