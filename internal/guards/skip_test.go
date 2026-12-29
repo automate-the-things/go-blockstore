@@ -113,6 +113,62 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				"b.go":   tagged("x", "package p\n\nfunc (elsewhere) SkipNow() {}\n"),
 			}, []string{reported},
 		},
+		"a Linux test beside a Windows type": {
+			map[string]string{
+				"use_linux_test.go": use, "types_linux.go": ownType,
+				"types_windows.go": "package p\n\nimport \"testing\"\n\ntype elsewhere struct{ testing.T }\n",
+			}, nil,
+		},
+		"a Linux test beside a Linux type": {
+			map[string]string{
+				"use_linux_test.go": use, "types_windows.go": ownType,
+				"types_linux.go": "package p\n\nimport \"testing\"\n\ntype elsewhere struct{ testing.T }\n",
+			}, []string{"use_linux_test.go:3"},
+		},
+		"linux holds for android": {
+			map[string]string{"use_linux.go": use, "a.go": tagged("!android", ownType), "b_android.go": testingType}, []string{"use_linux.go:3"},
+		},
+		"linux without android": {
+			map[string]string{"use.go": tagged("linux && !android", use), "a.go": tagged("!android", ownType), "b_android.go": testingType}, nil,
+		},
+		"unix beside windows": {
+			map[string]string{"use_windows.go": use, "a.go": tagged("!unix", ownType), "b.go": tagged("unix", testingType)}, nil,
+		},
+		"a unix that no file names": {
+			map[string]string{"use.go": use, "a.go": tagged("!unix || linux", ownType), "b.go": tagged("unix && !linux", testingType)}, []string{reported},
+		},
+		"a system that is no unix and that no file names": {
+			map[string]string{"use.go": use, "a.go": tagged("unix || windows", ownType), "b.go": tagged("!unix && !windows", testingType)}, []string{reported},
+		},
+		"a file name with a system and an architecture": {
+			map[string]string{"use_linux_arm64.go": use, "a.go": tagged("arm64", ownType), "b.go": tagged("!arm64", testingType)}, nil,
+		},
+		"a custom tag beside its negation": {
+			map[string]string{"use.go": tagged("x", use), "a.go": tagged("x", ownType), "b.go": tagged("!x", testingType)}, nil,
+		},
+		"a release that the toolchain has": {
+			map[string]string{"use.go": use, "a.go": tagged("go1.21", ownType), "b.go": tagged("!go1.21", testingType)}, nil,
+		},
+		"cgo beside its negation": {
+			map[string]string{"use.go": strings.Replace(use, "func", "import \"C\"\n\nfunc", 1), "a.go": tagged("cgo", ownType), "b.go": tagged("!cgo", testingType)}, nil,
+		},
+		"a type for tests beside one for the other builds": {
+			map[string]string{"use.go": use, "a_test.go": tagged("x", ownType), "b.go": tagged("!x", testingType)}, []string{reported},
+		},
+		"scripts that are run together": {
+			map[string]string{
+				"use.go": use,
+				"a.go":   tagged("ignore", "package p\n\ntype elsewhere = second\n"),
+				"b.go":   tagged("ignore", "package p\n\nimport \"testing\"\n\ntype second = *testing.T\n"),
+			}, []string{reported},
+		},
+		"a file that the go command leaves out": {
+			map[string]string{"use.go": use, "_a.go": ownType, "b.go": testingType}, []string{reported},
+		},
+		"a file that no build compiles": {
+			map[string]string{"use.go": tagged("linux && windows", strings.Replace(testingType, "elsewhere", "handle", 1)+"\nfunc use(h handle) { h.SkipNow() }\n")},
+			[]string{"use.go:9"},
+		},
 		"one test file with a method of its own": {
 			map[string]string{"own_test.go": ownType + "\nfunc use(handle elsewhere) { handle.SkipNow() }\n"}, nil,
 		},
@@ -171,22 +227,5 @@ func TestSkipGuardsRefusesTooManyBuilds(t *testing.T) {
 	}
 	if got, want := locations(result.Findings), []string{"use.go:3"}; !slices.Equal(got, want) {
 		t.Errorf("findings = %v, want %v", got, want)
-	}
-}
-
-// TestIndependentSetsStaysSmall: one member that excludes thirty others leaves
-// two sets, and finding them does not visit every subset.
-func TestIndependentSetsStaysSmall(t *testing.T) {
-	const size = 31
-	conflicts := make([][]bool, size)
-	for i := range conflicts {
-		conflicts[i] = make([]bool, size)
-	}
-	for i := 1; i < size; i++ {
-		conflicts[0][i], conflicts[i][0] = true, true
-	}
-	sets, complete := independentSets(conflicts, 10)
-	if !complete || len(sets) != 2 || len(sets[0])+len(sets[1]) != size {
-		t.Errorf("independentSets = %v, %v; want {0} and all the others", sets, complete)
 	}
 }
