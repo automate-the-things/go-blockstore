@@ -548,6 +548,26 @@ func TestPrivilegedWarningMustApplyToTheFlag(t *testing.T) {
 
 		{"wrapped prose", "a.md", "no script that\noffers `--privileged` as a fix", false},
 		{"wrapped comment", "a.sh", "# Do not use\n# --privileged here", false},
+
+		{"next item", "a.md", "- Do not use host networking\n- Run with --privileged", true},
+		{"next item, other marks", "a.md", "* Do not use host networking\n+ Run with --privileged", true},
+		{"next number", "a.md", "1. Do not use host networking\n2. Run with --privileged", true},
+		{"next number, other mark", "a.md", "1) Do not use host networking\n2) Run with --privileged", true},
+		{"nested item", "a.md", "- Do not use host networking\n  - Run with --privileged", true},
+		{"next item of a quote", "a.md", "> - Do not use host networking\n> - Run with --privileged", true},
+		{"next item in a comment", "a.sh", "# - Do not use host networking\n# - Run with --privileged", true},
+		{"next number in a comment", "a.yml", "  # 1. Do not use host networking\n  # 2. Run with --privileged", true},
+		{"next row", "a.md", "| Do not use | host networking |\n| Run with | --privileged |", true},
+		{"heading after prose", "a.md", "Do not use host networking\n## Run with --privileged", true},
+		{"heading after a heading", "a.md", "# Do not use host networking\n## Run with --privileged", true},
+		{"prose after a heading", "a.md", "## Do not use host networking\nRun with --privileged", true},
+		{"prose after a heading in a comment", "a.sh", "# # Do not use host networking\n# Run with --privileged", true},
+		{"prose after a blank line", "a.md", "Do not use host networking\n\nRun with --privileged", true},
+		{"prose after a blank line in a comment", "a.sh", "# Do not use host networking\n#\n# Run with --privileged", true},
+		{"wrapped item", "a.md", "- Do not use\n  --privileged here", false},
+		{"wrapped number", "a.md", "1. Do not use\n   --privileged here", false},
+		{"wrapped item in a comment", "a.sh", "# - Do not use\n#   --privileged here", false},
+		{"wrapped item with a hyphen", "a.md", "- Do not use host networking\n  -or --privileged", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

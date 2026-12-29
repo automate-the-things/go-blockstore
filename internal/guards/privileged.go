@@ -168,17 +168,34 @@ func warnsBefore(before string) bool {
 	return prohibitedBefore.MatchString(clause)
 }
 
+// These recognize where a block starts, so that a warning does not reach past
+// it. A heading or a table row is a block by itself. A list item is not: the
+// lines after its first one can carry it on.
+var (
+	wholeBlock = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|\|)`)
+	itemStart  = regexp.MustCompile(`^(?:[-*+]|\d+[.)])(?:\s|$)`)
+)
+
 // continuedText returns previous when line carries on its prose: both are
-// comments, or both are document text. A comment above a command is neither.
+// comments, or both are document text, and no new block starts between them. A
+// comment above a command is neither.
 func continuedText(rel, previous, line string) string {
 	isComment := func(text string) bool { return strings.HasPrefix(strings.TrimSpace(text), "#") }
-	switch {
-	case isComment(previous) != isComment(line):
+	isDocument := hasExt(rel, ".md")
+	if isComment(previous) != isComment(line) || !isComment(line) && !isDocument {
 		return ""
-	case isComment(line) || hasExt(rel, ".md"):
-		return previous
 	}
-	return ""
+	content := func(text string) string {
+		if isDocument {
+			return strings.TrimLeft(text, " \t>") // a "#" is a heading here
+		}
+		return strings.TrimLeft(strings.TrimLeft(strings.TrimSpace(text), "#"), " \t>")
+	}
+	before, after := content(previous), content(line)
+	if wholeBlock.MatchString(before) || wholeBlock.MatchString(after) || itemStart.MatchString(after) {
+		return ""
+	}
+	return previous
 }
 
 // scanTextForPrivileged reads a documentation, shell or YAML file line by line.
