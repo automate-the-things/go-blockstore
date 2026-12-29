@@ -307,13 +307,63 @@ var signedDevices = map[string]signedDevice{
 	},
 	"blkid calls it ambivalent": {
 		script: func(r *fakeRunner, dev string) {
+			r.blkidAmbivalent(dev)
+		},
+		check: assertAmbivalentRefusal,
+		owed:  true,
+	},
+	"blkid calls it ambivalent in silence": {
+		script: func(r *fakeRunner, dev string) {
 			r.on(binBlkid, "-p", "-o", "export", dev).fails(8, "")
 		},
-		check: func(t *testing.T, err error, dev string) {
-			t.Helper()
-			assertFailedTool(t, err, opProbe, binBlkid, dev)
-		},
+		check: assertAmbivalentRefusal,
+		owed:  true,
 	},
+	"blkid calls it ambivalent at the second probe": {
+		script: func(r *fakeRunner, dev string) {
+			r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "").then(func() { r.blkidAmbivalent(dev) })
+		},
+		check: assertAmbivalentRefusal,
+		owed:  true,
+	},
+	"blkid fails with another status": {
+		script: func(r *fakeRunner, dev string) {
+			r.on(binBlkid, "-p", "-o", "export", dev).fails(4, "")
+		},
+		check: assertFailedProbe,
+	},
+	"blkid fails with another status at the second probe": {
+		script: func(r *fakeRunner, dev string) {
+			probe := r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+			probe.then(func() { r.on(binBlkid, "-p", "-o", "export", dev).fails(4, "") })
+		},
+		check: assertFailedProbe,
+	},
+}
+
+// blkidAmbivalent scripts the exit status and the text that the manual page of blkid gives for conflicting signatures.
+func (f *fakeRunner) blkidAmbivalent(dev string) {
+	f.on(binBlkid, "-p", "-o", "export", dev).fails(8, "blkid: error: "+dev+": ambivalent result")
+}
+
+// assertAmbivalentRefusal requires the refusal of a device with signatures, with the exit status of blkid in it.
+func assertAmbivalentRefusal(t *testing.T, err error, dev string) {
+	t.Helper()
+	assertSignedRefusal(t, err, dev)
+	assertFailedTool(t, err, opProbe, binBlkid, dev)
+	var said *CommandError
+	if !errors.As(err, &said) || said.ExitCode != 8 {
+		t.Errorf("err = %v, want the CommandError with exit status 8", err)
+	}
+}
+
+// assertFailedProbe requires the failure of blkid, which is not the finding of a signature.
+func assertFailedProbe(t *testing.T, err error, dev string) {
+	t.Helper()
+	assertFailedTool(t, err, opProbe, binBlkid, dev)
+	if errors.Is(err, ErrDeviceHasSignatures) {
+		t.Errorf("err = %v, want no ErrDeviceHasSignatures: blkid only failed", err)
+	}
 }
 
 // assertSignedRefusal requires the refusal to format a device with signatures, naming it.
