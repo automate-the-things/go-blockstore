@@ -154,7 +154,7 @@ func TestFailOpenReadsRecipePrefixes(t *testing.T) {
 		"behind an escaped backslash":    {"Makefile", "all:\n\t@echo \\\\\n\t@# cmd || true\n", nil},
 		"behind three backslashes":       {"Makefile", "all:\n\t@echo \\\\\\\n\t@# || true\n", []string{"Makefile:3"}},
 		"a continued quote":              {"Makefile", "all:\n\t@cmd 'one \\\n\t@# two' || true\n", []string{"Makefile:3"}},
-		"no recipe":                      {"Makefile", "@# cmd || true\n", []string{"Makefile:1"}},
+		"no recipe":                      {"Makefile", "@# cmd || true\n", nil}, // a comment of Make itself
 		"a script":                       {"a.sh", "\t@# cmd || true\n", []string{"a.sh:1"}},
 		"a run block":                    {"a.yml", "      - run: |\n          @# cmd || true\n", []string{"a.yml:2"}},
 	} {
@@ -165,6 +165,90 @@ func TestFailOpenReadsRecipePrefixes(t *testing.T) {
 			}
 			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
 				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
+
+// TestFailOpenReadsMakeComments: outside a recipe a "#" starts a comment wherever it
+// stands, unless it is escaped or in a reference. Text that a shell gets, and the body
+// of a define, are read by the rules of the shell.
+func TestFailOpenReadsMakeComments(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"in a word":                       {"MODE := safe# historical fallback was || true\n", nil},
+		"behind a blank":                  {"MODE := safe # historical fallback was || true\n", nil},
+		"between quotes":                  {"MODE := 'safe # historical' || true\n", nil},
+		"between double quotes":           {"MODE := \"safe # historical\" || true\n", nil},
+		"escaped":                         {"MODE := safe\\# cmd || true\n", []int{1}},
+		"behind two backslashes":          {"MODE := safe\\\\# cmd || true\n", nil},
+		"behind three backslashes":        {"MODE := safe\\\\\\# cmd || true\n", []int{1}},
+		"escaped, then a comment":         {"MODE := safe\\# cmd # || true\n", nil},
+		"a swallow before it":             {"MODE := cmd || true# why\n", []int{1}},
+		"a swallow without a comment":     {"MODE := cmd || true\n", []int{1}},
+		"continued":                       {"MODE := safe # historical \\\n  fallback was || true\n", nil},
+		"continued on a line with a tab":  {"# historical \\\n\tfallback was || true\n", nil},
+		"continued over three lines":      {"# historical \\\n  fallback \\\n  was || true\nX = cmd || true\n", []int{4}},
+		"not continued":                   {"# historical \\\\\nX = cmd || true\n", []int{2}},
+		"on a continued line":             {"X = a \\\n\tb# || true\n", nil},
+		"a swallow on a continued line":   {"X = a \\\n\tcmd '\\#' || true\n", []int{2}},
+		"behind a semicolon in a value":   {"X = a; b# || true\n", nil},
+		"behind other assignments":        {"X != cmd '\n#' || true\nexport X ?= a;b# || true\n$(A)_$(B) += a;b# || true\n", nil},
+		"behind a directive":              {"ifeq (;,;)# || true\nendif ;# || true\nexport X;# || true\n", nil},
+		"behind a prerequisite":           {"all: dep# || true\n", nil},
+		"behind a prerequisite, a recipe": {"all: dep# ; || true\n", nil},
+
+		"an inline recipe":                      {"all: ; cmd '#' || true\n", []int{1}},
+		"an inline recipe with a word":          {"all:; cmd a#b || true\n", []int{1}},
+		"an inline recipe with a comment":       {"all: ; cmd # || true\n", nil},
+		"an inline recipe, silent":              {"all: ; @# cmd || true\n", nil},
+		"an inline recipe that goes on":         {"all: ; cmd 'one \\\n# two' || true\n", []int{2}},
+		"an inline recipe on a second line":     {"all: a \\\n  b ; cmd '#' || true\n", []int{2}},
+		"an inline recipe, no quote before it":  {"other:\n\t$(info it's)\nall: ; cmd # || true\n", nil},
+		"a recipe behind an inline one":         {"all: ; cmd\n\tcmd '#' || true\n", []int{2}},
+		"a swallow before an inline recipe":     {"all: $(shell cmd || true) ; cmd\n", []int{1}},
+		"a value of a target with a semicolon":  {"all: X = a; b# || true\n", []int{1}},
+		"a target with the name of a directive": {"export: ; cmd '#' || true\ninclude : ; cmd '#' || true\n", []int{1, 2}},
+
+		"a define":                         {"define run\ncmd '#' || true\nendef\n", []int{2}},
+		"a define with a word":             {"define run\ncmd a#b || true\nendef\n", []int{2}},
+		"a define with a comment":          {"define run\n# cmd || true\nendef\n", nil},
+		"a define with a tab":              {"define run\n\t@cmd '#' || true\nendef\n", []int{2}},
+		"a define with a continued quote":  {"define run\ncmd 'one \\\n# two' || true\nendef\n", []int{3}},
+		"a define with an open quote":      {"define run\ncmd 'one\n# two' || true\nendef\n", []int{3}},
+		"a define with prose":              {"define run\nit's\ncmd ' # a' || true\nendef\n", []int{3}},
+		"a define with a modifier":         {"override export define run =\ncmd '#' || true\nendef\n", []int{2}},
+		"a define in a define":             {"define run\n  define in\n  endef\ncmd '#' || true\nendef\nX = a# || true\n", []int{4}},
+		"a define with a tab before endef": {"define run\n\tendef\ncmd '#' || true\nendef\n", []int{3}},
+		"behind a define":                  {"define run\nit's\n  endef # || true\nX = a# || true\n", nil},
+		"behind the name of a define":      {"define run# || true\nendef\n", nil},
+		"a variable with the name define":  {"define = a\nX = a# || true\n", nil},
+
+		"a call of the shell":              {"X := $(shell cmd '#' || true)\n", []int{1}},
+		"a call in braces":                 {"X := ${shell cmd '#' || true}\n", []int{1}},
+		"a call with parentheses":          {"X := $(shell (cmd) '#' || true)\n", []int{1}},
+		"a call in a call":                 {"X := $(strip $(shell cmd) '#' || true)\n", []int{1}},
+		"a call over two lines":            {"X := $(shell cmd \\\n  '#' || true)\n", []int{2}},
+		"behind a call":                    {"X := $(shell cmd '#')# || true\n", nil},
+		"behind a dollar sign":             {"X := a$# cmd || true\n", []int{1}},
+		"behind two dollar signs":          {"X := a$$# cmd || true\n", nil},
+		"a call as a rule":                 {"$(eval all: ; cmd '#' || true)\n", []int{1}},
+		"a call that may start a recipe":   {"$(RULE) ; cmd '#' || true\n", []int{1}},
+		"an assignment inside a reference": {"$(A:b=c): ; cmd '#' || true\n", []int{1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := FailOpenShell().Scan(newTree(t, map[string]string{"Makefile": tc.text}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			var got []int
+			for _, finding := range result.Findings {
+				got = append(got, finding.Line)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("reported lines = %v, want %v in %q", got, tc.want, tc.text)
 			}
 		})
 	}
