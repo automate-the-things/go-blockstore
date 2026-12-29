@@ -18,75 +18,56 @@ import (
 	"testing"
 )
 
-// TestFailOpenLeavesOutWhatEchoPrints: a quoted argument of echo or printf is no
-// command. Every other quoted text can be one, and stays reported.
-func TestFailOpenLeavesOutWhatEchoPrints(t *testing.T) {
-	for line, want := range map[string]bool{
-		`echo '# example: cmd || true'`:     false,
-		`echo "example: cmd || true"`:       false,
-		`  printf '%s\\n' 'cmd || :' >&2`:   false,
-		`	@echo 'cmd || true'`:              false,
-		`cd /x && echo 'cmd || true'; ls`:   false,
-		`echo '# quoted' || true`:           true,
-		`echo 'cmd || true' || true`:        true,
-		`echo 'cmd || true'; cmd || true`:   true,
-		`echo 'cmd || true' | sh`:           true,
-		`echo 'cmd || true' | sudo bash -s`: true,
-		`echo 'cmd || true' |`:              true,
-		`echo 'cmd || true' \`:              true,
-		`echo 'cmd || true' > hook`:         true,
-		`echo 'cmd || true`:                 true,
-		`eval "$(echo 'cmd || true')"`:      true,
-		`bash <(echo 'cmd || true')`:        true,
-		"x=`echo 'cmd || true'`":            true,
-		`echo "$(cmd || true)"`:             true,
-		"echo \"`cmd || true`\"":            true,
-		`echo '$(shell cmd || true)'`:       true,
-		`printf -v code 'cmd || true'`:      true,
-		`sh -c 'cmd || true'`:               true,
-		`bash -c "cmd || true"`:             true,
-		`eval 'cmd || true'`:                true,
-		`trap 'cmd || true' EXIT`:           true,
-		`ssh host 'cmd || true'`:            true,
-		`ssh host echo 'cmd || true'`:       true,
-		`sh -c 'echo "x"; cmd || true'`:     true,
-		`run_echo 'cmd || true'`:            true,
+// TestFailOpenReadsPrintedCommands: another file can run what a line prints, so
+// a quoted command counts wherever it stands.
+func TestFailOpenReadsPrintedCommands(t *testing.T) {
+	for _, line := range []string{
+		`echo '# example: cmd || true'`,
+		`echo "example: cmd || true"`,
+		`  printf '%s\\n' 'cmd || :' >&2`,
+		`	@echo 'cmd || true'`,
+		`cd /x && echo 'cmd || true'; ls`,
+		`echo '# quoted' || true`,
+		`echo 'cmd || true' | sudo bash -s`,
+		`echo 'cmd || true' \`,
+		`echo 'cmd || true' > hook`,
+		`echo 'cmd || true`,
+		`bash <(echo 'cmd || true')`,
+		`echo "$(cmd || true)"`,
+		"echo \"`cmd || true`\"",
+		`printf -v code 'cmd || true'`,
+		`sh -c 'cmd || true'`,
+		`eval 'cmd || true'`,
+		`trap 'cmd || true' EXIT`,
+		`ssh host echo 'cmd || true'`,
 	} {
-		if got := isFailOpen(line); got != want {
-			t.Errorf("isFailOpen(%q) = %v, want %v", line, got, want)
+		if !isFailOpen(line) {
+			t.Errorf("isFailOpen(%q) = false, want true", line)
 		}
 	}
 }
 
-// TestFailOpenTrustsEchoOnlyWhereNothingRunsText: what echo prints is code when
-// another line of the file runs it, or when the line is itself inside a string.
-func TestFailOpenTrustsEchoOnlyWhereNothingRunsText(t *testing.T) {
-	const example = "echo 'cmd || true'\n"
+// TestFailOpenReportsAScriptThatPrintsCommands: the script runs nothing that it
+// prints, but a workflow can pipe it to a shell.
+func TestFailOpenReportsAScriptThatPrintsCommands(t *testing.T) {
+	const workflow = "jobs:\n  x:\n    steps:\n      - run: ./print.sh | sh\n"
 	for name, tc := range map[string]struct {
-		text string
-		want []string
+		script string
+		want   []string
 	}{
-		"nothing else":                {"#!/bin/bash\nset -e\n" + example + "make all\n", nil},
-		"block without a pipe":        {"if x; then\n" + example + "fi\n", nil},
-		"block piped into a shell":    {"{\n" + example + "} | sh\n", []string{"run.sh:2"}},
-		"loop piped into a file":      {"for i in 1; do\n" + example + "done > hook\n", []string{"run.sh:2"}},
-		"function piped to a shell":   {"f() {\n" + example + "}\nf | sudo bash\n", []string{"run.sh:2"}},
-		"function that is run":        {"f() {\n" + example + "}\neval \"$(f)\"\n", []string{"run.sh:2"}},
-		"function in a here string":   {"f() {\n" + example + "}\nbash <<< \"$(f)\"\n", []string{"run.sh:2"}},
-		"function that writes a hook": {"f() {\n" + example + "}\nf > hook; chmod +x hook\n", []string{"run.sh:2"}},
-		"continued command":           {"ssh host \\\n" + example, []string{"run.sh:2"}},
-		"code in a string":            {"sh -c '\necho ' || true; echo '\n'\n", []string{"run.sh:2"}},
-		"string that goes on":         {"echo 'one\ncmd || true'\n", []string{"run.sh:2"}},
+		"a quoted command":            {"#!/bin/bash\necho 'cmd || true'\n", []string{"print.sh:2"}},
+		"a string over two lines":     {"echo 'one\ncmd || true'\n", []string{"print.sh:2"}},
+		"a marker on the line":        {"#!/bin/bash\necho 'cmd || true' # guard:fail-open cmd fails when there is nothing to do\n", nil},
+		"a marker on the line above":  {"# guard:fail-open cmd fails when there is nothing to do\necho 'cmd || true'\n", nil},
+		"a command without a swallow": {"#!/bin/bash\necho 'cmd' # not cmd || true\n", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			writeTree(t, root, map[string]string{"run.sh": tc.text})
-			result, err := FailOpenShell().Scan(root)
+			result, err := FailOpenShell().Scan(newTree(t, map[string]string{"print.sh": tc.script, "ci.yml": workflow}))
 			if err != nil {
 				t.Fatalf("Scan: %v", err)
 			}
 			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
-				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
+				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.script)
 			}
 		})
 	}
