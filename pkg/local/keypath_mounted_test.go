@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
@@ -251,11 +253,161 @@ func TestAKeyPathRefusalIsNotUnwoundOverSomebodyElsesFilesystem(t *testing.T) {
 	if !errors.Is(err, ErrKeyFileInsideVolume) {
 		t.Fatalf("Mount = %v, want the key-path finding reported", err)
 	}
-	if !errors.Is(err, errUnwindTargetTakenOver) {
+	if !errors.Is(err, mountguard.ErrTargetTakenOver) {
 		t.Errorf("Mount = %v, want the failed rollback joined onto the finding", err)
 	}
 	if got := runner.unmountCalls(); len(got) != 0 {
 		t.Errorf("unmounted %v, which is not this provider's filesystem", got)
+	}
+}
+
+// keyInsideTheMount builds a provider whose key path resolves inside the volume "data" once that is mounted at the returned target.
+func keyInsideTheMount(t *testing.T) (*Provider, *fakeRunner, string) {
+	t.Helper()
+	base := t.TempDir()
+	target := filepath.Join(base, "mnt")
+	etc := filepath.Join(base, "etc")
+	for _, dir := range []string{target, etc} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", dir, err)
+		}
+	}
+	link := filepath.Join(etc, "keys")
+	if err := os.Symlink(filepath.Join(target, "keys"), link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": "ext4"})
+	substitutingAt(t, runner, "/dev/vg0/data", target, func() error {
+		if err := os.MkdirAll(filepath.Join(target, "keys"), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(target, "keys", "vol.key"), []byte("VOLUME-KEY"), 0o600)
+	})
+	return keyed(t, runner, filepath.Join(link, "vol.key")), runner, target
+}
+
+// TestAKeyPathRefusalUnmountsOnlyItsOwnMount: the rollback goes by the ID read right after mount(2), and without one the mount stays.
+func TestAKeyPathRefusalUnmountsOnlyItsOwnMount(t *testing.T) {
+	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}
+	for name, tc := range map[string]struct {
+		arrange   func(p *Provider, runner *fakeRunner, target string)
+		unmounted bool
+		want      []error
+	}{
+		"its own mount": {
+			arrange:   func(*Provider, *fakeRunner, string) {},
+			unmounted: true,
+		},
+		"another mount of the same device took the target": {
+			arrange: func(_ *Provider, runner *fakeRunner, target string) {
+				runner.onUnmountTableLookup(func() { runner.restack("/dev/vg0/data", target) })
+			},
+			want: []error{mountguard.ErrTargetTakenOver},
+		},
+		"another device covered the target": {
+			arrange: func(_ *Provider, runner *fakeRunner, target string) {
+				runner.onUnmountTableLookup(func() { runner.overMount(target, "/dev/somebody-else") })
+			},
+			want: []error{mountguard.ErrTargetTakenOver, mountinfo.ErrNotVisibleThere},
+		},
+		"a table without IDs": {
+			arrange: func(p *Provider, runner *fakeRunner, _ string) { p.mountTable = plainMountTable{runner} },
+			want:    []error{mountguard.ErrMountUnidentified, mountguard.ErrNoMountID},
+		},
+		"the ID could not be read": {
+			arrange: func(p *Provider, runner *fakeRunner, _ string) {
+				p.mountTable = &onceUnreadableTable{fakeRunner: runner, err: unreadable}
+			},
+			want: []error{mountguard.ErrMountUnidentified, unreadable},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, runner, target := keyInsideTheMount(t)
+			tc.arrange(p, runner, target)
+
+			err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+			for _, want := range append([]error{ErrKeyFileInsideVolume}, tc.want...) {
+				if !errors.Is(err, want) {
+					t.Errorf("Mount = %v, want it to report %v", err, want)
+				}
+			}
+			if got := runner.mountCalls(); len(got) != 1 {
+				t.Fatalf("mount calls = %v, want exactly one", got)
+			}
+			got := runner.unmountCalls()
+			if tc.unmounted && (len(got) != 1 || got[0] != target) {
+				t.Errorf("unmount calls = %v, want [%s]", got, target)
+			}
+			if !tc.unmounted && len(got) != 0 {
+				t.Errorf("unmounted %v, which this call cannot show to be its own mount", got)
+			}
+		})
+	}
+}
+
+// TestAKeyPathRefusalIsUnwoundWhenTheCallerGaveUp: the ID is read on a context of its own.
+func TestAKeyPathRefusalIsUnwoundWhenTheCallerGaveUp(t *testing.T) {
+	p, runner, target := keyInsideTheMount(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runner.OnMount(func() {
+		if err := os.MkdirAll(filepath.Join(target, "keys"), 0o755); err != nil {
+			t.Errorf("MkdirAll inside the mounted volume: %v", err)
+		}
+		runner.withMounts(map[string][]string{"/dev/vg0/data": {target}})
+		cancel()
+	})
+
+	err := p.Mount(ctx, "data", target, common.MountOptions{})
+	if !errors.Is(err, ErrKeyFileInsideVolume) {
+		t.Fatalf("Mount = %v, want the key-path finding", err)
+	}
+	if errors.Is(err, mountguard.ErrMountUnidentified) {
+		t.Errorf("Mount = %v: the ID read gave up with the caller", err)
+	}
+	if got := runner.unmountCalls(); len(got) != 1 || got[0] != target {
+		t.Errorf("unmount calls = %v, want [%s]", got, target)
+	}
+}
+
+// TestAnUnreadableMountIDAloneDoesNotFailAMount: the ID is needed for a rollback only.
+func TestAnUnreadableMountIDAloneDoesNotFailAMount(t *testing.T) {
+	for name, table := range map[string]func(*fakeRunner) MountTable{
+		"a table without IDs": func(runner *fakeRunner) MountTable { return plainMountTable{runner} },
+		"the ID could not be read": func(runner *fakeRunner) MountTable {
+			return &onceUnreadableTable{fakeRunner: runner, err: &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+			p, runner := mountable(t, func(o *Options) {
+				o.KeyProvider = FileKeyProvider(keyFile)
+				o.luksKeyFile = keyFile
+			})
+			p.mountTable = table(runner)
+			runner.OnMount(func() { runner.withMounts(map[string][]string{"/dev/vg0/data": {target}}) })
+
+			if err := p.Mount(context.Background(), "data", target, common.MountOptions{}); err != nil {
+				t.Fatalf("Mount = %v, want nil: the key file is outside the volume", err)
+			}
+			if got := runner.unmountCalls(); len(got) != 0 {
+				t.Errorf("unmounted %v: an accepted mount must be left standing", got)
+			}
+		})
+	}
+}
+
+// TestNoMountIDIsReadWithoutAKeyFile: with no key file and no propagation policy there is nothing to roll back.
+func TestNoMountIDIsReadWithoutAKeyFile(t *testing.T) {
+	p, runner := mountable(t)
+	runner.withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}}).
+		onUnmountTableLookup(func() { t.Error("Mount read a mount ID it has no use for") })
+
+	if err := p.Mount(context.Background(), "data", "/mnt/data", common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
 	}
 }
 

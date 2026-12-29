@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
@@ -179,20 +180,23 @@ func (p *Provider) checkKeyFileAgainstMountedFilesystem(ctx context.Context, tar
 	return p.checkKeyFileOutsideOurVolumes(ctx, lvs)
 }
 
-// unwindRefusedMount unmounts a refused mount only if this volume is visible at the target, joining any rollback failure onto the finding.
-func (p *Provider) unwindRefusedMount(ctx context.Context, device, target string, finding error) error {
+// newMountID returns the ID of the mount just made at target, on a context of its own so a caller who gave up can still have it removed.
+func (p *Provider) newMountID(ctx context.Context, device, target string) (uint32, error) {
 	ctx, cancel := mountguard.UnwindContext(ctx)
 	defer cancel()
 
-	visible, err := p.visibleMountpointsFor(ctx, device)
-	if err != nil {
-		return errors.Join(finding, err)
+	return p.mountGuard().MountID(ctx, device, target)
+}
+
+// unwindKeyFileRefusal unmounts only the mount with the given ID and joins what kept it in place onto the finding; idErr is why there is no ID.
+func (p *Provider) unwindKeyFileRefusal(ctx context.Context, device, target string, id uint32, idErr, finding error) error {
+	left := p.mountGuard().Unwind(ctx, device, target, id, idErr, p.umount)
+	if left == nil {
+		return finding
 	}
-	if !contains(visible, target) {
-		return errors.Join(finding, errUnwindTargetTakenOver)
+	// The mount table's own error does not say that the refused mount was left in place.
+	if errors.Is(left, mountinfo.ErrNotVisibleThere) || errors.Is(left, mountinfo.ErrNotMounted) {
+		left = errors.Join(mountguard.ErrTargetTakenOver, left)
 	}
-	if err := p.umount(ctx, target); err != nil {
-		return errors.Join(finding, err)
-	}
-	return finding
+	return errors.Join(finding, left)
 }
