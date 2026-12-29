@@ -66,12 +66,16 @@ func packageBuilds(files []*skipFile) ([][]*skipFile, error) {
 	if !complete {
 		return nil, errTooManyBuilds
 	}
-	builds := make([][]*skipFile, len(sets))
-	for i, set := range sets {
+	var builds [][]*skipFile
+	for _, set := range sets {
+		var build []*skipFile
 		for _, group := range set {
 			if group < len(groups) {
-				builds[i] = append(builds[i], groups[group].files...)
+				build = append(build, groups[group].files...)
 			}
+		}
+		if len(build) > 0 {
+			builds = append(builds, build)
 		}
 	}
 	return builds, nil
