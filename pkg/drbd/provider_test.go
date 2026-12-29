@@ -4025,7 +4025,7 @@ func TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered(t *testing.T) {
 // xfsGrowCase is what happens to the volume's mount while xfs_growfs runs.
 type xfsGrowCase struct {
 	during func(r *fakeRunner)
-	plain  bool  // the mount table cannot report an ID
+	plain  bool  // the mount table cannot report an ID, so the tool does not run
 	cause  error // what the error wraps; nil when the grow counts
 }
 
@@ -4036,9 +4036,9 @@ func xfsGrowCases() map[string]xfsGrowCase {
 	covered := func(r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") }
 	return map[string]xfsGrowCase{
 		"nothing changes":              {during: func(*fakeRunner) {}},
-		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true, cause: mountguard.ErrNoMountID},
 		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
-		"another device covers, no ID": {during: covered, plain: true, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountguard.ErrNoMountID},
 		"another mount of the volume": {
 			during: func(r *fakeRunner) { r.restack(devicePath(0), testMountPoint) },
 			cause:  mountguard.ErrMountReplaced,
@@ -4109,15 +4109,159 @@ func TestMountCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 			if replaced && !errors.Is(err, mountguard.ErrTargetTakenOver) {
 				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
 			}
+			if tc.plain && !errors.Is(err, mountguard.ErrMountUnidentified) {
+				t.Errorf("Mount = %v, want it to say that the mount could not be identified", err)
+			}
 			assertNoUnmount(t, m)
 		})
 	}
 }
 
-// checkXFSGrow: the tool ran once, and the debt is cleared only by a grow that counts.
+// growOwedProvider owes the test volume a grow and mounts it at testMountPoint.
+// While the grow tool runs, during is called, and the tool then fails with toolErr if set.
+func growOwedProvider(t *testing.T, fsType string, toolErr bool, during func(p *Provider, r *fakeRunner)) (*Provider, *fakeRunner, *mount.Fake) {
+	t.Helper()
+	p, r, m := newTestProviderWithMounter(t)
+	spec := defaultSpec()
+	spec.FSType = fsType
+	provision(t, p, r, spec)
+	oweGrow(t, p)
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), fsType)
+	m.OnMount(func() { r.scriptMounts(devicePath(0), testMountPoint) })
+	for _, tool := range []*fakeResponse{r.on(binResize2fs, devicePath(0)), r.on(binXFSGrowfs, testMountPoint)} {
+		if toolErr {
+			tool.fails(1, "the grow failed")
+		} else {
+			tool.returns("")
+		}
+		tool.then(func() { during(p, r) })
+	}
+	return p, r, m
+}
+
+// TestMountRollsBackAFailedGrowOnlyFromItsOwnMount: the rollback goes by the ID of
+// the mount this Mount made, so it never detaches one that took the target since.
+func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
+	restack := func(_ *Provider, r *fakeRunner) { r.restack(devicePath(0), testMountPoint) }
+	// The record cannot be written once its directory is gone.
+	breakRecord := func(p *Provider, _ *fakeRunner) {
+		if err := os.Rename(p.cfg.StateDir, p.cfg.StateDir+".away"); err != nil {
+			t.Errorf("moving the state directory: %v", err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		only      string // the one filesystem the case applies to
+		toolErr   bool
+		during    func(p *Provider, r *fakeRunner)
+		takenOver bool
+	}{
+		"the tool fails": {toolErr: true, during: func(*Provider, *fakeRunner) {}},
+		"the tool fails after another mount of the volume took the target": {toolErr: true, during: restack, takenOver: true},
+		"the tool fails after another device covered the target": {
+			toolErr: true, takenOver: true,
+			during: func(_ *Provider, r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") },
+		},
+		"the record cannot be written": {during: breakRecord},
+		// An XFS grow is refused before the record is written when the mount was replaced.
+		"the record cannot be written after another mount took the target": {
+			only: "ext4", takenOver: true,
+			during: func(p *Provider, r *fakeRunner) { restack(p, r); breakRecord(p, r) },
+		},
+	} {
+		for _, fsType := range []string{"ext4", "xfs"} {
+			if tc.only != "" && tc.only != fsType {
+				continue
+			}
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, _, m := growOwedProvider(t, fsType, tc.toolErr, tc.during)
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+				if err == nil {
+					t.Fatal("Mount succeeded over a grow that failed")
+				}
+				if got := errors.Is(err, mountguard.ErrTargetTakenOver); got != tc.takenOver {
+					t.Errorf("Mount = %v; reports a target taken over: %v, want %v", err, got, tc.takenOver)
+				}
+				if tc.takenOver {
+					assertNoUnmount(t, m)
+				} else {
+					assertUnmounted(t, m, testMountPoint)
+				}
+				if _, statErr := os.Stat(p.cfg.StateDir + ".away"); statErr == nil {
+					if err := os.Rename(p.cfg.StateDir+".away", p.cfg.StateDir); err != nil {
+						t.Fatalf("moving the state directory back: %v", err)
+					}
+				}
+				if !growIsOwed(t, p) {
+					t.Error("the debt was cleared although Mount failed")
+				}
+			})
+		}
+	}
+}
+
+// TestMountDoesNotGrowAMountItCannotIdentify: a rollback could not tell the mount from
+// another one, so the grow is not tried and the mount stays.
+func TestMountDoesNotGrowAMountItCannotIdentify(t *testing.T) {
+	for _, fsType := range []string{"ext4", "xfs"} {
+		for name, tc := range map[string]struct {
+			table func(r *fakeRunner) MountTable
+			cause error
+		}{
+			"a table without IDs": {func(r *fakeRunner) MountTable { return plainMountTable{r} }, mountguard.ErrNoMountID},
+			"a failed read": {func(r *fakeRunner) MountTable {
+				return &onceUnreadableTable{fakeRunner: r, err: errGrowTableUnreadable}
+			}, errGrowTableUnreadable},
+		} {
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, r, m := growOwedProvider(t, fsType, false, func(*Provider, *fakeRunner) {})
+				p.mountTable = tc.table(r)
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+				var refused *VolumeError
+				if !errors.As(err, &refused) || !errors.Is(err, tc.cause) || !errors.Is(err, mountguard.ErrMountUnidentified) {
+					t.Fatalf("Mount = %v, want a *VolumeError with %v and ErrMountUnidentified", err, tc.cause)
+				}
+				r.assertNotRan(t, "resize2fs")
+				r.assertNotRan(t, "xfs_growfs")
+				assertNoUnmount(t, m)
+				if !growIsOwed(t, p) {
+					t.Error("the debt was cleared although nothing grew")
+				}
+			})
+		}
+	}
+}
+
+// TestMountUnwindsAGrowTheCallerGaveUpOn: the mount is identified on a context of its
+// own, so a caller who left right after it still gets it removed.
+func TestMountUnwindsAGrowTheCallerGaveUpOn(t *testing.T) {
+	p, r, m := growOwedProvider(t, "ext4", true, func(*Provider, *fakeRunner) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	m.OnMount(func() {
+		r.scriptMounts(devicePath(0), testMountPoint)
+		cancel()
+	})
+
+	if err := p.Mount(ctx, testVolume, testMountPoint, common.MountOptions{}); err == nil {
+		t.Fatal("Mount succeeded over a grow that failed")
+	}
+	assertUnmounted(t, m, testMountPoint)
+}
+
+// checkXFSGrow: the tool ran if the mount had an ID, and the debt is cleared only by a grow that counts.
 func checkXFSGrow(t *testing.T, p *Provider, r *fakeRunner, tc xfsGrowCase, err error) {
 	t.Helper()
-	r.assertRan(t, "xfs_growfs "+testMountPoint)
+	want := "may have reached another filesystem"
+	if tc.plain {
+		want = "could not be identified"
+		r.assertNotRan(t, "xfs_growfs")
+	} else {
+		r.assertRan(t, "xfs_growfs "+testMountPoint)
+	}
 	if tc.cause == nil {
 		if err != nil {
 			t.Fatalf("err = %v, want the grow to count", err)
@@ -4134,8 +4278,8 @@ func checkXFSGrow(t *testing.T, p *Provider, r *fakeRunner, tc xfsGrowCase, err 
 	if !errors.Is(err, tc.cause) {
 		t.Errorf("err = %v, want it to wrap %v", err, tc.cause)
 	}
-	if !strings.Contains(err.Error(), "may have reached another filesystem") {
-		t.Errorf("err = %v, want it to say what the tool may have grown", err)
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %v, want it to say %q", err, want)
 	}
 	if !growIsOwed(t, p) {
 		t.Error("the debt was cleared by a grow that may have reached another filesystem")

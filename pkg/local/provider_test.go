@@ -1597,13 +1597,13 @@ func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		during func(r *fakeRunner)
-		plain  bool  // the mount table cannot report an ID
+		plain  bool  // the mount table cannot report an ID, so the tool does not run
 		cause  error // what the error wraps; nil when the grow counts
 	}{
 		"nothing changes":              {during: func(*fakeRunner) {}},
-		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true, cause: mountguard.ErrNoMountID},
 		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
-		"another device covers, no ID": {during: covered, plain: true, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountguard.ErrNoMountID},
 		"another mount of the volume": {
 			during: func(r *fakeRunner) { r.restack(device, target) }, cause: mountguard.ErrMountReplaced,
 		},
@@ -1627,7 +1627,13 @@ func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 			})
 
 			err := p.Resize(context.Background(), "data", 2*gib)
-			assertLine(t, runner, "xfs_growfs "+target)
+			want := "may have reached another filesystem"
+			if tc.plain {
+				want = "could not be identified"
+				runner.mustNotRun(t, "xfs_growfs")
+			} else {
+				assertLine(t, runner, "xfs_growfs "+target)
+			}
 			if tc.cause == nil {
 				if err != nil {
 					t.Fatalf("Resize = %v, want the grow to count", err)
@@ -1641,8 +1647,8 @@ func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 			if !errors.Is(err, tc.cause) {
 				t.Errorf("Resize = %v, want it to wrap %v", err, tc.cause)
 			}
-			if !strings.Contains(err.Error(), "may have reached another filesystem") {
-				t.Errorf("Resize = %v, want it to say what the tool may have grown", err)
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Resize = %v, want it to say %q", err, want)
 			}
 		})
 	}
@@ -1650,6 +1656,20 @@ func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 
 // TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
 // is nothing to compare with after it, so the tool does not run.
+// TestResizeGrowsAMountedExt4WithoutAMountID: resize2fs takes the device, so a table without IDs is enough.
+func TestResizeGrowsAMountedExt4WithoutAMountID(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": "ext4"}).
+		withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
+	p := newTestProvider(t, runner, func(o *Options) { o.MountTable = plainMountTable{runner} })
+
+	if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	assertLine(t, runner, "resize2fs /dev/vg0/data")
+}
+
 func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
 	runner := newFakeRunner().
 		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).

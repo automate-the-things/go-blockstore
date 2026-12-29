@@ -545,10 +545,11 @@ func TestCheckMountIDTellsMountsApart(t *testing.T) {
 		"unreadable before":      {before: &readerTable{err: unreadable}, first: unreadable},
 		"unreadable after":       {before: &readerTable{id: 7}, after: &readerTable{err: unreadable}, wantID: 7, second: unreadable},
 		"no ID in the answer":    {before: &readerTable{}, first: ErrNoMountID},
-		"no reader, visible":     {before: visibleTable{visible: []string{"/mnt/x"}}, after: visibleTable{visible: []string{"/mnt/x"}}},
-		"no reader, covered":     {before: visibleTable{visible: []string{"/mnt/x"}}, after: visibleTable{visible: []string{"/mnt/y"}}, second: mountinfo.ErrNotVisibleThere},
-		"no reader, unreadable":  {before: visibleTable{err: unreadable}, first: unreadable},
-		"no reader, never there": {before: visibleTable{}, first: mountinfo.ErrNotVisibleThere},
+		"no reader, visible":     {before: visibleTable{visible: []string{"/mnt/x"}}, first: ErrNoMountID},
+		"no reader, never there": {before: visibleTable{}, first: ErrNoMountID},
+		"no reader, unreadable":  {before: visibleTable{err: unreadable}, first: ErrNoMountID},
+		"no reader after":        {before: &readerTable{id: 7}, after: visibleTable{visible: []string{"/mnt/x"}}, wantID: 7, second: ErrNoMountID},
+		"no ID after":            {before: &readerTable{id: 7}, after: &readerTable{}, wantID: 7, second: ErrNoMountID},
 		"no table at all":        {first: ErrTableCannotReport},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -561,6 +562,22 @@ func TestCheckMountIDTellsMountsApart(t *testing.T) {
 			}
 			if err := (Guard{Table: tc.after}).CheckMountID(context.Background(), "/dev/x", "/mnt/x", id); !errors.Is(err, tc.second) {
 				t.Errorf("CheckMountID = %v, want %v", err, tc.second)
+			}
+		})
+	}
+}
+
+// TestCheckMountIDNeverAcceptsUnknownID: two IDs that were never read are not the same mount.
+func TestCheckMountIDNeverAcceptsUnknownID(t *testing.T) {
+	for name, table := range map[string]mountinfo.Table{
+		"a table with IDs":     &readerTable{id: 7},
+		"a table that gives 0": &readerTable{},
+		"a table without IDs":  visibleTable{visible: []string{"/mnt/x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := (Guard{Table: table}).CheckMountID(context.Background(), "/dev/x", "/mnt/x", UnknownID)
+			if !errors.Is(err, ErrNoMountID) {
+				t.Errorf("CheckMountID = %v, want %v", err, ErrNoMountID)
 			}
 		})
 	}
