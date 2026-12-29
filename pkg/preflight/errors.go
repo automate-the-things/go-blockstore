@@ -16,6 +16,7 @@ package preflight
 import (
 	"errors"
 	"strings"
+	"syscall"
 )
 
 // Cause classifies WHY a capability is unavailable, because the remedies are
@@ -241,6 +242,9 @@ func (e *CapabilityError) Is(target error) bool {
 //
 // It is looked up per (capability, cause) first and falls back to a per-cause
 // answer, so a new capability inherits something useful rather than nothing.
+// For the drbd family lookup the underlying error decides as well: an absent
+// family and a kernel without generic netlink have the same cause and not the
+// same fix.
 // No remedy suggests --privileged as a way around a refusal: that grants every
 // capability, drops the seccomp profile AND the LSM confinement, and exposes
 // every host device, which is the opposite of the deployment this package is
@@ -248,6 +252,9 @@ func (e *CapabilityError) Is(target error) bool {
 // accepts mountPropagation: Bidirectional only on a container with privileged:
 // true, so that remedy names it, for the storage component alone.
 func (e *CapabilityError) Remedy() string {
+	if e.Capability == CapabilityDRBDControl && e.Cause == CauseKernelUnsupported && isSocketUnsupported(e.Err) {
+		return genericNetlinkRemedy
+	}
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
 		return specific
 	}
@@ -256,6 +263,14 @@ func (e *CapabilityError) Remedy() string {
 	}
 	return "This is not a condition this package knows a fix for; the error above is the kernel's own answer."
 }
+
+// isSocketUnsupported reports whether the kernel refused the socket itself, before any lookup.
+func isSocketUnsupported(err error) bool {
+	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
+}
+
+// genericNetlinkRemedy answers a drbd family lookup that had no generic netlink to ask.
+const genericNetlinkRemedy = "This kernel offers no generic netlink to this process. The lookup never reached the registry, so nothing is known about the drbd module, and loading drbd will not fix this. Run the node on a kernel with networking and generic netlink."
 
 // remedyKey identifies the most specific remedy: the pair of capability and
 // cause. A map rather than nested switches, so adding a capability is adding
@@ -292,7 +307,7 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityNetAdmin, CauseSyscallBlocked}: "The ethtool ioctl path could not be exercised at all — an UNPRIVILEGED read on a socket of its own failed too — so the refusal does not show that CAP_NET_ADMIN is absent, and granting it is not the first thing to try. The usual reason is a seccomp filter denying the syscall. Allow socket and ioctl in the seccomp profile the storage component runs under, in a NARROW custom profile. " + neverPrivileged,
 
-	{CapabilityDRBDControl, CauseKernelUnsupported}: "The drbd kernel module is not loaded: its generic-netlink family is not registered, so drbdsetup has nothing to talk to. Load it ON THE NODE (modprobe drbd) and make that persist across reboot — a container CANNOT load a module for itself however it is privileged, so no --cap-add and no seccomp change will fix this. If the module is absent from the node entirely, install the DRBD kernel module for this kernel version. If the error above says instead that the address family or protocol is not supported, the lookup never reached the registry: this kernel offers no generic netlink, and loading drbd will not fix that. " + neverPrivileged,
+	{CapabilityDRBDControl, CauseKernelUnsupported}: "The drbd kernel module is not loaded: its generic-netlink family is not registered, so drbdsetup has nothing to talk to. Load it ON THE NODE (modprobe drbd) and make that persist across reboot — a container CANNOT load a module for itself however it is privileged, so no --cap-add and no seccomp change will fix this. If the module is absent from the node entirely, install the DRBD kernel module for this kernel version. " + neverPrivileged,
 
 	{CapabilityDRBDControl, CauseSyscallBlocked}: "The drbd family could not be looked up because the netlink path itself is refused. Allow socket (AF_NETLINK), sendto and recvfrom in the seccomp profile the storage component runs under. This is not the module being absent and not a missing capability — the lookup never reached the kernel's registry. " + neverPrivileged,
 

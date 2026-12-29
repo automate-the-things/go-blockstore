@@ -1,3 +1,4 @@
 ### Fixed
 
 - **preflight**: The `net-admin` check no longer blames a seccomp filter when its second, unprivileged read fails for another reason, such as a full descriptor table; the cause is then `indeterminate`, and the message says only that this read failed as well, not that it never reached the driver. The error now names what both reads answered, and `errors.Is` matches either. ([#134](../../issues/134))
+- **preflight**: The remedy of the `drbd-control` check goes by the error of the lookup. When the kernel does not support the address family or the protocol of generic netlink, it says that nothing is known about the drbd module, that loading it will not help, and that the node needs a kernel with networking and generic netlink; it used to start by saying that the module is not loaded. For an absent family it still says to load the module, and no longer speaks of the address family. ([#134](../../issues/134))
