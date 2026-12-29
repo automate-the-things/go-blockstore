@@ -1234,17 +1234,23 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 
 // confirmEmpty repeats a probe that found nothing, with the mount table asked for the device before and after it,
 // because blkid is as silent about a device that is not there. The caller acts on what the repeat found. A table
-// that cannot identify the device is an error, so nothing is formatted or passed over on silence alone.
+// that cannot identify the device is an error, so nothing is formatted or passed over on silence alone. So is a
+// mount in either answer, with ErrDeviceMounted: the device carries a filesystem that blkid does not know.
 func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string, empty bool, err error) {
-	if _, lookupErr := p.isMounted(ctx, dev); lookupErr != nil {
-		return "", false, lookupErr
+	before, err := p.isMounted(ctx, dev)
+	if err != nil {
+		return "", false, err
 	}
 	found, empty, err := p.probeDevice(ctx, dev)
 	if err != nil || !empty {
 		return found, false, err
 	}
-	if _, lookupErr := p.isMounted(ctx, dev); lookupErr != nil {
-		return "", false, lookupErr
+	after, err := p.isMounted(ctx, dev)
+	if err != nil {
+		return "", false, err
+	}
+	if before || after {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceMounted}
 	}
 	return "", true, nil
 }
@@ -1677,6 +1683,10 @@ func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev 
 	found, empty, err := p.probeDevice(ctx, dev)
 	if err == nil && empty {
 		found, _, err = p.confirmEmpty(ctx, dev)
+		// Nothing is formatted here, and a volume is often mounted while it grows: its type is just not known.
+		if errors.Is(err, ErrDeviceMounted) {
+			return false, nil
+		}
 	}
 	if err != nil {
 		return false, err

@@ -257,6 +257,27 @@ func TestPromoteFormatsNoContainerOnADeviceItDidNotSee(t *testing.T) {
 	}
 }
 
+// TestPromoteFormatsNoContainerOnAMountedDevice: a mounted device carries a filesystem, also one that blkid does not know.
+func TestPromoteFormatsNoContainerOnAMountedDevice(t *testing.T) {
+	for name, script := range mountedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			script(r, devicePath(0))
+
+			assertMountedRefusal(t, p.Promote(context.Background(), testVolume), devicePath(0))
+			r.assertNotRan(t, "luks format")
+			r.assertNotRan(t, "luks open")
+			// The volume was primary before the call, so it stays primary.
+			r.assertNotRan(t, "drbdadm secondary")
+		})
+	}
+}
+
 // TestPromoteOpensAContainerThatAppearsAfterTheProbe: the silence was about its absence, so it is not formatted over.
 func TestPromoteOpensAContainerThatAppearsAfterTheProbe(t *testing.T) {
 	p, r, _ := newEncryptedProvider(t)
