@@ -46,6 +46,7 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 		use         = "package p\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
 		testingType = "package p\n\nimport \"testing\"\n\ntype elsewhere = testing.TB\n"
 		ownType     = "package p\n\ntype elsewhere struct{}\n\nfunc (elsewhere) SkipNow() {}\n"
+		helperType  = "package p\n\nimport \"example.com/helpers\"\n\ntype elsewhere = helpers.Handle\n"
 		reported    = "use.go:3"
 	)
 	tagged := func(tag, text string) string { return "//go:build " + tag + "\n\n" + text }
@@ -113,6 +114,22 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 		},
 		"build tags, handle last": {
 			map[string]string{"use.go": use, "a.go": tagged("!x", ownType), "b.go": tagged("x", testingType)}, []string{reported},
+		},
+		"build tags, own type first and a helper's type last": {
+			map[string]string{"use.go": use, "a.go": tagged("!x", ownType), "b.go": tagged("x", helperType)}, []string{reported},
+		},
+		"build tags, a helper's type first and own type last": {
+			map[string]string{"use.go": use, "a.go": tagged("x", helperType), "b.go": tagged("!x", ownType)}, []string{reported},
+		},
+		"build tags, own type in both": {
+			map[string]string{"use.go": use, "a.go": tagged("!x", ownType), "b.go": tagged("x", ownType)}, nil,
+		},
+		"build tags, a helper's type under a name of the other build": {
+			map[string]string{
+				"use.go": use,
+				"a.go":   tagged("!x", ownType+"\ntype Handle int\n\nvar _ Handle\n"),
+				"b.go":   tagged("x", "package p\n\nimport . \"example.com/helpers\"\n\ntype elsewhere = Handle\n"),
+			}, []string{reported},
 		},
 		"file name suffixes": {
 			map[string]string{"use.go": use, "a_darwin.go": ownType, "a_linux.go": testingType}, []string{reported},
@@ -232,9 +249,25 @@ func TestSkipGuardsSaysWhatItCannotTell(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsNamesTheSkipBeforeTheOpenQuestion: a handle in one build is a
+// skip, also when another build leaves the receiver open.
+func TestSkipGuardsNamesTheSkipBeforeTheOpenQuestion(t *testing.T) {
+	result, err := SkipGuards().Scan(newTree(t, map[string]string{
+		"use.go": "package p\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n",
+		"a.go":   "//go:build x\n\npackage p\n\nimport \"testing\"\n\ntype elsewhere = testing.TB\n",
+		"b.go":   "//go:build !x\n\npackage p\n\nimport \"example.com/helpers\"\n\ntype elsewhere = helpers.Handle\n",
+	}))
+	if err != nil || len(result.Findings) != 1 {
+		t.Fatalf("Scan = %v, %v; want one finding", result.Findings, err)
+	}
+	if want := "makes this test report SUCCESS"; !strings.Contains(result.Findings[0].Message, want) {
+		t.Errorf("the message does not say %q: %s", want, result.Findings[0].Message)
+	}
+}
+
 // TestResolveUsesWithoutFiles: a build can be empty, and that is not a failure.
 func TestResolveUsesWithoutFiles(t *testing.T) {
-	if uses, err := resolveUses(token.NewFileSet(), nil); err != nil || len(uses) != 0 {
+	if uses, _, err := resolveUses(token.NewFileSet(), nil); err != nil || len(uses) != 0 {
 		t.Errorf("resolveUses = %v, %v; want no uses and no error", uses, err)
 	}
 }
