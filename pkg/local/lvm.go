@@ -502,10 +502,10 @@ func (p *Provider) requireNoSignature(ctx context.Context, device string) error 
 	return nil
 }
 
-// requireDevice reports a device that is missing or cannot be used, for settledFSType, and a lookup that was
-// canceled or ran out of time, which ends before the device is looked at. After that the mount table identifies the
-// device before it reads its records, so a failure to read or parse them comes from a device that is there, and is
-// left out.
+// requireDevice reports a device that the mount table finds missing or unusable, for settledFSType, and a lookup that
+// was canceled or ran out of time. Any other failure of the table is left out, although it does not show that the device
+// is there: requireNoSignature shows that, because wipefs fails on a missing device, and it runs before settledFSType
+// answers that a device is empty.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
 	_, err := p.mountpointsFor(ctx, device)
 	if isUnidentified(err, device) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
