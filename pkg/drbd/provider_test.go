@@ -4022,6 +4022,149 @@ func TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered(t *testing.T) {
 	}
 }
 
+// xfsGrowCase is what happens to the volume's mount while xfs_growfs runs.
+type xfsGrowCase struct {
+	during func(r *fakeRunner)
+	plain  bool  // the mount table cannot report an ID
+	cause  error // what the error wraps; nil when the grow counts
+}
+
+var errGrowTableUnreadable = errors.New("the mount table went away")
+
+// xfsGrowCases: the grow counts only when the same mount is there before and after the tool.
+func xfsGrowCases() map[string]xfsGrowCase {
+	covered := func(r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") }
+	return map[string]xfsGrowCase{
+		"nothing changes":              {during: func(*fakeRunner) {}},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true},
+		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountinfo.ErrNotVisibleThere},
+		"another mount of the volume": {
+			during: func(r *fakeRunner) { r.restack(devicePath(0), testMountPoint) },
+			cause:  mountguard.ErrMountReplaced,
+		},
+		"the table cannot be read": {
+			during: func(r *fakeRunner) { r.failMountTable(errGrowTableUnreadable) },
+			cause:  errGrowTableUnreadable,
+		},
+	}
+}
+
+// plainMountTable hides the optional propagation half of the fake's mount table.
+type plainMountTable struct{ MountTable }
+
+// TestResizeCountsAnXFSGrowOnlyOnTheSameMount: xfs_growfs opens the path by
+// itself, so a mount that landed there meanwhile may be what it grew.
+func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
+	for name, tc := range xfsGrowCases() {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = "xfs"
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: "vol1", VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			r.scriptMounts(devicePath(0), testMountPoint)
+			if tc.plain {
+				p.mountTable = plainMountTable{r}
+			}
+			r.on(binXFSGrowfs, testMountPoint).returns("").then(func() { tc.during(r) })
+
+			checkXFSGrow(t, p, r, tc, p.Resize(context.Background(), testVolume, spec.SizeBytes))
+			assertNoUnmount(t, m)
+		})
+	}
+}
+
+// TestMountCountsAnXFSGrowOnlyOnTheSameMount: the same for the grow a Mount pays.
+// A mount that is not the one this Mount made stays.
+func TestMountCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
+	for name, tc := range xfsGrowCases() {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = "xfs"
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "xfs")
+			m.OnMount(func() { r.scriptMounts(devicePath(0), testMountPoint) })
+			if tc.plain {
+				p.mountTable = plainMountTable{r}
+			}
+			r.on(binXFSGrowfs, testMountPoint).returns("").then(func() { tc.during(r) })
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			checkXFSGrow(t, p, r, tc, err)
+			replaced := errors.Is(tc.cause, mountinfo.ErrNotVisibleThere) || errors.Is(tc.cause, mountguard.ErrMountReplaced)
+			if replaced && !errors.Is(err, mountguard.ErrTargetTakenOver) {
+				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
+			}
+			assertNoUnmount(t, m)
+		})
+	}
+}
+
+// checkXFSGrow: the tool ran once, and the debt is cleared only by a grow that counts.
+func checkXFSGrow(t *testing.T, p *Provider, r *fakeRunner, tc xfsGrowCase, err error) {
+	t.Helper()
+	r.assertRan(t, "xfs_growfs "+testMountPoint)
+	if tc.cause == nil {
+		if err != nil {
+			t.Fatalf("err = %v, want the grow to count", err)
+		}
+		if growIsOwed(t, p) {
+			t.Error("the filesystem grew and the record still owes the grow")
+		}
+		return
+	}
+	var refused *VolumeError
+	if !errors.As(err, &refused) || refused.Op != opGrow {
+		t.Fatalf("err = %v, want a *VolumeError of the grow", err)
+	}
+	if !errors.Is(err, tc.cause) {
+		t.Errorf("err = %v, want it to wrap %v", err, tc.cause)
+	}
+	if !strings.Contains(err.Error(), "may have reached another filesystem") {
+		t.Errorf("err = %v, want it to say what the tool may have grown", err)
+	}
+	if !growIsOwed(t, p) {
+		t.Error("the debt was cleared by a grow that may have reached another filesystem")
+	}
+}
+
+// TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
+// is nothing to compare with after it, so the tool does not run.
+func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
+	p, r, _ := newTestProviderWithMounter(t)
+	spec := defaultSpec()
+	spec.FSType = "xfs"
+	provision(t, p, r, spec)
+	r.reset()
+	r.scriptMounts(devicePath(0), testMountPoint)
+	p.mountTable = &onceUnreadableTable{fakeRunner: r, err: errGrowTableUnreadable}
+
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	grown, err := p.growFilesystemAt(context.Background(), &meta, testMountPoint)
+	var refused *VolumeError
+	if grown || !errors.As(err, &refused) || !errors.Is(err, errGrowTableUnreadable) {
+		t.Fatalf("growFilesystemAt = %v, %v; want a *VolumeError wrapping the failed read", grown, err)
+	}
+	r.assertNotRan(t, "xfs_growfs")
+}
+
 // TestResizeGrowsOnlyWhereTheVolumeIsVisible: a covered path belongs to the
 // filesystem on top of it, so Resize takes a visible path or refuses.
 func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {

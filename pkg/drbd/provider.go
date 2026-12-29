@@ -1135,6 +1135,10 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, mountguard.ErrMountReplaced) {
+		// unmountOwn goes by device and would detach the other mount of the volume.
+		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: mountguard.ErrTargetTakenOver})
+	}
 	cleanupCtx, cancel := cleanupContext(ctx)
 	defer cancel()
 	if unmountErr := p.unmountOwn(cleanupCtx, p.fsDevice(meta), target); unmountErr != nil {
@@ -1535,9 +1539,29 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 		if !mounted {
 			return false, nil
 		}
-		// xfs_growfs takes the mount point; there is no offline form.
+		// xfs_growfs takes the mount point; there is no offline form. It opens the
+		// path itself, so the grow counts only if the same mount is there before and
+		// after. A mount that lands and leaves again while the tool runs goes unseen.
+		guard := p.mountGuard()
+		id, err := guard.MountID(ctx, dev, path)
+		if err != nil {
+			return false, &VolumeError{
+				Op:     opGrow,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because its mount at %q could not be identified", meta.Name, path),
+				Err:    err,
+			}
+		}
 		if _, err := p.runner.Run(ctx, binXFSGrowfs, path); err != nil {
 			return false, &DeviceError{Op: opGrowXFS, Target: path, Err: err}
+		}
+		if err := guard.CheckMountID(ctx, dev, path, id); err != nil {
+			return false, &VolumeError{
+				Op:     opGrow,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("volume %q: the grow at %q does not count as done, because xfs_growfs may have reached another filesystem", meta.Name, path),
+				Err:    err,
+			}
 		}
 	default:
 		// Unreachable: FSType passed validateFSType at provision time, and the

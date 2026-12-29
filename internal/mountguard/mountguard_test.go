@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
@@ -517,5 +518,50 @@ func TestUnwindContextIsBounded(t *testing.T) {
 	}
 	if remaining := time.Until(deadline); remaining <= 0 || remaining > unwindTimeout {
 		t.Errorf("deadline is %v away, want it within (0, %v]", remaining, unwindTimeout)
+	}
+}
+
+// visibleTable is a plain table with the device visible at the given paths.
+type visibleTable struct {
+	plainTable
+	visible []string
+	err     error
+}
+
+func (v visibleTable) VisibleMountPointsFor(context.Context, string) ([]string, error) {
+	return v.visible, v.err
+}
+
+// TestCheckMountIDTellsMountsApart: only the mount seen before passes the check after.
+func TestCheckMountIDTellsMountsApart(t *testing.T) {
+	unreadable := errors.New("unreadable")
+	for name, tc := range map[string]struct {
+		before, after mountinfo.Table
+		wantID        uint32
+		first, second error
+	}{
+		"same mount":             {before: &readerTable{id: 7}, after: &readerTable{id: 7}, wantID: 7},
+		"another mount":          {before: &readerTable{id: 7}, after: &readerTable{id: 8}, wantID: 7, second: ErrMountReplaced},
+		"unreadable before":      {before: &readerTable{err: unreadable}, first: unreadable},
+		"unreadable after":       {before: &readerTable{id: 7}, after: &readerTable{err: unreadable}, wantID: 7, second: unreadable},
+		"no ID in the answer":    {before: &readerTable{}, first: ErrNoMountID},
+		"no reader, visible":     {before: visibleTable{visible: []string{"/mnt/x"}}, after: visibleTable{visible: []string{"/mnt/x"}}},
+		"no reader, covered":     {before: visibleTable{visible: []string{"/mnt/x"}}, after: visibleTable{visible: []string{"/mnt/y"}}, second: mountinfo.ErrNotVisibleThere},
+		"no reader, unreadable":  {before: visibleTable{err: unreadable}, first: unreadable},
+		"no reader, never there": {before: visibleTable{}, first: mountinfo.ErrNotVisibleThere},
+		"no table at all":        {first: ErrTableCannotReport},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id, err := (Guard{Table: tc.before}).MountID(context.Background(), "/dev/x", "/mnt/x")
+			if id != tc.wantID || !errors.Is(err, tc.first) {
+				t.Fatalf("MountID = %d, %v; want %d, %v", id, err, tc.wantID, tc.first)
+			}
+			if tc.first != nil {
+				return
+			}
+			if err := (Guard{Table: tc.after}).CheckMountID(context.Background(), "/dev/x", "/mnt/x", id); !errors.Is(err, tc.second) {
+				t.Errorf("CheckMountID = %v, want %v", err, tc.second)
+			}
+		})
 	}
 }
