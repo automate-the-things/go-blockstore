@@ -191,20 +191,51 @@ func (f *fakeRunner) ranSignal(name string, args ...string) <-chan struct{} {
 	return ran
 }
 
-// lockedOutWindow is how long a test watches for something the provider's lock
-// must hold off. Without the lock it happens as soon as its goroutine is
-// scheduled, far inside this window.
-const lockedOutWindow = 200 * time.Millisecond
+// lockDeadline bounds the wait for a competitor; it is reached only when the test is broken.
+const lockDeadline = 10 * time.Second
 
-// firedWithin reports whether the signal fires before the window closes.
-func firedWithin(signal <-chan struct{}, window time.Duration) bool {
-	timer := time.NewTimer(window)
-	defer timer.Stop()
+// contendedLocker is a provider lock that signals the first caller it keeps waiting.
+type contendedLocker struct {
+	mu        sync.Mutex
+	once      sync.Once
+	contended chan struct{}
+}
+
+// watchLock replaces the provider's lock. Call it before any goroutine uses the provider.
+func watchLock(p *Provider) *contendedLocker {
+	l := &contendedLocker{contended: make(chan struct{})}
+	p.mu = l
+	return l
+}
+
+func (l *contendedLocker) Lock() {
+	if l.mu.TryLock() {
+		return
+	}
+	l.once.Do(func() { close(l.contended) })
+	l.mu.Lock()
+}
+
+func (l *contendedLocker) Unlock() { l.mu.Unlock() }
+
+// keptOut waits until a competitor is waiting for the lock, and returns "" then. It returns broken
+// when the competitor's step ran instead, and says so when the competitor did neither.
+func (l *contendedLocker) keptOut(ran <-chan struct{}, broken string) string {
+	deadline := time.NewTimer(lockDeadline)
+	defer deadline.Stop()
 	select {
-	case <-signal:
-		return true
-	case <-timer.C:
-		return false
+	case <-ran:
+		return broken
+	case <-l.contended:
+	case <-deadline.C:
+		return "the competitor neither ran nor reached the lock within " + lockDeadline.String()
+	}
+	// A step taken before the lock leaves both signals set, and select picks either.
+	select {
+	case <-ran:
+		return broken
+	default:
+		return ""
 	}
 }
 
