@@ -569,7 +569,6 @@ func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
 	}
 }
 
-// TestTheObservationSurvivesACallerWhoGaveUp uses the cross-volume fixture, the half that reads the mount table.
 // TestAMountFoundAbsentRightAfterItWasMadeIsAFailure: the first ID read then has an answer, that the
 // mount is not what is at the target. A read that failed says nothing and fails no Mount.
 func TestAMountFoundAbsentRightAfterItWasMadeIsAFailure(t *testing.T) {
@@ -640,6 +639,7 @@ func TestAMountFoundAbsentRightAfterItWasMadeIsAFailure(t *testing.T) {
 	}
 }
 
+// TestTheObservationSurvivesACallerWhoGaveUp uses the cross-volume fixture, the half that reads the mount table.
 func TestTheObservationSurvivesACallerWhoGaveUp(t *testing.T) {
 	base := t.TempDir()
 	mountOfA := filepath.Join(base, "a")
