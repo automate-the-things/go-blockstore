@@ -397,6 +397,45 @@ func TestAVolumeWithUnidentifiedContentIsNotRaw(t *testing.T) {
 	}
 }
 
+// errNoLookup is a mount table that fails before it looks at the device.
+var errNoLookup = errors.New("the mount table is not available")
+
+// TestAMissingDeviceIsNotRawWhenTheMountTableFails: a table that never looked at the device does not show that it is
+// there, and blkid is silent about a missing one.
+func TestAMissingDeviceIsNotRawWhenTheMountTableFails(t *testing.T) {
+	ctx := context.Background()
+	for method, tc := range map[string]struct {
+		device string
+		call   func(*Provider) error
+	}{
+		"Attach":  {dataDevice, func(p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err }},
+		"Detach":  {dataDevice, func(p *Provider) error { return p.Detach(ctx, "data", "node-a") }},
+		"Resize":  {dataDevice, func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) }},
+		"restore": {snapDevice, func(p *Provider) error { _, err := p.Provision(ctx, restoreSpec); return err }},
+	} {
+		t.Run(method, func(t *testing.T) {
+			fixtures := []lvFixture{{
+				Name: "data", SizeBytes: gib, Active: true, Tags: []string{encryptedTagFor(luksHeaderBytes)},
+			}}
+			if tc.device == snapDevice {
+				fixtures = snapshotFixtures()
+			}
+			runner := newFakeRunner().withLVs(fixtures...).failMountTable(errNoLookup).
+				fail("wipefs", 1, "wipefs: error: "+tc.device+": probing initialization failed: No such file or directory")
+
+			err := tc.call(newTestProvider(t, runner, withKey))
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != tc.device {
+				t.Errorf("%s = %v, want an LVMError for %s", method, err, tc.device)
+			}
+			assertTagKept(t, runner)
+			assertNothingCopied(t, runner)
+			runner.mustNotRun(t, "lvextend")
+			runner.mustNotRun(t, "lvcreate")
+		})
+	}
+}
+
 // TestMountRefusesAMappingWithUnidentifiedContent: the volume is a known container, and what is inside is not.
 func TestMountRefusesAMappingWithUnidentifiedContent(t *testing.T) {
 	runner := luksVolume(true).withOpenMappings("bs-vg0_data").
