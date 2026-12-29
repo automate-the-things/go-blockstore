@@ -513,15 +513,18 @@ func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
 	for name, tc := range map[string]struct {
 		firstRead   error
 		replacement string
-		want        []error // none: Mount succeeds
+		want        []error
 		typed       bool
 	}{
 		"the first read failed, private replacement": {
 			firstRead: unreadable, replacement: "private",
 			want: []error{preflight.ErrMountNotPropagated, mountguard.ErrMountUnidentified, unreadable},
 		},
-		// Nothing shows the replacement, and a failed ID read alone fails no Mount.
-		"the first read failed, shared replacement": {firstRead: unreadable, replacement: "shared:7"},
+		// The check passes for the replacement, and only the failed read shows that it proves nothing.
+		"the first read failed, shared replacement": {
+			firstRead: unreadable, replacement: "shared:7",
+			want: []error{preflight.ErrUnavailable, preflight.ErrIndeterminate, mountguard.ErrMountUnidentified, unreadable},
+		},
 		"the first read succeeded, private replacement": {
 			replacement: "private",
 			want:        []error{preflight.ErrMountNotPropagated, mountguard.ErrTargetTakenOver},
@@ -550,9 +553,6 @@ func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
 			runner.OnMount(func() { runner.withMounts(map[string][]string{device: {target}}) })
 
 			err := p.Mount(context.Background(), "data", target, common.MountOptions{})
-			if len(tc.want) == 0 && err != nil {
-				t.Errorf("Mount = %v, want nil", err)
-			}
 			for _, want := range tc.want {
 				if !errors.Is(err, want) {
 					t.Errorf("Mount = %v, want it to report %v", err, want)
@@ -569,13 +569,55 @@ func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
 	}
 }
 
+// noIDTable answers the propagation question without a mount ID.
+type noIDTable struct{ *fakeRunner }
+
+func (n noIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	_, propagates, spelling, err := n.fakeRunner.PropagationOf(ctx, device, target)
+	return mountguard.UnknownID, propagates, spelling, err
+}
+
+// TestATableWithoutIDsFailsAMountThatRequiresPropagation: without an ID the check that passed
+// cannot be tied to the mount made here.
+func TestATableWithoutIDsFailsAMountThatRequiresPropagation(t *testing.T) {
+	const device = "/dev/vg0/data"
+	target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
+	p, runner := mountable(t, requireShared, func(o *Options) {
+		o.KeyProvider = FileKeyProvider(keyFile)
+		o.luksKeyFile = keyFile
+	})
+	p.mountTable = noIDTable{runner}
+	runner.OnMount(func() {
+		runner.withMounts(map[string][]string{device: {target}}).withPropagation(target, "shared:7")
+	})
+
+	err := p.Mount(context.Background(), "data", target, common.MountOptions{})
+	var finding *preflight.CapabilityError
+	if !errors.As(err, &finding) || finding.Capability != preflight.CapabilityMountPropagation ||
+		finding.Cause != preflight.CauseIndeterminate {
+		t.Fatalf("Mount = %v, want an indeterminate propagation finding", err)
+	}
+	if !strings.Contains(finding.Probe, device) || !strings.Contains(finding.Probe, target) {
+		t.Errorf("Probe = %q, want it to name the mount that was not identified", finding.Probe)
+	}
+	for _, want := range []error{mountguard.ErrMountUnidentified, mountguard.ErrNoMountID} {
+		if !errors.Is(err, want) {
+			t.Errorf("Mount = %v, want it to report %v", err, want)
+		}
+	}
+	if got := runner.unmountCalls(); len(got) != 0 {
+		t.Errorf("unmounted %v without knowing whose mount it is", got)
+	}
+}
+
 // TestAMountFoundAbsentRightAfterItWasMadeIsAFailure: the first ID read then has an answer, that the
-// mount is not what is at the target. A read that failed says nothing and fails no Mount.
+// mount is not what is at the target. A read that failed says nothing, and fails a Mount only when
+// propagation is required.
 func TestAMountFoundAbsentRightAfterItWasMadeIsAFailure(t *testing.T) {
 	const device = "/dev/vg0/data"
 	for name, tc := range map[string]struct {
 		firstRead func(target string) error
-		absent    error // nil: Mount succeeds
+		absent    error // nil: the read failed
 	}{
 		"nothing of the volume is at the target": {
 			firstRead: func(target string) error {
@@ -620,8 +662,16 @@ func TestAMountFoundAbsentRightAfterItWasMadeIsAFailure(t *testing.T) {
 					t.Errorf("unmounted %v, which this call cannot show to be its own mount", got)
 				}
 				if tc.absent == nil {
-					if err != nil {
-						t.Errorf("Mount = %v, want nil", err)
+					if len(opts) == 0 {
+						if err != nil {
+							t.Errorf("Mount = %v, want nil", err)
+						}
+						return
+					}
+					for _, want := range []error{preflight.ErrIndeterminate, mountguard.ErrMountUnidentified, os.ErrPermission} {
+						if !errors.Is(err, want) {
+							t.Errorf("Mount = %v, want it to report %v", err, want)
+						}
 					}
 					return
 				}

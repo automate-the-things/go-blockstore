@@ -18,12 +18,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 )
 
 func TestListLVsParsesTheReport(t *testing.T) {
@@ -659,6 +661,35 @@ func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {
 			runner.mustNotRun(t, "xfs_growfs")
 			runner.mustNotRun(t, "resize2fs")
 			runner.mustNotRun(t, "e2fsck")
+		})
+	}
+}
+
+// TestResizeLeavesAFilesystemItCannotGrowAlone: with no tool to run, where the volume is mounted
+// does not matter, so neither a covered path nor an unreadable mount table fails the Resize.
+func TestResizeLeavesAFilesystemItCannotGrowAlone(t *testing.T) {
+	const device = "/dev/vg0/data"
+	for name, prepare := range map[string]func(*fakeRunner){
+		"the only mount is covered": func(r *fakeRunner) {
+			r.withMounts(map[string][]string{device: {"/mnt/covered"}}).overMount("/mnt/covered", "/dev/other")
+		},
+		"the mount table cannot be read": func(r *fakeRunner) {
+			r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{device: "f2fs"})
+			prepare(runner)
+			p := newTestProvider(t, runner)
+
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Fatalf("Resize = %v, want nil: this driver grows no f2fs", err)
+			}
+			for _, tool := range []string{"xfs_growfs", "resize2fs", "e2fsck"} {
+				runner.mustNotRun(t, tool)
+			}
 		})
 	}
 }

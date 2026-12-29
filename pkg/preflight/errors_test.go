@@ -16,7 +16,9 @@ package preflight
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -183,14 +185,47 @@ func TestMountRemedyDoesNotOverstateTheWitness(t *testing.T) {
 	}
 }
 
-// TestDRBDRemedyCoversAKernelWithoutGenericNetlink covers the answers other than
-// ENOENT that the probe reports as an unsupported kernel. Loading the module
-// does not fix those.
+// TestDRBDRemedyCoversAKernelWithoutGenericNetlink: the errors the probe reports as an unsupported
+// kernel have two fixes, and each remedy gives only its own.
 func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
-	remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported}).Remedy()
-	for _, want := range []string{"modprobe drbd", "address family or protocol is not supported"} {
-		if !strings.Contains(remedy, want) {
-			t.Errorf("the remedy does not say %q:\n%s", want, remedy)
+	module := []string{"drbd kernel module is not loaded", "modprobe drbd"}
+	socket := []string{"offers no generic netlink to this process", "never reached the registry", "loading drbd will not fix"}
+	for name, tc := range map[string]struct {
+		err       error
+		want, not []string
+	}{
+		"the family is absent":          {syscall.ENOENT, module, append([]string{"address family", "protocol"}, socket...)},
+		"no underlying error":           {nil, module, append([]string{"address family", "protocol"}, socket...)},
+		"an error without an errno":     {errors.New("no such family"), module, socket},
+		"the address family is missing": {syscall.EAFNOSUPPORT, socket, append([]string{"modprobe"}, module...)},
+		"the protocol is missing":       {syscall.EPROTONOSUPPORT, socket, append([]string{"modprobe"}, module...)},
+		"a wrapped errno of the socket": {os.NewSyscallError("socket", syscall.EAFNOSUPPORT), socket, append([]string{"modprobe"}, module...)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: tc.err}).Remedy()
+			for _, want := range tc.want {
+				if !strings.Contains(remedy, want) {
+					t.Errorf("the remedy does not say %q:\n%s", want, remedy)
+				}
+			}
+			for _, not := range tc.not {
+				if strings.Contains(remedy, not) {
+					t.Errorf("the remedy says %q, which is the other condition:\n%s", not, remedy)
+				}
+			}
+		})
+	}
+}
+
+// TestASocketErrnoChangesOnlyTheDRBDRemedy: the errno picks the text for the family lookup alone.
+func TestASocketErrnoChangesOnlyTheDRBDRemedy(t *testing.T) {
+	for _, key := range []remedyKey{
+		{CapabilityDeviceMapper, CauseKernelUnsupported},
+		{CapabilityDRBDControl, CauseSyscallBlocked},
+	} {
+		remedy := (&CapabilityError{Capability: key.capability, Cause: key.cause, Err: syscall.EAFNOSUPPORT}).Remedy()
+		if remedy != remedies[key] {
+			t.Errorf("%s/%s with a socket errno got another remedy:\n%s", key.capability, key.cause, remedy)
 		}
 	}
 }
@@ -237,6 +272,11 @@ func TestNoRemedyEverRecommendsPrivileged(t *testing.T) {
 	for key, remedy := range remedies {
 		t.Run(string(key.capability)+"/"+string(key.cause), func(t *testing.T) {
 			check(t, "the remedy", remedy)
+		})
+	}
+	for _, errno := range []error{syscall.EAFNOSUPPORT, syscall.EPROTONOSUPPORT} {
+		t.Run("drbd without generic netlink/"+errno.Error(), func(t *testing.T) {
+			check(t, "the remedy", (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: errno}).Remedy())
 		})
 	}
 	for cause, remedy := range causeRemedies {

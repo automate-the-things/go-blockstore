@@ -1239,6 +1239,15 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 			Err:    errors.Join(mountguard.ErrTargetTakenOver, idErr),
 		}
 	}
+	// Without the ID nothing shows that the check passed for the mount made here.
+	if idErr != nil && p.mountGuard().Policy == mountguard.Shared {
+		return p.unwindUnverifiedMount(ctx, device, target, mountguard.UnknownID, &preflight.CapabilityError{
+			Capability: preflight.CapabilityMountPropagation,
+			Cause:      preflight.CauseIndeterminate,
+			Probe:      "identifying the mount of " + device + " at " + target + " right after it was made, to tell it from another mount there",
+			Err:        idErr,
+		})
+	}
 	// The check passed for the mount at the target, which has to be the one made here.
 	if id != mountguard.UnknownID && verifiedID != mountguard.UnknownID && verifiedID != id {
 		return &VolumeError{
@@ -1443,7 +1452,10 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 	if err != nil {
 		return err
 	}
-	if fsType == "" {
+	// For any other type no tool runs, so where it is mounted must not fail the resize.
+	switch fsType {
+	case "ext2", "ext3", "ext4", "xfs":
+	default:
 		return nil
 	}
 
