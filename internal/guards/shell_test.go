@@ -133,6 +133,128 @@ func TestFailOpenFollowsAnOpenQuote(t *testing.T) {
 	}
 }
 
+// TestFailOpenFollowsAQuotedSubstitution: the quoting starts afresh inside "$( )", and
+// its end returns to the quote around it.
+func TestFailOpenFollowsAQuotedSubstitution(t *testing.T) {
+	const comment = "# not cmd || true\n"
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"a comment":                        {"x=\"$(\n" + comment + "cmd\n)\"\n" + comment, nil},
+		"a comment behind a command":       {"x=\"$(cmd # || true\n)\"\n" + comment, nil},
+		"a comment behind the start":       {"x=\"$(# || true\n)\"\n" + comment, nil},
+		"a swallow":                        {"x=\"$(\ncmd || true\n)\"\n", []int{2}},
+		"a swallow behind a comment":       {"x=\"$(\n# why\ncmd || true\n)\"\n", []int{3}},
+		"a swallow behind the quote":       {"x=\"$(\ncmd\n)\" || true\n" + comment, []int{3}},
+		"a number sign behind it":          {"x=\"$(\ncmd\n) # a\" || true\n" + comment, []int{3}},
+		"a number sign in the outer quote": {"x=\"$(\ncmd\n)\n# a\" || true\n" + comment, []int{4}},
+		"a parenthesis in single quotes":   {"x=\"$(\ncmd ')'\n" + comment + ")\"\n" + comment, nil},
+		"a parenthesis in double quotes":   {"x=\"$(\ncmd \")\"\n" + comment + ")\"\n" + comment, nil},
+		"an escaped parenthesis":           {"x=\"$(\ncmd \\)\n" + comment + ")\"\n" + comment, nil},
+		"a number sign in a quote":         {"x=\"$(\ncmd \"\n# a\" || true\n)\"\n" + comment, []int{3}},
+		"a quote that holds a swallow":     {"x=\"$(\ncmd ') # ' || true\n)\"\n" + comment, []int{2}},
+		"a backslash in single quotes":     {"x=\"$(\ncmd '\\'\n" + comment + ")\"\n" + comment, nil},
+		"a comment with an apostrophe":     {"x=\"$(\n# it's\n" + comment + ")\"\n" + comment, nil},
+		"a comment with a double quote":    {"x=\"$(\n# a \"\n" + comment + ")\"\n" + comment, nil},
+		"a comment with a parenthesis":     {"x=\"$(\n# a)\n" + comment + ")\"\n" + comment, nil},
+		"a swallow behind such comments":   {"x=\"$(\n# it's a) \"\ncmd ' # a' || true\n)\"\n" + comment, []int{3}},
+		"a subshell":                       {"x=\"$(\n(cmd)\n" + comment + ")\"\n" + comment, nil},
+		"a comment in a subshell":          {"x=\"$(\n(\n# a)\ncmd)\n" + comment + ")\"\n" + comment, nil},
+		"a process substitution":           {"x=\"$(\ncmd <(cmd)\n" + comment + ")\"\n" + comment, nil},
+		"two levels":                       {"x=\"$(\ncmd \"$(\n" + comment + ")\"\n" + comment + ")\"\n" + comment, nil},
+		"two levels, the inner one bare":   {"x=\"$(\ncmd $(\n" + comment + ")\n" + comment + ")\"\n" + comment, nil},
+		"two levels with swallows":         {"x=\"$(\ncmd \"$(\ncmd || true\n)\n# a\" || true\n)\" || true\n" + comment, []int{3, 5, 6}},
+		"two on one line":                  {"x=\"$(cmd) $(cmd # || true\n)\"\n" + comment, nil},
+		"arithmetic":                       {"x=\"$(( (1 + 2) << 3 ))\n# a\" || true\n" + comment, []int{2}},
+		"arithmetic in it":                 {"x=\"$(\ny=$(( (1 + 2) << BITS ))\n" + comment + ")\"\n" + comment, nil},
+		"an arithmetic command in it":      {"x=\"$(\n((n++))\n" + comment + ")\"\n" + comment, nil},
+		"an expansion with a parenthesis":  {"x=\"$(\ncmd ${a%)} ${a/ # /}\n" + comment + ")\"\n" + comment, nil},
+		"an expansion with a number sign":  {"x=\"$(\ncmd ${a/ # /} || true\n)\"\n", []int{2}},
+		"an expansion with quotes":         {"x=\"$(\ncmd \"${a:-\"b # c\"}\" || true\n" + comment + ")\"\n" + comment, []int{2}},
+		"an escaped dollar sign":           {"x=\"\\$(\n# a\" || true\n" + comment, []int{2}},
+		"a process number":                 {"x=\"$$(\n# a\" || true\n" + comment, []int{2}},
+		"single quotes around it":          {"x='$(\n# a' || true\n" + comment, []int{2}},
+		"a word behind a substitution":     {"x=\"$(\ncmd $(cmd)# || true\n)\"\n" + comment, []int{2}},
+		"a word that goes on":              {"x=\"$(\ncmd arg\\\n#suffix || true\n)\"\n" + comment, []int{3}},
+		"a blank before a continued line":  {"x=\"$(\ncmd \\\n" + comment + ")\"\n" + comment, nil},
+		"a here-document":                  {"x=\"$(cat <<EOF\nit's a) \"\nEOF\n)\"\n" + comment, nil},
+		"a here-document on another line":  {"x=\"$(\ncat <<EOF\nit's a) \"\nEOF\n" + comment + ")\"\n" + comment, nil},
+		"a swallow in a here-document":     {"x=\"$(\ncat <<EOF\nit's\ncmd || true\nEOF\n)\"\n" + comment, []int{4}},
+		"a here-string":                    {"x=\"$(\ncat <<<word\n" + comment + ")\"\n" + comment, nil},
+		"a here-document in backquotes":    {"x=\"`cat <<EOF\nsay \"it's\nEOF\n`\"\n" + comment, nil},
+		"a here-document behind the end":   {"x=\"$(cmd) <<EOF\"\ncmd 'one\n# two' || true\n", []int{3}},
+	} {
+		text, inBlock, inRecipe := tc.text, "      - run: |\n", "all:\n"
+		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+			inBlock += "          " + line + "\n"
+			inRecipe += "\t" + strings.ReplaceAll(line, "$", "$$") + "\n"
+		}
+		for kind, file := range map[string]struct {
+			name, text string
+			above      int // the lines before the script
+		}{
+			"script": {"a.sh", text, 0}, "run block": {"a.yml", inBlock, 1}, "recipe": {"Makefile", inRecipe, 1},
+		} {
+			t.Run(name+" in a "+kind, func(t *testing.T) {
+				result, err := FailOpenShell().Scan(newTree(t, map[string]string{file.name: file.text}))
+				if err != nil {
+					t.Fatalf("Scan: %v", err)
+				}
+				var got []int
+				for _, finding := range result.Findings {
+					got = append(got, finding.Line-file.above)
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("reported lines = %v, want %v in %q", got, tc.want, file.text)
+				}
+			})
+		}
+	}
+}
+
+// TestFailOpenReportsWhatItCannotFollow: where the end of a quoted substitution is not
+// known, a real swallow is reported, and so is a comment that mentions one.
+func TestFailOpenReportsWhatItCannotFollow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, text string
+		want       []string
+	}{
+		"a case":                           {"a.sh", "x=\"$(\ncase $y in\na) echo \" # a\" || true ;;\nesac\n)\"\n", []string{"a.sh:3"}},
+		"a case on one line":               {"a.sh", "x=\"$(case $y in a) echo \" # a\" || true ;; esac)\"\n", []string{"a.sh:1"}},
+		"a comment behind a case":          {"a.sh", "x=\"$(\ncase $y in\na) cmd ;;\nesac\n)\"\n# not cmd || true\n", []string{"a.sh:6"}},
+		"a comment before a case":          {"a.sh", "x=\"$(\n# not cmd || true\ncase $y in\na) cmd ;;\nesac\n)\"\n", nil},
+		"a case outside a quote":           {"a.sh", "case $y in\na) x=\"$(cmd)\" ;;\nesac\n# not cmd || true\n", nil},
+		"a word that starts with case":     {"a.sh", "x=\"$(\ncases a\n)\"\n# not cmd || true\n", nil},
+		"backquotes":                       {"a.sh", "x=\"$(\ncmd `cmd # a` || true\n)\"\n", []string{"a.sh:2"}},
+		"a quote escaped in $' '":          {"a.sh", "x=\"$(\ncmd $'\\'' ' # a' || true\n)\"\n", []string{"a.sh:2"}},
+		"a here-document without a name":   {"a.sh", "x=\"$(\ncat <<$END\nit's\n$END\ncmd ' # a' || true\n)\"\n", []string{"a.sh:5"}},
+		"a subshell that looks like (( ))": {"a.sh", "x=\"$((cmd # it's\n) | cmd ' # a' || true)\"\n", []string{"a.sh:2"}},
+		"an apostrophe in an expansion":    {"a.sh", "x=\"$(\ncmd \"${a:-it's}\" ' # a' || true\n)\"\n", []string{"a.sh:2"}},
+		"a word behind a parenthesis":      {"a.sh", "x=\"$(\ncmd !(a)#b || true\n)\"\n", []string{"a.sh:2"}},
+
+		"the end of a block": {"a.yml", "      - run: |\n          x=\"$(case $y in a) ;; esac)\"\n      - run: |\n          # not cmd || true\n", nil},
+		"the end of a rule":  {"Makefile", "all:\n\tx=\"$$(case $$y in a) ;; esac)\"\nother:\n\t# not cmd || true\n", nil},
+
+		"a reference of Make":                {"Makefile", "all:\n\tx=\"$(info it's)\" # || true\n", nil},
+		"a reference of Make in it":          {"Makefile", "all:\n\tx=\"$$(cmd $(info it's a) # || true\n\t)\"\n\t# not cmd || true\n", nil},
+		"a swallow in a reference of Make":   {"Makefile", "all:\n\tx=\"$$(cmd $(shell cmd || true))\"\n", []string{"Makefile:2"}},
+		"a quoted scalar of YAML":            {"a.yml", "run: \"x=$(cmd # a\\n) || true\"\n", []string{"a.yml:1"}},
+		"a comment in a define":              {"Makefile", "define run\nx=\"$$(\n# not cmd || true\n)\"\nendef\n", nil},
+		"a swallow in a define with a quote": {"Makefile", "define run\nx=\"$$(\ncmd ' # a' || true\n)\"\nendef\n", []string{"Makefile:3"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := FailOpenShell().Scan(newTree(t, map[string]string{tc.file: tc.text}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
+
 // TestFailOpenReadsRecipePrefixes: Make takes "@", "-" and "+" away from the start of
 // a recipe line, so the shell sees a comment behind them. On a line that continues
 // another one they stay, and "@#" is a word.
