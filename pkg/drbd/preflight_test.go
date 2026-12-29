@@ -23,6 +23,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/local"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
@@ -252,7 +253,7 @@ func TestPreflightSettingSpellings(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ParseConfig(preflight=%q): %v", spelling, err)
 				}
-				if cfg.Preflight != want {
+				if cfg.Preflight != PreflightMode(want) {
 					t.Errorf("Preflight = %v, want %v", cfg.Preflight, want)
 				}
 			})
@@ -288,6 +289,32 @@ func TestPreflightSettingSpellings(t *testing.T) {
 			t.Errorf("Preflight = %v, want PreflightConfigured", cfg.Preflight)
 		}
 	})
+}
+
+// TestPreflightModeIsNotTheLocalProvidersType: a caller that handles both
+// providers tells their modes apart by type, constants included.
+func TestPreflightModeIsNotTheLocalProvidersType(t *testing.T) {
+	provider := func(mode any) string {
+		switch mode.(type) {
+		case local.PreflightMode:
+			return "local"
+		case PreflightMode:
+			return "drbd"
+		default:
+			return "neither"
+		}
+	}
+
+	for _, mode := range []any{local.PreflightConfigured, local.PreflightAll, local.PreflightOff} {
+		if got := provider(mode); got != "local" {
+			t.Errorf("local mode %v was taken for %s", mode, got)
+		}
+	}
+	for _, mode := range []any{PreflightConfigured, PreflightAll, PreflightOff} {
+		if got := provider(mode); got != "drbd" {
+			t.Errorf("drbd mode %v was taken for %s", mode, got)
+		}
+	}
 }
 
 // TestPreflightModeSpellingsAreStableAndComplete pins the whole error text of a

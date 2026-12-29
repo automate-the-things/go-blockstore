@@ -233,7 +233,7 @@ func TestPreflightSettingSpellings(t *testing.T) {
 				if err != nil && !errors.Is(err, preflight.ErrUnavailable) {
 					t.Fatalf("NewFromSettings(preflight=%q) = %v, want either success or a privilege refusal", spelling, err)
 				}
-				if want == PreflightOff && err != nil {
+				if PreflightMode(want) == PreflightOff && err != nil {
 					t.Errorf(`NewFromSettings(preflight="off") = %v, want success`, err)
 				}
 			})
