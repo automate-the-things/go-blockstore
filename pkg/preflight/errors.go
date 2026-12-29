@@ -243,8 +243,7 @@ func (e *CapabilityError) Is(target error) bool {
 // It is looked up per (capability, cause) first and falls back to a per-cause
 // answer, so a new capability inherits something useful rather than nothing.
 // For the drbd family lookup the underlying error decides as well: an absent
-// family and a kernel without generic netlink have the same cause and not the
-// same fix.
+// family and a refused socket have the same cause and not the same fix.
 // No remedy suggests --privileged as a way around a refusal: that grants every
 // capability, drops the seccomp profile AND the LSM confinement, and exposes
 // every host device, which is the opposite of the deployment this package is
@@ -264,13 +263,13 @@ func (e *CapabilityError) Remedy() string {
 	return "This is not a condition this package knows a fix for; the error above is the kernel's own answer."
 }
 
-// isSocketUnsupported reports whether the kernel refused the socket itself, before any lookup.
+// isSocketUnsupported reports whether the socket itself was refused, by the kernel or by a policy, before any lookup.
 func isSocketUnsupported(err error) bool {
 	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
 }
 
 // genericNetlinkRemedy answers a drbd family lookup that had no generic netlink to ask.
-const genericNetlinkRemedy = "This kernel offers no generic netlink to this process. The lookup never reached the registry, so nothing is known about the drbd module, and loading drbd will not fix this. Run the node on a kernel with networking and generic netlink."
+const genericNetlinkRemedy = "The socket for the lookup was refused. The lookup never reached the registry, so nothing is known about the drbd module, and loading drbd will not fix this. A policy on address families and a kernel without generic netlink give the same error, which does not say which of them it is. Check the policy first: allow AF_NETLINK in RestrictAddressFamilies= of the systemd unit, or in the policy of the container runtime. If the policy allows it, run the node on a kernel with networking and generic netlink."
 
 // remedyKey identifies the most specific remedy: the pair of capability and
 // cause. A map rather than nested switches, so adding a capability is adding
