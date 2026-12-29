@@ -1169,7 +1169,7 @@ func markTakenOver(err error) error {
 
 // payDeferredGrow grows the just-mounted filesystem and clears the debt; on error it leaves the debt and unmounts only the mount with the given ID.
 func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, target string, id uint32) error {
-	grown, err := p.growFilesystemAt(ctx, meta, target)
+	grown, err := p.growFilesystemAt(ctx, meta, target, id)
 	if err == nil && grown {
 		meta.FSGrowPending = false
 		err = p.writeMeta(meta)
@@ -1518,11 +1518,12 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 
 // growFilesystem grows the filesystem after the device grew and reports whether it did; false with nil means deferred (Secondary, unmounted XFS, closed container), and a stale mapping is ErrMappingStale.
 func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool, error) {
-	return p.growFilesystemAt(ctx, meta, "")
+	return p.growFilesystemAt(ctx, meta, "", mountguard.UnknownID)
 }
 
 // growFilesystemAt is growFilesystem for a volume mounted at target; with an empty target it finds a path itself.
-func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, target string) (bool, error) {
+// With the ID of the mount the caller made there, the grow counts only on that mount; UnknownID means it made none.
+func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, target string, made uint32) (bool, error) {
 	if p.cfg.Encrypted {
 		open, err := p.containerIsOpen(ctx, meta)
 		if err != nil {
@@ -1570,6 +1571,17 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 		if _, err := p.runner.Run(ctx, binResize2fs, dev); err != nil {
 			return false, &DeviceError{Op: opGrowExt4, Device: dev, Err: err}
 		}
+		// The grow is paid for the caller's own mount, so another one at the target is no success.
+		if made != mountguard.UnknownID {
+			if err := p.mountGuard().CheckMountID(ctx, dev, path, made); err != nil {
+				return false, &VolumeError{
+					Op:     opGrow,
+					Volume: meta.Name,
+					Reason: fmt.Sprintf("volume %q: the grow at %q does not count as done, because the mount made there could not be confirmed after resize2fs", meta.Name, path),
+					Err:    err,
+				}
+			}
+		}
 	case "xfs":
 		if !mounted {
 			return false, nil
@@ -1577,20 +1589,14 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 		// xfs_growfs takes the mount point; there is no offline form. It opens the
 		// path itself, so the grow counts only if the same mount is there before and
 		// after. A mount that lands and leaves again while the tool runs goes unseen.
-		guard := p.mountGuard()
-		id, err := guard.MountID(ctx, dev, path)
+		id, err := p.xfsGrowBaseline(ctx, meta, dev, path, made)
 		if err != nil {
-			return false, &VolumeError{
-				Op:     opGrow,
-				Volume: meta.Name,
-				Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because its mount at %q could not be identified", meta.Name, path),
-				Err:    err,
-			}
+			return false, err
 		}
 		if _, err := p.runner.Run(ctx, binXFSGrowfs, path); err != nil {
 			return false, &DeviceError{Op: opGrowXFS, Target: path, Err: err}
 		}
-		if err := guard.CheckMountID(ctx, dev, path, id); err != nil {
+		if err := p.mountGuard().CheckMountID(ctx, dev, path, id); err != nil {
 			return false, &VolumeError{
 				Op:     opGrow,
 				Volume: meta.Name,
@@ -1610,6 +1616,33 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 		}
 	}
 	return true, nil
+}
+
+// xfsGrowBaseline returns the ID of the mount xfs_growfs has to reach: made when it is known,
+// because an ID first read here could be that of a mount that covered it since.
+func (p *Provider) xfsGrowBaseline(ctx context.Context, meta *resourceMeta, dev, path string, made uint32) (uint32, error) {
+	guard := p.mountGuard()
+	if made != mountguard.UnknownID {
+		if err := guard.CheckMountID(ctx, dev, path, made); err != nil {
+			return mountguard.UnknownID, &VolumeError{
+				Op:     opGrow,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because the mount made at %q could not be confirmed before xfs_growfs", meta.Name, path),
+				Err:    err,
+			}
+		}
+		return made, nil
+	}
+	id, err := guard.MountID(ctx, dev, path)
+	if err != nil {
+		return mountguard.UnknownID, &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because its mount at %q could not be identified", meta.Name, path),
+			Err:    err,
+		}
+	}
+	return id, nil
 }
 
 // checkExtFilesystem runs e2fsck -f -p, the check resize2fs requires before an offline grow.

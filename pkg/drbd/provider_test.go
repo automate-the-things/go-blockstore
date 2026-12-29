@@ -4211,7 +4211,6 @@ func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
 		}
 	}
 	for name, tc := range map[string]struct {
-		only      string // the one filesystem the case applies to
 		toolErr   bool
 		during    func(p *Provider, r *fakeRunner)
 		takenOver bool
@@ -4223,16 +4222,16 @@ func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
 			during: func(_ *Provider, r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") },
 		},
 		"the record cannot be written": {during: breakRecord},
-		// An XFS grow is refused before the record is written when the mount was replaced.
+		// The next lookup by ID confirms the grow, so the other mount lands just before the write.
 		"the record cannot be written after another mount took the target": {
-			only: "ext4", takenOver: true,
-			during: func(p *Provider, r *fakeRunner) { restack(p, r); breakRecord(p, r) },
+			takenOver: true,
+			during: func(p *Provider, r *fakeRunner) {
+				r.onPropagationLookup(func() { restack(p, r) })
+				breakRecord(p, r)
+			},
 		},
 	} {
 		for _, fsType := range []string{"ext4", "xfs"} {
-			if tc.only != "" && tc.only != fsType {
-				continue
-			}
 			t.Run(fsType+"/"+name, func(t *testing.T) {
 				p, _, m := growOwedProvider(t, fsType, tc.toolErr, tc.during)
 
@@ -4262,6 +4261,54 @@ func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
 }
 
 // noIDTable can report propagation and answers without a mount ID.
+// TestMountCountsAGrowOnlyOnTheMountItMade: another mount of the same device takes the target
+// after this Mount identified its own, and nothing about it counts for this Mount.
+func TestMountCountsAGrowOnlyOnTheMountItMade(t *testing.T) {
+	restack := func(r *fakeRunner) { r.restack(devicePath(0), testMountPoint) }
+	for name, tc := range map[string]struct {
+		before bool // the other mount lands before the tool runs, not while it runs
+		fsType string
+		ran    string // the tool that ran; empty when none may
+	}{
+		"ext4/before the tool runs": {before: true, fsType: "ext4", ran: "resize2fs " + devicePath(0)},
+		"ext4/while the tool runs":  {fsType: "ext4", ran: "resize2fs " + devicePath(0)},
+		"xfs/before the tool runs":  {before: true, fsType: "xfs"},
+		"xfs/while the tool runs":   {fsType: "xfs", ran: "xfs_growfs " + testMountPoint},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := growOwedProvider(t, tc.fsType, false, func(_ *Provider, r *fakeRunner) {
+				if !tc.before {
+					restack(r)
+				}
+			})
+			if tc.before {
+				// The first lookup by ID is the one that identifies the mount just made.
+				r.onPropagationLookup(func() { restack(r) })
+			}
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			var refused *VolumeError
+			if !errors.As(err, &refused) || refused.Op != opGrow {
+				t.Fatalf("Mount = %v, want a *VolumeError of the grow", err)
+			}
+			for _, want := range []error{mountguard.ErrMountReplaced, mountguard.ErrTargetTakenOver} {
+				if !errors.Is(err, want) {
+					t.Errorf("Mount = %v, want it to report %v", err, want)
+				}
+			}
+			if tc.ran == "" {
+				r.assertNotRan(t, "xfs_growfs")
+			} else {
+				r.assertRan(t, tc.ran)
+			}
+			assertNoUnmount(t, m)
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared on a mount this Mount did not make")
+			}
+		})
+	}
+}
+
 type noIDTable struct{ *fakeRunner }
 
 func (n noIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
@@ -4446,7 +4493,7 @@ func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMeta: %v", err)
 	}
-	grown, err := p.growFilesystemAt(context.Background(), &meta, testMountPoint)
+	grown, err := p.growFilesystemAt(context.Background(), &meta, testMountPoint, mountguard.UnknownID)
 	var refused *VolumeError
 	if grown || !errors.As(err, &refused) || !errors.Is(err, errGrowTableUnreadable) {
 		t.Fatalf("growFilesystemAt = %v, %v; want a *VolumeError wrapping the failed read", grown, err)
