@@ -432,6 +432,77 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsComparesTheTypeSet: a constraint can list types beside its methods, and a
+// testing handle must be one of them.
+func TestSkipGuardsComparesTheTypeSet(t *testing.T) {
+	const (
+		isSkip  = "makes this test report SUCCESS"
+		unknown = "cannot tell what the receiver is"
+		read    = "package p\n\nimport \"testing\"\n\nvar _ testing.TB\n\n"
+		unread  = "package p\n\nimport (\n\t\"testing\"\n\n\t\"example.com/other\"\n)\n\nvar _ testing.TB\n\nvar _ other.T\n\n"
+		suite   = "type suite struct{ *testing.T }\n\nfunc (suite) VolumeID() string { return \"\" }\n\n"
+		generic = "type suite[V any] struct {\n\t*testing.T\n\tvalue V\n}\n\nfunc (suite[V]) VolumeID() string { return \"\" }\n\n"
+		use     = "\n\nfunc use[H elsewhere](handle H) { handle.SkipNow() }\n"
+	)
+	constraint := func(lines ...string) string {
+		return "type elsewhere interface {\n\t" + strings.Join(append(lines, "SkipNow()"), "\n\t") + "\n}" + use
+	}
+	for name, tc := range map[string]struct{ source, message string }{
+		"a number":                       {read + constraint("~int"), ""},
+		"a number in the function":       {read + "func use[H interface{ ~int; SkipNow() }](handle H) { handle.SkipNow() }\n", ""},
+		"a number in a constraint below": {read + "type number interface{ ~int | ~uint }\n\n" + constraint("number"), ""},
+		"a handle":                       {read + constraint("*testing.T"), isSkip},
+		"a handle in a union":            {read + constraint("~int | *testing.T"), isSkip},
+		"a handle in a constraint below": {read + "type handles interface{ *testing.T | *testing.B }\n\n" + constraint("handles"), isSkip},
+		"a handle and a number":          {read + constraint("*testing.T", "~int"), ""},
+		"a handle without the method":    {read + constraint("*testing.T", "VolumeID() string"), ""},
+		"a handle by value":              {read + constraint("testing.T"), ""},
+		"a type of the package":          {read + suite + constraint("suite", "VolumeID() string"), isSkip},
+		"a pointer to one":               {read + suite + constraint("*suite", "VolumeID() string"), isSkip},
+		"another type of the package":    {read + suite + "type number int\n\n" + constraint("number", "VolumeID() string"), ""},
+		"a struct without a name":        {read + constraint("~struct{ *testing.T }"), isSkip},
+		"the struct of a type":           {read + suite + constraint("~struct{ *testing.T }", "VolumeID() string"), isSkip},
+		"the struct of another type":     {read + suite + constraint("~struct{ testing.TB }", "VolumeID() string"), ""},
+		"comparable":                     {read + constraint("comparable"), isSkip},
+		"comparable below":               {read + "type base interface{ comparable }\n\n" + constraint("base"), isSkip},
+		"comparable and a number":        {read + constraint("comparable", "~int"), ""},
+
+		"an instance of a generic type":  {read + generic + constraint("suite[string]", "VolumeID() string"), isSkip},
+		"the struct of a generic type":   {read + generic + constraint("~struct {\n\t\t*testing.T\n\t\tvalue string\n\t}", "VolumeID() string"), unknown},
+		"a number beside a generic type": {read + generic + constraint("~int", "VolumeID() string"), ""},
+		"a pointer to any type":          {read + "func use[V any, H interface{ *V; SkipNow() }](handle H) { handle.SkipNow() }\n", unknown},
+		"a slice of any type":            {read + "func use[V any, H interface{ ~[]V; SkipNow() }](handle H) { handle.SkipNow() }\n", ""},
+		"an unread type":                 {unread + constraint("*other.T"), unknown},
+		"an unread type in a union":      {unread + constraint("~int | other.T"), unknown},
+		"an unread type below":           {unread + "type base interface{ ~int | *other.T }\n\n" + constraint("base"), unknown},
+		"an unread type beside a handle": {unread + constraint("*other.T | *testing.T"), isSkip},
+		"an unread type inside a type":   {unread + "type volume struct{ *other.T }\n\n" + constraint("*volume | ~int"), unknown},
+		"the same with an own SkipNow":   {unread + "type volume struct{ *other.T }\n\nfunc (volume) SkipNow() {}\n\n" + constraint("volume"), ""},
+		"a slice of an unread type":      {unread + constraint("~[]other.T"), ""},
+		"a method with an unread type":   {unread + constraint("*testing.T", "Name() other.Name"), unknown},
+		"a number with an unread method": {unread + constraint("~int", "Name() other.Name"), ""},
+		"a circle":                       {read + "type base interface{ elsewhere | ~int }\n\n" + constraint("base"), unknown},
+		"a circle through itself":        {read + constraint("elsewhere", "~int"), unknown},
+		"a circle of two":                {read + "type base interface {\n\telsewhere\n\t~int\n}\n\n" + constraint("base"), unknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, map[string]string{"use.go": tc.source}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if tc.message == "" {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || !strings.Contains(result.Findings[0].Message, tc.message) {
+				t.Errorf("findings = %v, want one that says %q", result.Findings, tc.message)
+			}
+		})
+	}
+}
+
 // TestTestingSourceHasEveryMethod: a method that the scanner does not know makes a
 // handle look like something else, so its list must follow the Go release.
 func TestTestingSourceHasEveryMethod(t *testing.T) {
