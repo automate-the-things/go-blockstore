@@ -489,7 +489,7 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 }
 
 // requireDevice reports a device that is missing or cannot be used, for settledFSType, and a lookup that was
-// cancelled or ran out of time, which ends before the device is looked at. After that the mount table identifies the
+// canceled or ran out of time, which ends before the device is looked at. After that the mount table identifies the
 // device before it reads its records, so a failure to read or parse them comes from a device that is there, and is
 // left out.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
@@ -507,7 +507,7 @@ func (p *Provider) settledFSType(ctx context.Context, device string) (string, er
 	if err != nil || fsType != "" {
 		return fsType, err
 	}
-	if err := p.requireDevice(ctx, device); err != nil {
+	if err = p.requireDevice(ctx, device); err != nil {
 		return "", err
 	}
 	fsType, err = p.probeFSType(ctx, device)
