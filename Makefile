@@ -453,6 +453,9 @@ integration-test-cryptsetup:
 # Neither carries a `-run` filter, and that is deliberate. The first version of
 # this target ran `go test -run TestGuards`, which is the same defect in a
 # different coat: a `-run` pattern matching nothing prints `ok` and exits 0.
+#
+# The binary exits 1 for findings and 2 for a failed scan. `go run` turns both
+# into 1 and make has its own status, so here they differ in the output only.
 guards:
 	@echo "$(CYAN)$(BOLD)→ Running the whole-tree guards...$(RESET)"
 	$(GO) run ./internal/guards/cmd/guards
