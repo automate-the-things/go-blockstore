@@ -4829,20 +4829,25 @@ func TestMountDoesNotGrowAMountItCannotIdentify(t *testing.T) {
 	}
 }
 
-// TestMountRefusesAGrowItCanNeverIdentify: a table without IDs is known before the mount,
-// so the refusal comes before the format and the mount.
+// TestMountRefusesAGrowItCanNeverIdentify: that the grow would be done is known from the probe,
+// so the refusal comes before the format and the mount, and leaves the record alone.
 func TestMountRefusesAGrowItCanNeverIdentify(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fsType string
+		found  string // what blkid finds, when it is not what the record says
 		blank  bool
 	}{
-		"ext4":              {fsType: "ext4"},
-		"xfs":               {fsType: "xfs"},
-		"nothing on it yet": {fsType: "xfs", blank: true},
+		"ext4":                 {fsType: "ext4"},
+		"xfs":                  {fsType: "xfs"},
+		"ext4 recorded as xfs": {fsType: "xfs", found: "ext4"},
+		"nothing on it yet":    {fsType: "xfs", blank: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, r, m := growOwedProvider(t, tc.fsType, false, func(*Provider, *fakeRunner) {})
 			p.mountTable = plainMountTable{r}
+			if tc.found != "" {
+				r.blkidReports(devicePath(0), tc.found)
+			}
 			if tc.blank {
 				r.on(binBlkid, "-p", "-o", "export", devicePath(0)).fails(blkidNoSig, "")
 				r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
@@ -4868,6 +4873,13 @@ func TestMountRefusesAGrowItCanNeverIdentify(t *testing.T) {
 			assertNoUnmount(t, m)
 			if !growIsOwed(t, p) {
 				t.Error("the debt was cleared although nothing grew")
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != tc.fsType {
+				t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
 			}
 		})
 	}
@@ -4903,6 +4915,35 @@ func TestATableWithoutIDsStillMountsWhatNeedsNoGrow(t *testing.T) {
 			assertNoUnmount(t, m)
 			if got := growIsOwed(t, p); got != tc.owed {
 				t.Errorf("grow owed = %v, want %v", got, tc.owed)
+			}
+		})
+	}
+}
+
+// TestATableWithoutIDsMountsAFilesystemThatIsNotGrown: the grow is skipped for such a filesystem, so nothing needs the mount's ID.
+func TestATableWithoutIDsMountsAFilesystemThatIsNotGrown(t *testing.T) {
+	for name, script := range map[string]func(r *fakeRunner){
+		"ext3":          func(r *fakeRunner) { r.blkidReports(devicePath(0), "ext3") },
+		"no type named": func(r *fakeRunner) { r.on(binBlkid, "-p", "-o", "export", devicePath(0)).returns("PTTYPE=dos\n") },
+		"ext3 that appears after the probe": func(r *fakeRunner) {
+			r.blkidAppears(devicePath(0), "ext3")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := growOwedProvider(t, "ext4", false, func(*Provider, *fakeRunner) {})
+			p.mountTable = plainMountTable{r}
+			script(r)
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			assertMounted(t, m, devicePath(0), testMountPoint, "ext4", 0, "")
+			assertNoUnmount(t, m)
+			for _, tool := range []string{"mkfs", "resize2fs", "xfs_growfs"} {
+				r.assertNotRan(t, tool)
+			}
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although nothing grew")
 			}
 		})
 	}
