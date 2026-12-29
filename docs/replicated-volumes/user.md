@@ -22,7 +22,7 @@ On both nodes:
   `drbdadm` and `drbdsetup`.
 - An LVM volume group with free space. Its name may have only lower-case letters, digits,
   `-` and `_`.
-- The usual filesystem tools for ext4 or XFS, and `blkid`.
+- The usual filesystem tools for ext4 or XFS, `blkid` and `wipefs`.
 - A `drbd.conf` that includes the files in `/etc/drbd.d`.
 - An open TCP port per volume between the nodes, counted from 7789.
 - The privileges in [privilege-preflight](../privilege-preflight/user.md).
