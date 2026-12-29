@@ -17,12 +17,14 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,17 +70,23 @@ var skipMethods = map[string]struct{}{
 // By its declared type, whatever its name: a parameter, a variable or a struct
 // field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
 // a package are resolved together, in every combination their build tags allow.
-// Other packages are not read. A method of an interface counts when a testing handle
-// has every method of that interface with the same signature: *testing.T, *testing.B,
-// *testing.F, or a type of the package, with or without a name, that embeds one of them
-// or testing.TB. A receiver that one build leaves open is reported as unknown, because a
-// helper package can hand out a testing handle. So is one whose signatures cannot be
-// compared, as with a type of another package or a type parameter. A constraint that
-// lists types counts when such a handle, or the type it points to, is also one of them.
+// A method of an interface counts when a testing handle has every method of that
+// interface with the same signature: *testing.T, *testing.B, *testing.F, or a type of the
+// package, with or without a name, that embeds one of them or testing.TB. A receiver that
+// one build leaves open is reported as unknown, because a helper package can hand out a
+// testing handle. So is one whose signatures cannot be compared, as with a type of another
+// package or a type parameter. A constraint that lists types counts when such a handle, or
+// the type it points to, is also one of them.
 //
-// Some types with a testing handle inside stay unseen when the interface names a method
-// that no bare handle has: a type of another package, and one that has the handle in an
-// interface which the package declares with its own Skip, Skipf or SkipNow.
+// Each package is resolved apart, so a type of another package is never compared exactly.
+// The receiver is unknown when a type anywhere in the tree embeds a testing handle, or a
+// type that is not read and could be one, and can have the methods of the interface by
+// their names and the number of their parameters and results. Types of the standard
+// library are no testing handles.
+//
+// Two kinds of types stay unseen when the interface names a method that no bare handle
+// has: one that a module outside the tree declares, and one that has the handle in an
+// interface which its package declares with its own Skip, Skipf or SkipNow.
 //
 // # Why a skip counts where it is not called
 //
@@ -104,6 +112,9 @@ type skipFile struct {
 	syntax      *ast.File
 	constraints []constraint.Expr
 	references  []*skipReference
+	// canDeclareHandle: a type in it embeds something or is made of a type of another
+	// package. hasLocalHandle: such a type is inside a function.
+	canDeclareHandle, hasLocalHandle bool
 }
 
 // skipReference is a place with a watched name, called or not: a selector, or the
@@ -134,6 +145,7 @@ func scanTreeForSkips(root string) (Result, error) {
 		files    []*skipFile
 		keys     []packageKey
 		packages = map[packageKey][]*skipFile{}
+		resolved = map[packageKey][]*skipBuild{}
 	)
 	for _, rel := range names {
 		file, err := parseSkipFile(fset, root, rel)
@@ -150,15 +162,55 @@ func scanTreeForSkips(root string) (Result, error) {
 		packages[key] = append(packages[key], file)
 	}
 
+	module := modulePath(root)
+	isRead := func(imported string) bool {
+		below, isBelow := strings.CutPrefix(imported+"/", module+"/")
+		return module != "" && isBelow && slices.ContainsFunc(keys, func(key packageKey) bool { return key.dir == path.Clean(below) })
+	}
 	for _, key := range keys {
-		if err := resolvePackage(fset, packages[key]); err != nil {
+		builds, err := resolvePackage(fset, packages[key])
+		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", key.dir, err))
+		}
+		for _, build := range builds {
+			build.handles.isRead = isRead
+		}
+		resolved[key] = builds
+	}
+	for _, key := range keys {
+		var others []skipHandles
+		for _, other := range keys {
+			for _, build := range resolved[other] {
+				// A build of the package itself is left out: its types are in no other build of it.
+				if other != key && build.canCompile && len(build.handles.wrappers) > 0 {
+					others = append(others, build.handles)
+				}
+			}
+		}
+		for _, build := range resolved[key] {
+			build.markReferences(others)
 		}
 	}
 	for _, file := range files {
 		result.Findings = append(result.Findings, file.findings(fset)...)
 	}
 	return result, errors.Join(failures...)
+}
+
+// modulePath returns the import path of the module at root, or nothing when no go.mod
+// there names one.
+func modulePath(root string) string {
+	// #nosec G304 -- the go.mod of the tree that is scanned.
+	source, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.Lines(string(source)) {
+		if words := strings.Fields(line); len(words) > 1 && words[0] == "module" {
+			return strings.Trim(words[1], "\"`")
+		}
+	}
+	return ""
 }
 
 // parseSkipFile parses one file and collects its references with a watched name.
@@ -183,10 +235,29 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	file := &skipFile{rel: rel, syntax: syntax, constraints: constraints}
 	called, selected := map[ast.Expr]bool{}, map[*ast.Ident]bool{}
 	hasDotImport := dotImportsTesting(syntax)
+	hasAnyDotImport := slices.ContainsFunc(syntax.Imports, func(spec *ast.ImportSpec) bool { return spec.Name != nil && spec.Name.Name == "." })
+	var bodyEnd token.Pos // of the last function body so far
+	addHandle := func(node ast.Node) {
+		file.canDeclareHandle = true
+		file.hasLocalHandle = file.hasLocalHandle || node.Pos() < bodyEnd
+	}
 	ast.Inspect(syntax, func(node ast.Node) bool {
 		switch node := node.(type) {
 		case *ast.CallExpr: // visited before the selector it calls
 			called[ast.Unparen(node.Fun)] = true
+		case *ast.BlockStmt:
+			bodyEnd = max(bodyEnd, node.End())
+		case *ast.StructType:
+			if len(embeddedIn(node.Fields)) > 0 {
+				addHandle(node)
+			}
+		case *ast.TypeSpec:
+			_, isQualified := typeName(node.Type).(*ast.SelectorExpr)
+			_, isName := typeName(node.Type).(*ast.Ident)
+			// An alias is the other package's type itself, which is read there.
+			if !node.Assign.IsValid() && (isQualified || isName && hasAnyDotImport) {
+				addHandle(node)
+			}
 		case *ast.SelectorExpr: // visited before its name
 			selected[node.Sel] = true
 			if _, watched := skipMethods[node.Sel.Name]; watched {
@@ -211,50 +282,59 @@ func dotImportsTesting(syntax *ast.File) bool {
 	})
 }
 
-// resolvePackage marks what the builds of a package tell about its references. When
-// there are too many builds, each file is resolved alone and the error is
-// returned.
-func resolvePackage(fset *token.FileSet, files []*skipFile) error {
-	if !slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.references) > 0 }) {
-		return nil
+// skipBuild is one build of a package and what go/types tells about it.
+type skipBuild struct {
+	files      []*skipFile
+	info       *types.Info
+	handles    skipHandles
+	canCompile bool
+}
+
+// resolvePackage resolves every build of a package that has a reference or can declare a
+// testing handle. When there are too many builds, each file is resolved alone and the
+// error is returned.
+func resolvePackage(fset *token.FileSet, files []*skipFile) ([]*skipBuild, error) {
+	if !slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.references) > 0 || file.canDeclareHandle }) {
+		return nil, nil
 	}
-	builds, buildsErr := packageBuilds(files)
-	if buildsErr != nil {
+	// Most of the time goes into function bodies, so they are read only when they matter.
+	readsBodies := slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.references) > 0 || file.hasLocalHandle })
+	sets, setsErr := packageBuilds(files)
+	if setsErr != nil {
 		for _, file := range files {
-			builds = append(builds, []*skipFile{file})
+			sets = append(sets, []*skipFile{file})
 		}
 	}
 	declared := map[token.Pos]bool{} // the names that some build declares
-	undefined, open := make([][]token.Pos, len(builds)), make([][]*skipReference, len(builds))
-	for i, build := range builds {
-		info, handles, missing, err := resolveUses(fset, build)
+	builds, undefined := make([]*skipBuild, len(sets)), make([][]token.Pos, len(sets))
+	for i, set := range sets {
+		info, handles, missing, err := resolveUses(fset, set, readsBodies)
 		if err != nil {
-			return errors.Join(buildsErr, err)
+			return nil, errors.Join(setsErr, err)
 		}
-		undefined[i] = missing
+		builds[i], undefined[i] = &skipBuild{files: set, info: info, handles: handles}, missing
 		for name := range info.Uses {
 			declared[name.Pos()] = true
 		}
-		for _, file := range build {
-			for _, reference := range file.references {
-				isTesting, isSettled := isTestingReference(reference, info, handles)
-				reference.isTesting = reference.isTesting || isTesting
-				reference.isSettled = reference.isSettled || isSettled
-				if !isSettled {
-					open[i] = append(open[i], reference)
-				}
-			}
-		}
 	}
-	for i, references := range open {
+	for i, build := range builds {
 		// A build that lacks a name which another build declares does not compile, so nothing runs in it.
-		if !slices.ContainsFunc(undefined[i], func(name token.Pos) bool { return declared[name] }) {
-			for _, reference := range references {
-				reference.isOpen = true
-			}
+		build.canCompile = !slices.ContainsFunc(undefined[i], func(name token.Pos) bool { return declared[name] })
+	}
+	return builds, setsErr
+}
+
+// markReferences marks what a build tells about its references. others has the testing
+// handles of the other packages.
+func (b *skipBuild) markReferences(others []skipHandles) {
+	for _, file := range b.files {
+		for _, reference := range file.references {
+			isTesting, isSettled := isTestingReference(reference, b.info, b.handles, others)
+			reference.isTesting = reference.isTesting || isTesting
+			reference.isSettled = reference.isSettled || isSettled
+			reference.isOpen = reference.isOpen || !isSettled && b.canCompile
 		}
 	}
-	return buildsErr
 }
 
 // findings reports the references that are a skip and those that a build leaves open.
@@ -293,8 +373,9 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 }
 
 // isTestingReference reports whether a reference with a watched name belongs to the
-// testing package, and whether this build settles that. handles has its testing handles.
-func isTestingReference(reference *skipReference, info *types.Info, handles []types.Type) (isTesting, isSettled bool) {
+// testing package, and whether this build settles that. handles has its testing handles,
+// and others those of the other packages.
+func isTestingReference(reference *skipReference, info *types.Info, handles skipHandles, others []skipHandles) (isTesting, isSettled bool) {
 	object := info.Uses[reference.name]
 	selector, isSelector := reference.expression.(*ast.SelectorExpr)
 	switch {
@@ -310,12 +391,12 @@ func isTestingReference(reference *skipReference, info *types.Info, handles []ty
 	case info.Selections[selector] == nil:
 		return false, false
 	}
-	return isTestingMethod(info.Selections[selector], handles)
+	return isTestingMethod(info.Selections[selector], handles, others)
 }
 
 // isTestingMethod reports whether a selection is a method of an interface that one of
 // the testing handles satisfies, and whether this build settles that.
-func isTestingMethod(selection *types.Selection, handles []types.Type) (isTesting, isSettled bool) {
+func isTestingMethod(selection *types.Selection, handles skipHandles, others []skipHandles) (isTesting, isSettled bool) {
 	function, ok := selection.Obj().(*types.Func)
 	if !ok || !types.IsInterface(function.Signature().Recv().Type()) {
 		return false, true
@@ -324,12 +405,13 @@ func isTestingMethod(selection *types.Selection, handles []types.Type) (isTestin
 	if !ok {
 		return false, false
 	}
+	candidates := slices.Concat(handles.bare, handles.wrappers)
 	if !receiver.IsMethodSet() {
-		handles = inTypeSetForms(handles, receiver)
+		candidates = inTypeSetForms(candidates, receiver)
 	}
 	isSettled = true
-	for _, handle := range handles {
-		if !skipsWith(handle, function.Name()) {
+	for _, handle := range candidates {
+		if !handles.canSkipWith(handle, receiver, function.Name()) {
 			continue
 		}
 		has, isKnown := hasMethods(handle, receiver)
@@ -340,12 +422,51 @@ func isTestingMethod(selection *types.Selection, handles []types.Type) (isTestin
 		if !isIn && isKnown {
 			continue
 		}
-		if has && isIn && !embedsUnread(receiver) {
+		if has && isIn && !embedsUnread(receiver, nil) {
 			return true, true
 		}
 		isSettled = false
 	}
-	return false, isSettled
+	if !receiver.IsMethodSet() && len(listedTypes(receiver)) > 0 && !listsUnsettled(receiver, function.Name(), nil) {
+		return false, isSettled // no type of another package is in the list
+	}
+	return false, isSettled && !slices.ContainsFunc(others, func(other skipHandles) bool {
+		return other.canSatisfy(receiver, function.Name())
+	})
+}
+
+// canSatisfy reports whether a wrapper of another package can have every method of an
+// interface. The two packages are resolved apart, so that is never certain.
+func (h skipHandles) canSatisfy(of *types.Interface, name string) bool {
+	return slices.ContainsFunc(h.wrappers, func(handle types.Type) bool {
+		if !h.canSkipWith(handle, of, name) {
+			return false
+		}
+		for method := range of.Methods() {
+			var object types.Object
+			if method.Exported() { // another package cannot declare the others, only embed a type that has them
+				object, _, _ = types.LookupFieldOrMethod(handle, false, nil, method.Name())
+			}
+			own, isMethod := object.(*types.Func)
+			switch {
+			case object == nil && embedsUnread(handle, nil):
+			case !isMethod || !canBeSame(method, own):
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// canBeSame reports whether methods of two packages can have the same signature. The
+// testing package is the same for both; of other types only the number is compared.
+func canBeSame(method, own *types.Func) bool {
+	wanted, has := method.Signature(), own.Signature()
+	if own.Pkg().Path() == testingPath && !isUnsettled(wanted) && !isUnsettled(has) {
+		return types.Identical(wanted, has)
+	}
+	return wanted.Params().Len() == has.Params().Len() && wanted.Results().Len() == has.Results().Len() &&
+		wanted.Variadic() == has.Variadic()
 }
 
 // inTypeSetForms returns the forms in which a type set can hold a testing handle: the
@@ -367,7 +488,13 @@ func inTypeSet(handle types.Type, of *types.Interface, name string) (isIn, isSet
 	if of.IsMethodSet() || types.Satisfies(handle, withoutMethods(of)) {
 		return true, true
 	}
-	return false, !slices.ContainsFunc(listedTypes(of), func(listed types.Type) bool {
+	return false, !listsUnsettled(of, name, handle)
+}
+
+// listsUnsettled reports whether an interface lists a type that can be the testing
+// handle, though it is not seen to be. A nil handle is any one of another package.
+func listsUnsettled(of *types.Interface, name string, handle types.Type) bool {
+	return slices.ContainsFunc(listedTypes(of), func(listed types.Type) bool {
 		below := listed
 		if pointer, ok := types.Unalias(listed).(*types.Pointer); ok {
 			below = pointer.Elem()
@@ -377,11 +504,11 @@ func inTypeSet(handle types.Type, of *types.Interface, name string) (isIn, isSet
 			return true
 		case *types.Struct: // it can be what a type with a type parameter is made of
 			if skipsWith(listed, name) {
-				return isUnsettled(below) || isUnsettled(handle.Underlying())
+				return handle == nil || isUnsettled(below) || isUnsettled(handle.Underlying())
 			}
 		}
 		object, _, _ := types.LookupFieldOrMethod(listed, false, nil, name)
-		return object == nil && embedsUnread(listed)
+		return object == nil && embedsUnread(listed, nil)
 	})
 }
 
@@ -417,12 +544,73 @@ func withoutMethods(of *types.Interface) *types.Interface {
 	return types.NewInterfaceType(nil, embedded).Complete()
 }
 
-// testingHandles returns pointers to T, B and F and to every type of one build that has
-// a skip method from the testing package, with a name or as a struct without one.
-func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) []types.Type {
-	var handles []types.Type
+// skipHandles has the types of one build of a package that are a testing handle, or can
+// be one because they embed a type that is not read.
+type skipHandles struct {
+	bare     []types.Type // pointers to T, B and F
+	wrappers []types.Type // pointers to types of the package, with a name or as a struct without one
+	// unread has the import paths of the types that a type embeds or is made of and that
+	// are not read, and standard the types where all of those are in the standard library.
+	unread   map[types.Type][]string
+	standard map[types.Type]bool
+	// isRead reports whether a package is in the tree, so that its types are judged there.
+	isRead func(imported string) bool
+}
+
+// canSkipWith reports whether a type has the skip method of an interface from the testing
+// package, or can have it from a type that is not read.
+func (h skipHandles) canSkipWith(handle types.Type, of *types.Interface, name string) bool {
+	return skipsWith(handle, name) || h.canHide(handle, name) && !h.addsNothing(handle, of)
+}
+
+// canHide reports whether a type that shows no method of that name can have it from the
+// testing package, through a type that is not read.
+func (h skipHandles) canHide(handle types.Type, name string) bool {
+	object, _, _ := types.LookupFieldOrMethod(handle, false, nil, name)
+	return object == nil && embedsUnread(handle, h.standard)
+}
+
+// addsNothing reports whether a type shows no method of an interface and has all that is
+// unread from one type of the tree. It satisfies the interface only if that one does,
+// which is judged where it is declared.
+func (h skipHandles) addsNothing(handle types.Type, of *types.Interface) bool {
+	if pointer, ok := types.Unalias(handle).(*types.Pointer); ok {
+		handle = pointer.Elem()
+	}
+	if named, ok := types.Unalias(handle).(*types.Named); ok {
+		handle = named.Origin()
+	}
+	if isUnread(handle) {
+		return false
+	}
+	parts, unread := 1, h.unread[handle] // what a type is made of is one part
+	if structure, ok := handle.Underlying().(*types.Struct); ok {
+		parts, unread = 0, h.unread[structure]
+		for field := range structure.Fields() {
+			if field.Embedded() && embedsUnread(field.Type(), nil) {
+				parts++
+			}
+		}
+	}
+	if parts != 1 || slices.ContainsFunc(unread, func(imported string) bool { return !h.isRead(imported) }) {
+		return false
+	}
+	for method := range of.Methods() {
+		if object, _, _ := types.LookupFieldOrMethod(types.NewPointer(handle), false, method.Pkg(), method.Name()); object != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// testingHandles returns the testing handles of one build.
+func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) skipHandles {
+	handles := skipHandles{unread: unreadParts(info, syntax), standard: map[types.Type]bool{}}
+	for of, parts := range handles.unread {
+		handles.standard[of] = !slices.ContainsFunc(parts, func(imported string) bool { return !isStandardPath(imported) })
+	}
 	for _, name := range []string{"T", "B", "F"} {
-		handles = append(handles, types.NewPointer(stub.Scope().Lookup(name).Type()))
+		handles.bare = append(handles.bare, types.NewPointer(stub.Scope().Lookup(name).Type()))
 	}
 	add := func(of types.Type) {
 		if generic, ok := of.(*types.Named); ok && generic.TypeParams().Len() > generic.TypeArgs().Len() {
@@ -436,13 +624,16 @@ func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) [
 			}
 		}
 		handle := types.NewPointer(of)
-		if skipsWith(handle, "Skip") || skipsWith(handle, "Skipf") || skipsWith(handle, "SkipNow") {
-			handles = append(handles, handle)
+		if slices.ContainsFunc([]string{"Skip", "Skipf", "SkipNow"}, func(name string) bool {
+			return skipsWith(handle, name) || handles.canHide(handle, name)
+		}) {
+			handles.wrappers = append(handles.wrappers, handle)
 		}
 	}
 	for _, object := range info.Defs {
 		declared, ok := object.(*types.TypeName)
-		if ok && !types.IsInterface(declared.Type()) { // a type parameter counts as one
+		// A type parameter counts as an interface, and an alias can be a type that is not read.
+		if ok && !types.IsInterface(declared.Type()) && !isUnread(declared.Type()) {
 			add(declared.Type())
 		}
 	}
@@ -463,6 +654,87 @@ func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) [
 		})
 	}
 	return handles
+}
+
+// unreadParts returns for each type that embeds a type which is not read, or is made of
+// one, the import paths of those. A path that is not known is empty.
+func unreadParts(info *types.Info, syntax []*ast.File) map[types.Type][]string {
+	unread := map[types.Type][]string{}
+	add := func(of types.Type, parts ...ast.Expr) {
+		if of == nil || of == types.Typ[types.Invalid] {
+			return // the invalid type stands for every type that is not read
+		}
+		for _, part := range parts {
+			part = typeName(part)
+			if inner := info.TypeOf(part); inner != nil && !isUnread(inner) {
+				continue
+			}
+			imported := ""
+			if selector, ok := part.(*ast.SelectorExpr); ok {
+				if qualifier, ok := selector.X.(*ast.Ident); ok {
+					if name, ok := info.Uses[qualifier].(*types.PkgName); ok {
+						imported = name.Imported().Path()
+					}
+				}
+			}
+			unread[of] = append(unread[of], imported)
+		}
+	}
+	for _, file := range syntax {
+		ast.Inspect(file, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.TypeSpec:
+				if declared := info.Defs[node.Name]; declared != nil {
+					add(declared.Type(), node.Type)
+				}
+			case *ast.StructType:
+				add(info.TypeOf(node), embeddedIn(node.Fields)...)
+			case *ast.InterfaceType:
+				add(info.TypeOf(node), embeddedIn(node.Methods)...)
+			}
+			return true
+		})
+	}
+	return unread
+}
+
+// embeddedIn returns the types that a struct or an interface embeds.
+func embeddedIn(fields *ast.FieldList) []ast.Expr {
+	var embedded []ast.Expr
+	for _, field := range fields.List {
+		if len(field.Names) == 0 {
+			embedded = append(embedded, field.Type)
+		}
+	}
+	return embedded
+}
+
+// typeName returns the name in a type expression, without a pointer or type arguments.
+func typeName(expression ast.Expr) ast.Expr {
+	for {
+		switch below := expression.(type) {
+		case *ast.ParenExpr:
+			expression = below.X
+		case *ast.StarExpr:
+			expression = below.X
+		case *ast.IndexExpr:
+			expression = below.X
+		case *ast.IndexListExpr:
+			expression = below.X
+		default:
+			return expression
+		}
+	}
+}
+
+// isStandardPath reports whether a package is in the standard library, where only the
+// testing package has a testing handle. Without the source of Go no package is.
+func isStandardPath(imported string) bool {
+	if imported == "" || build.Default.GOROOT == "" || !filepath.IsLocal(imported) {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(build.Default.GOROOT, "src", filepath.FromSlash(imported)))
+	return err == nil && info.IsDir()
 }
 
 // skipsWith reports whether a type has a method of that name from the testing package,
@@ -501,7 +773,7 @@ func hasMethods(handle types.Type, of *types.Interface) (has, isSettled bool) {
 		object, _, _ := types.LookupFieldOrMethod(handle, false, method.Pkg(), method.Name())
 		own, isMethod := object.(*types.Func)
 		switch {
-		case object == nil && embedsUnread(handle):
+		case object == nil && embedsUnread(handle, nil):
 			isSettled = false
 		case !isMethod:
 			return false, true
@@ -548,9 +820,10 @@ func isUnsettled(of types.Type) bool {
 }
 
 // embedsUnread reports whether an interface, or a struct or a pointer to one, embeds a
-// type from a package that is not read, whose methods are unknown. above has the types
-// that embed this one, because a struct can embed a pointer to itself.
-func embedsUnread(of types.Type, above ...types.Type) bool {
+// type from a package that is not read, whose methods are unknown. The unread parts of the
+// types in ignored do not count. above has the types that embed this one, because a
+// struct can embed a pointer to itself.
+func embedsUnread(of types.Type, ignored map[types.Type]bool, above ...types.Type) bool {
 	if pointer, ok := types.Unalias(of).(*types.Pointer); ok {
 		of = pointer.Elem()
 	}
@@ -564,7 +837,7 @@ func embedsUnread(of types.Type, above ...types.Type) bool {
 	var embedded []types.Type
 	switch below := of.Underlying().(type) {
 	case *types.Basic:
-		return below == types.Typ[types.Invalid]
+		return below == types.Typ[types.Invalid] && !ignored[of]
 	case *types.Interface:
 		for inner := range below.EmbeddedTypes() {
 			if types.IsInterface(inner) || inner.Underlying() == types.Typ[types.Invalid] { // others bring no method
@@ -578,7 +851,21 @@ func embedsUnread(of types.Type, above ...types.Type) bool {
 			}
 		}
 	}
-	return slices.ContainsFunc(embedded, func(inner types.Type) bool { return embedsUnread(inner, above...) })
+	return slices.ContainsFunc(embedded, func(inner types.Type) bool {
+		if ignored[of.Underlying()] && isUnread(inner) {
+			return false
+		}
+		return embedsUnread(inner, ignored, above...)
+	})
+}
+
+// isUnread reports whether an embedded type, or the one it points to, is itself from a
+// package that is not read.
+func isUnread(of types.Type) bool {
+	if pointer, ok := types.Unalias(of).(*types.Pointer); ok {
+		of = pointer.Elem()
+	}
+	return types.Unalias(of) == types.Typ[types.Invalid]
 }
 
 // resolveUses maps the identifiers and selectors of one build of a package to what they
@@ -586,10 +873,10 @@ func embedsUnread(of types.Type, above ...types.Type) bool {
 // has no entry: type errors are expected, since no other import is read. handles has
 // the testing handles of the build, and undefined the places of the names that it does
 // not declare.
-func resolveUses(fset *token.FileSet, files []*skipFile) (info *types.Info, handles []types.Type, undefined []token.Pos, err error) {
+func resolveUses(fset *token.FileSet, files []*skipFile, readsBodies bool) (info *types.Info, handles skipHandles, undefined []token.Pos, err error) {
 	stub, err := testingStub()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, skipHandles{}, nil, err
 	}
 	syntax := make([]*ast.File, len(files))
 	for i, file := range files {
@@ -604,6 +891,8 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (info *types.Info, hand
 	config := types.Config{
 		Importer:    testingImporter{stub},
 		FakeImportC: true,
+
+		IgnoreFuncBodies: !readsBodies,
 		Error: func(err error) {
 			var typeError types.Error
 			if errors.As(err, &typeError) && strings.HasPrefix(typeError.Msg, "undefined: ") {
@@ -613,7 +902,7 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (info *types.Info, hand
 	}
 	var typeError types.Error
 	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
-		return nil, nil, nil, err
+		return nil, skipHandles{}, nil, err
 	}
 	return info, testingHandles(stub, info, syntax), undefined, nil
 }
