@@ -1123,7 +1123,7 @@ func TestClassifyNetAdmin(t *testing.T) {
 			unix.EPERM, answering(unix.EPERM), false, CauseSyscallBlocked,
 		},
 		"refused, and the socket could not even be created": {
-			unix.EPERM, answering(errors.New("socket: operation not permitted")), false, CauseSyscallBlocked,
+			unix.EPERM, answering(os.NewSyscallError("socket", unix.EPERM)), false, CauseSyscallBlocked,
 		},
 		"an errno neither case explains": {
 			unix.EIO, answering(unix.EOPNOTSUPP), false, CauseIndeterminate,
@@ -1147,6 +1147,44 @@ func TestClassifyNetAdmin(t *testing.T) {
 			}
 			if got.Capability != CapabilityNetAdmin {
 				t.Errorf("Capability = %q, want %q", got.Capability, CapabilityNetAdmin)
+			}
+		})
+	}
+}
+
+// TestNetAdminWitnessTellsAFilterFromAnInconclusiveRead: only the errnos a
+// filter answers with name a filter, and the witness's error is kept either way.
+func TestNetAdminWitnessTellsAFilterFromAnInconclusiveRead(t *testing.T) {
+	for witness, want := range map[unix.Errno]Cause{
+		unix.EPERM:   CauseSyscallBlocked,
+		unix.EACCES:  CauseSyscallBlocked,
+		unix.ENOSYS:  CauseSyscallBlocked,
+		unix.EMFILE:  CauseIndeterminate,
+		unix.ENFILE:  CauseIndeterminate,
+		unix.ENOMEM:  CauseIndeterminate,
+		unix.ENOBUFS: CauseIndeterminate,
+		unix.EIO:     CauseIndeterminate,
+		unix.ENODEV:  CauseIndeterminate,
+	} {
+		t.Run(unix.ErrnoName(witness), func(t *testing.T) {
+			got := classifyNetAdmin(unix.EPERM, func() error { return witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin(EPERM) reported a pass")
+			}
+			if got.Cause != want {
+				t.Errorf("Cause = %q, want %q", got.Cause, want)
+			}
+			if !errors.Is(got, unix.EPERM) {
+				t.Errorf("the finding lost the refusal of the privileged read: %v", got)
+			}
+			if !errors.Is(got, witness) {
+				t.Errorf("the finding lost the error of the unprivileged read: %v", got)
+			}
+			if blames := strings.Contains(got.Probe, "points to a filter"); blames != (want == CauseSyscallBlocked) {
+				t.Errorf("the finding blames a filter = %v for cause %q: %q", blames, want, got.Probe)
+			}
+			if strings.Contains(got.Error(), "\n") {
+				t.Errorf("the finding is not one line: %q", got.Error())
 			}
 		})
 	}
@@ -1179,11 +1217,13 @@ func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
 	cases := map[string]struct {
 		witness error
 		want    string
+		cause   Cause
+		kept    error
 	}{
-		"the driver has no answer to give": {unix.EOPNOTSUPP, "reached the driver"},
-		"the read succeeds":                {nil, "reached the driver"},
-		"the read is refused":              {unix.EPERM, "did not reach the driver either"},
-		"no socket could be made":          {unix.EMFILE, "did not reach the driver either"},
+		"the driver has no answer to give": {unix.EOPNOTSUPP, "reached the driver", CausePrivilegeMissing, unix.EPERM},
+		"the read succeeds":                {nil, "reached the driver", CausePrivilegeMissing, unix.EPERM},
+		"the read is refused":              {unix.EPERM, "did not reach the driver either", CauseSyscallBlocked, unix.EPERM},
+		"no socket could be made":          {unix.EMFILE, "did not reach the driver either", CauseIndeterminate, unix.EMFILE},
 	}
 
 	for name, tc := range cases {
@@ -1194,6 +1234,12 @@ func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
 			}
 			if !strings.Contains(got.Probe, tc.want) {
 				t.Errorf("the finding does not say the unprivileged read %q: %q", tc.want, got.Probe)
+			}
+			if got.Cause != tc.cause {
+				t.Errorf("Cause = %q, want %q", got.Cause, tc.cause)
+			}
+			if !errors.Is(got, tc.kept) {
+				t.Errorf("the finding does not keep %v: %v", tc.kept, got)
 			}
 			if strings.Contains(got.Probe, "same socket") {
 				t.Errorf("the finding says the two reads share a socket: %q", got.Probe)
