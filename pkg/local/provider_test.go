@@ -1767,12 +1767,14 @@ func TestResizeReportsAnUnusableDevice(t *testing.T) {
 	}
 }
 
-// TestResizeOfARawVolumeNeedsNoMountTable: a table that cannot be read says nothing about the device.
+// TestResizeOfARawVolumeNeedsNoMountTable: a table that cannot be read does not show that the device is there, and the
+// listing of its signatures does.
 func TestResizeOfARawVolumeNeedsNoMountTable(t *testing.T) {
 	for name, tableErr := range map[string]error{
 		"missing":      &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist},
 		"not readable": &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: &fs.PathError{Op: "open", Path: mountinfo.ProcPath, Err: os.ErrPermission}},
 		"malformed":    &mountinfo.ParseError{Line: 12, Text: "1 2 8:1 /", Err: mountinfo.ErrTooFewFields},
+		"no lookup":    errNoLookup,
 	} {
 		t.Run(name, func(t *testing.T) {
 			runner := newFakeRunner().
@@ -1786,6 +1788,7 @@ func TestResizeOfARawVolumeNeedsNoMountTable(t *testing.T) {
 			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
 				t.Fatalf("Resize: %v", err)
 			}
+			assertLine(t, runner, "wipefs --no-act --noheadings /dev/vg0/data")
 			assertLine(t, runner, "lvextend --size 2147483648b vg0/data")
 			assertLine(t, runner, "lvchange --deltag blockstore.luks-header=16777216 vg0/data")
 		})
