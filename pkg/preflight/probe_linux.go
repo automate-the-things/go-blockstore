@@ -512,7 +512,7 @@ func netAdminProbe(steps netAdminSteps) Probe {
 }
 
 // netAdminWitnessCauses maps the unprivileged read's errno to a cause. Only a refusal shows a filter:
-// any other errno, such as a full descriptor table, means the ioctl was never judged.
+// any other errno, such as a full descriptor table or an I/O error, shows none.
 var netAdminWitnessCauses = map[unix.Errno]Cause{
 	unix.EPERM:  CauseSyscallBlocked,
 	unix.EACCES: CauseSyscallBlocked,
@@ -547,16 +547,18 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	if errors.Is(err, unix.EPERM) {
 		if witnessErr := witness(); !isEthtoolReachable(witnessErr) {
 			cause := causeForErrno(witnessErr, netAdminWitnessCauses)
-			reading := "for a reason that shows neither a filter nor an absent capability"
+			// Only a refusal says how far the read got; an EIO can be the driver's own answer.
+			reading := ", and an UNPRIVILEGED ethtool read failed as well, " +
+				"which shows neither a filter nor an absent capability"
 			if cause == CauseSyscallBlocked {
-				reading = "which points to a filter on the ioctl path rather than to an absent capability"
+				reading = ", and an UNPRIVILEGED ethtool read through the same ioctl did not reach the driver either, " +
+					"which points to a filter on the ioctl path rather than to an absent capability"
 			}
 			return &CapabilityError{
 				Capability: CapabilityNetAdmin,
 				Cause:      cause,
-				Probe: probe + ", and an UNPRIVILEGED ethtool read through the same ioctl did not reach the driver either, " +
-					reading,
-				Err: &netAdminReadsError{privileged: err, witness: witnessErr},
+				Probe:      probe + reading,
+				Err:        &netAdminReadsError{privileged: err, witness: witnessErr},
 			}
 		}
 		return &CapabilityError{

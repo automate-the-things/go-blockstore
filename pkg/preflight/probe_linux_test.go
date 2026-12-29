@@ -1223,7 +1223,8 @@ func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
 		"the driver has no answer to give": {unix.EOPNOTSUPP, "reached the driver", CausePrivilegeMissing, unix.EPERM},
 		"the read succeeds":                {nil, "reached the driver", CausePrivilegeMissing, unix.EPERM},
 		"the read is refused":              {unix.EPERM, "did not reach the driver either", CauseSyscallBlocked, unix.EPERM},
-		"no socket could be made":          {unix.EMFILE, "did not reach the driver either", CauseIndeterminate, unix.EMFILE},
+		"no socket could be made":          {unix.EMFILE, "failed as well", CauseIndeterminate, unix.EMFILE},
+		"the read fails with an I/O error": {unix.EIO, "failed as well", CauseIndeterminate, unix.EIO},
 	}
 
 	for name, tc := range cases {
@@ -1240,6 +1241,9 @@ func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
 			}
 			if !errors.Is(got, tc.kept) {
 				t.Errorf("the finding does not keep %v: %v", tc.kept, got)
+			}
+			if tc.cause != CauseSyscallBlocked && strings.Contains(got.Probe, "did not reach the driver") {
+				t.Errorf("the finding names a stage that %v does not show: %q", tc.witness, got.Probe)
 			}
 			if strings.Contains(got.Probe, "same socket") {
 				t.Errorf("the finding says the two reads share a socket: %q", got.Probe)
