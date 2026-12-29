@@ -488,11 +488,13 @@ func (p *Provider) probeFSType(ctx context.Context, device string) (string, erro
 	}
 }
 
-// requireDevice reports a device that is missing or cannot be used, for settledFSType.
-// The mount table identifies the device before it reads its records, so a failure to read or parse them comes from a
-// device that is there, and is left out.
+// requireDevice reports a device that is missing or cannot be used, for settledFSType, and a lookup that was
+// cancelled or ran out of time, which ends before the device is looked at. After that the mount table identifies the
+// device before it reads its records, so a failure to read or parse them comes from a device that is there, and is
+// left out.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
-	if _, err := p.mountpointsFor(ctx, device); isUnidentified(err, device) {
+	_, err := p.mountpointsFor(ctx, device)
+	if isUnidentified(err, device) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &LVMError{Op: opProbe, Ref: device, Err: err}
 	}
 	return nil
