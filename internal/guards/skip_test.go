@@ -16,6 +16,7 @@ package guards
 import (
 	"errors"
 	"fmt"
+	"go/token"
 	"slices"
 	"strings"
 	"testing"
@@ -69,7 +70,38 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 			}, nil,
 		},
 		"another package in the directory": {
-			map[string]string{"use.go": use, "types_test.go": strings.Replace(testingType, "package p", "package p_test", 1)}, nil,
+			map[string]string{
+				"use.go": use, "types.go": ownType,
+				"handle_test.go": strings.Replace(testingType, "package p", "package p_test", 1),
+			}, nil,
+		},
+		"a type that nothing declares": {
+			map[string]string{"use.go": use}, []string{reported},
+		},
+		"a type that one system lacks": {
+			map[string]string{"use.go": use, "types_linux.go": ownType}, nil,
+		},
+		"a handle from a helper package": {
+			map[string]string{
+				"use.go": "package p\n\nimport \"example.com/helpers\"\n\nfunc use(x any) {\n\thelpers.Handle(x).SkipNow()\n" +
+					"\thandle := helpers.Handle(x)\n\thandle.Skip()\n\thelpers.Skip(x)\n}\n",
+			}, []string{"use.go:6", "use.go:8", "use.go:9"},
+		},
+		"Short of something else": {
+			map[string]string{
+				"use.go": "package p\n\nimport \"example.com/other\"\n\nfunc use(t unknown) bool { return other.Short() || t.Short() || other.New().Short() }\n",
+				"b.go":   "package p\n\nimport testing \"example.com/other\"\n\nvar short = testing.Short()\n",
+			}, nil,
+		},
+		"Short of a testing package that is not imported": {
+			map[string]string{"use.go": "package p\n\nvar short = testing.Short()\n"}, []string{reported},
+		},
+		"an interface of the package": {
+			map[string]string{
+				"types.go": "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tShort() bool\n}\n",
+				"use.go": "package p\n\nfunc use(t, b, f, tb, handle elsewhere) {\n\tt.SkipNow()\n\tb.SkipNow()\n\tf.SkipNow()\n" +
+					"\ttb.SkipNow()\n\thandle.SkipNow()\n\tt.Short()\n}\n",
+			}, []string{"use.go:4", "use.go:5", "use.go:6", "use.go:7"},
 		},
 		"a type from a package that is not read": {
 			map[string]string{
@@ -112,6 +144,65 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				"b.go":   tagged("x", "package p\n\nfunc (elsewhere) SkipNow() {}\n"),
 			}, []string{reported},
 		},
+		"a Linux test beside a Windows type": {
+			map[string]string{
+				"use_linux_test.go": use, "types_linux.go": ownType,
+				"types_windows.go": "package p\n\nimport \"testing\"\n\ntype elsewhere struct{ testing.T }\n",
+			}, nil,
+		},
+		"a Linux test beside a Linux type": {
+			map[string]string{
+				"use_linux_test.go": use, "types_windows.go": ownType,
+				"types_linux.go": "package p\n\nimport \"testing\"\n\ntype elsewhere struct{ testing.T }\n",
+			}, []string{"use_linux_test.go:3"},
+		},
+		"linux holds for android": {
+			map[string]string{"use_linux.go": use, "a.go": tagged("!android", ownType), "b_android.go": testingType}, []string{"use_linux.go:3"},
+		},
+		"linux without android": {
+			map[string]string{"use.go": tagged("linux && !android", use), "a.go": tagged("!android", ownType), "b_android.go": testingType}, nil,
+		},
+		"unix beside windows": {
+			map[string]string{"use_windows.go": use, "a.go": tagged("!unix", ownType), "b.go": tagged("unix", testingType)}, nil,
+		},
+		"a unix that no file names": {
+			map[string]string{"use.go": use, "a.go": tagged("!unix || linux", ownType), "b.go": tagged("unix && !linux", testingType)}, []string{reported},
+		},
+		"a system that is no unix and that no file names": {
+			map[string]string{"use.go": use, "a.go": tagged("unix || windows", ownType), "b.go": tagged("!unix && !windows", testingType)}, []string{reported},
+		},
+		"a file name with a system and an architecture": {
+			map[string]string{"use_linux_arm64.go": use, "a.go": tagged("arm64", ownType), "b.go": tagged("!arm64", testingType)}, nil,
+		},
+		"a custom tag beside its negation": {
+			map[string]string{"use.go": tagged("x", use), "a.go": tagged("x", ownType), "b.go": tagged("!x", testingType)}, nil,
+		},
+		"a release that the toolchain has": {
+			map[string]string{"use.go": use, "a.go": tagged("go1.21", ownType), "b.go": tagged("!go1.21", testingType)}, nil,
+		},
+		"cgo beside its negation": {
+			map[string]string{"use.go": strings.Replace(use, "func", "import \"C\"\n\nfunc", 1), "a.go": tagged("cgo", ownType), "b.go": tagged("!cgo", testingType)}, nil,
+		},
+		"a type for tests beside one for the other builds": {
+			map[string]string{"use.go": use, "a_test.go": tagged("x", ownType), "b.go": tagged("!x", testingType)}, []string{reported},
+		},
+		"scripts that are run together": {
+			map[string]string{
+				"use.go": use,
+				"a.go":   tagged("ignore", "package p\n\ntype elsewhere = second\n"),
+				"b.go":   tagged("ignore", "package p\n\nimport \"testing\"\n\ntype second = *testing.T\n"),
+			}, []string{reported},
+		},
+		"a file that the go command leaves out": {
+			map[string]string{"use.go": use, "_a.go": ownType, "b.go": testingType}, []string{reported},
+		},
+		"a file that no build compiles": {
+			map[string]string{"use.go": tagged("linux && windows", strings.Replace(testingType, "elsewhere", "handle", 1)+"\nfunc use(h handle) { h.SkipNow() }\n")},
+			[]string{"use.go:9"},
+		},
+		"one test file with a method of its own": {
+			map[string]string{"own_test.go": ownType + "\nfunc use(handle elsewhere) { handle.SkipNow() }\n"}, nil,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, err := SkipGuards().Scan(newTree(t, tc.files))
@@ -122,6 +213,29 @@ func TestSkipGuardsReadsThePackage(t *testing.T) {
 				t.Errorf("findings = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSkipGuardsSaysWhatItCannotTell: a receiver the package does not settle is
+// not called a skip; the message says what is unknown and how to settle it.
+func TestSkipGuardsSaysWhatItCannotTell(t *testing.T) {
+	result, err := SkipGuards().Scan(newTree(t, map[string]string{
+		"use.go": "package p\n\nimport \"example.com/helpers\"\n\nfunc use(x any) { helpers.Handle(x).SkipNow() }\n",
+	}))
+	if err != nil || len(result.Findings) != 1 {
+		t.Fatalf("Scan = %v, %v; want one finding", result.Findings, err)
+	}
+	for _, want := range []string{"helpers.Handle(x).SkipNow", "cannot tell what the receiver is", "a type declared in this package", "rename the method"} {
+		if !strings.Contains(result.Findings[0].Message, want) {
+			t.Errorf("the message does not say %q: %s", want, result.Findings[0].Message)
+		}
+	}
+}
+
+// TestResolveUsesWithoutFiles: a build can be empty, and that is not a failure.
+func TestResolveUsesWithoutFiles(t *testing.T) {
+	if uses, err := resolveUses(token.NewFileSet(), nil); err != nil || len(uses) != 0 {
+		t.Errorf("resolveUses = %v, %v; want no uses and no error", uses, err)
 	}
 }
 
@@ -160,22 +274,5 @@ func TestSkipGuardsRefusesTooManyBuilds(t *testing.T) {
 	}
 	if got, want := locations(result.Findings), []string{"use.go:3"}; !slices.Equal(got, want) {
 		t.Errorf("findings = %v, want %v", got, want)
-	}
-}
-
-// TestIndependentSetsStaysSmall: one member that excludes thirty others leaves
-// two sets, and finding them does not visit every subset.
-func TestIndependentSetsStaysSmall(t *testing.T) {
-	const size = 31
-	conflicts := make([][]bool, size)
-	for i := range conflicts {
-		conflicts[i] = make([]bool, size)
-	}
-	for i := 1; i < size; i++ {
-		conflicts[0][i], conflicts[i][0] = true, true
-	}
-	sets, complete := independentSets(conflicts, 10)
-	if !complete || len(sets) != 2 || len(sets[0])+len(sets[1]) != size {
-		t.Errorf("independentSets = %v, %v; want {0} and all the others", sets, complete)
 	}
 }

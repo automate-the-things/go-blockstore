@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -36,7 +37,7 @@ var skipMethods = map[string]struct{}{
 }
 
 // skipReceivers are the identifiers a testing handle conventionally has. They
-// decide only where the package itself does not settle the receiver's type.
+// decide only for an interface of the package, which can hold such a handle.
 var skipReceivers = map[string]struct{}{
 	"t":  {},
 	"b":  {},
@@ -75,8 +76,8 @@ var skipReceivers = map[string]struct{}{
 // By its declared type, whatever its name: a parameter, a variable or a struct
 // field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
 // a package are resolved together, in every combination their build tags allow.
-// Other packages are not read, and the conventional names in skipReceivers
-// decide for a type declared there.
+// Other packages are not read. A receiver that no build settles is reported as
+// unknown, because a helper package can hand out a testing handle.
 func SkipGuards() Scanner {
 	return Scanner{
 		Name: "no-runtime-skip",
@@ -87,16 +88,19 @@ func SkipGuards() Scanner {
 
 // skipFile is one parsed file and the calls in it that can be a runtime skip.
 type skipFile struct {
-	rel    string
-	syntax *ast.File
-	calls  []*skipCall
+	rel         string
+	syntax      *ast.File
+	constraints []constraint.Expr
+	calls       []*skipCall
 }
 
 // skipCall is a call of a method with a watched name.
 type skipCall struct {
-	call      *ast.CallExpr
-	selector  *ast.SelectorExpr
-	isTesting bool
+	call     *ast.CallExpr
+	selector *ast.SelectorExpr
+	// isTesting: it is the testing package's in at least one build.
+	// isSettled: at least one build tells whose it is.
+	isTesting, isSettled bool
 }
 
 // scanTreeForSkips parses each file of the tree once and reports every runtime
@@ -156,7 +160,12 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 		return nil, err
 	}
 
-	file := &skipFile{rel: rel, syntax: syntax}
+	constraints, err := buildConstraints(rel, syntax)
+	if err != nil {
+		return nil, err
+	}
+
+	file := &skipFile{rel: rel, syntax: syntax, constraints: constraints}
 	ast.Inspect(syntax, func(node ast.Node) bool {
 		if call, ok := node.(*ast.CallExpr); ok {
 			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
@@ -170,9 +179,9 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	return file, nil
 }
 
-// resolvePackage marks the calls that belong to the testing package in at least
-// one build of the package. When the builds cannot be told apart, each file is
-// resolved alone and the error is returned.
+// resolvePackage marks what the builds of a package tell about its calls. When
+// there are too many builds, each file is resolved alone and the error is
+// returned.
 func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 	if !slices.ContainsFunc(files, func(file *skipFile) bool { return len(file.calls) > 0 }) {
 		return nil
@@ -190,24 +199,32 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 		}
 		for _, file := range build {
 			for _, call := range file.calls {
-				call.isTesting = call.isTesting || isTestingCall(call.selector, uses)
+				isTesting, isSettled := isTestingCall(call.selector, uses)
+				call.isTesting = call.isTesting || isTesting
+				call.isSettled = call.isSettled || isSettled
 			}
 		}
 	}
 	return buildsErr
 }
 
-// findings reports the calls that resolvePackage marked.
+// findings reports the calls that are a skip and those that no build settles.
 func (f *skipFile) findings(fset *token.FileSet) []Finding {
 	var findings []Finding
 	for _, call := range f.calls {
-		if !call.isTesting {
+		if call.isSettled && !call.isTesting {
 			continue
 		}
-		message := types.ExprString(call.selector) + " makes this test report SUCCESS without having run. " +
+		name := types.ExprString(call.selector)
+		message := name + " makes this test report SUCCESS without having run. " +
 			"Fix the environment, or gate the test behind a declared build tag whose tier actually provides " +
 			"what it needs (conventions/testing-guidelines.md §No Skip Guards)."
-		if call.selector.Sel.Name == "Short" {
+		switch {
+		case !call.isSettled:
+			message = name + ": the scanner cannot tell what the receiver is, and a testing handle would make this " +
+				"test report SUCCESS without having run. Give the value a type declared in this package, or rename " +
+				"the method (conventions/testing-guidelines.md §No Skip Guards)."
+		case call.selector.Sel.Name == "Short":
 			message = "testing.Short() gates a test on a flag, which is a runtime skip by another name. " +
 				"Gate it behind a declared build tag whose tier provides the dependency, or fix the environment " +
 				"(conventions/testing-guidelines.md §No Skip Guards)."
@@ -220,28 +237,24 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 }
 
 // isTestingCall reports whether a selector with a watched name belongs to the
-// testing package: by the declaration it resolves to, or by the receiver's
-// conventional name when the package does not settle that.
-func isTestingCall(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object) bool {
-	if object := uses[selector.Sel]; object != nil {
-		if object.Pkg() != nil && object.Pkg().Path() == testingPath {
-			return true
-		}
-		if !isInterfaceMethod(object) {
-			return false
-		}
-		// An interface declared in the package can still hold a testing handle.
+// testing package, and whether this build settles that.
+func isTestingCall(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object) (isTesting, isSettled bool) {
+	object := uses[selector.Sel]
+	receiver, isIdent := selector.X.(*ast.Ident)
+	switch {
+	case object != nil && object.Pkg() != nil && object.Pkg().Path() == testingPath:
+		return true, true
+	case selector.Sel.Name == "Short":
+		// No testing handle has this method. Only the package has the function,
+		// and it is unresolved when the file does not import the package.
+		return isIdent && receiver.Name == testingPath && uses[receiver] == nil, true
+	case object == nil:
+		return false, false
+	case isIdent && isInterfaceMethod(object):
+		_, isHandle := skipReceivers[receiver.Name]
+		return isHandle, true
 	}
-
-	receiver, ok := selector.X.(*ast.Ident)
-	if !ok {
-		return false
-	}
-	if selector.Sel.Name == "Short" {
-		return receiver.Name == testingPath
-	}
-	_, isHandle := skipReceivers[receiver.Name]
-	return isHandle
+	return false, true
 }
 
 // isInterfaceMethod reports whether an object is a method an interface declares.
@@ -273,14 +286,18 @@ func resolveUses(fset *token.FileSet, files []*skipFile) (map[*ast.Ident]types.O
 		Error:       func(error) {},
 	}
 	var typeError types.Error
-	if _, err := config.Check(syntax[0].Name.Name, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
+	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
 		return nil, err
 	}
 	return info.Uses, nil
 }
 
-// testingPath is the import path of the testing package.
-const testingPath = "testing"
+// testingPath is the import path of the testing package, and scannedPath stands
+// for that of every package the scanner resolves.
+const (
+	testingPath = "testing"
+	scannedPath = "scanned"
+)
 
 // testingSource declares what the scanner has to know of the testing package,
 // so that a scan does not load the standard library.
