@@ -604,13 +604,13 @@ var drbdControlCauses = map[unix.Errno]Cause{
 	unix.EACCES: CauseSyscallBlocked,
 }
 
-// drbdSocketCauses is the same for the errno of the socket itself, where alone an unsupported
-// address family or protocol says that a policy or the kernel refused it.
+// drbdSocketCauses is the same for the errno of the socket itself. An unsupported address family or
+// protocol comes from a policy as well as from the kernel, so it establishes neither.
 var drbdSocketCauses = map[unix.Errno]Cause{
 	unix.EPERM:           CauseSyscallBlocked,
 	unix.EACCES:          CauseSyscallBlocked,
-	unix.EAFNOSUPPORT:    CauseKernelUnsupported,
-	unix.EPROTONOSUPPORT: CauseKernelUnsupported,
+	unix.EAFNOSUPPORT:    CauseIndeterminate,
+	unix.EPROTONOSUPPORT: CauseIndeterminate,
 }
 
 // classifyDRBDControl turns the family lookup's answer into a typed finding, or
@@ -728,12 +728,20 @@ const (
 	nlAttrHdrLen         = 4
 )
 
+// newGenlSocketError reports a refused socket call and marks the errnos that do not say who refused it.
+func newGenlSocketError(err error) *genlSocketError {
+	return &genlSocketError{
+		err:            err,
+		policyOrKernel: errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT),
+	}
+}
+
 // resolveGenlFamily asks the kernel whether a generic-netlink family is registered; fields are native endian, and ENOENT means absent.
 // Only a failed socket call is a *genlSocketError.
 func resolveGenlFamily(name string) error {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_GENERIC)
 	if err != nil {
-		return &genlSocketError{err}
+		return newGenlSocketError(err)
 	}
 	defer func() { _ = unix.Close(fd) }()
 
