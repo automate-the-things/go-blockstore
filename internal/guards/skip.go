@@ -85,6 +85,14 @@ var skipMethods = map[string]struct{}{
 // their names and the number of their parameters and results. Types of the standard
 // library are no testing handles.
 //
+// When a receiver is left open, the packages of the standard library that its package
+// imports are read from the source of Go, as the system that scans compiles them. A method
+// that a concrete type there declares is no skip: xml.Decoder has such a Skip. The receiver
+// stays unknown when the source of Go is missing, when the method is one of an interface or
+// a field of the standard library, when a package there has the type from another one that it
+// imports, and when a type that is not read is embedded nearer and could have the name.
+// That last one is seen in the receiver itself, not in a variable that was set from it.
+//
 // A type that a module outside the tree declares stays unseen when the interface names a
 // method that no bare handle has. So does a type of the tree that can hold a testing
 // handle only inside such a type.
@@ -195,9 +203,15 @@ func scanTreeForSkips(root string) (Result, error) {
 		}
 	}
 	settleHeld(all)
+	standard := standardImporter{fset: fset, read: map[string]*types.Package{}}
 	for _, key := range keys {
 		for _, build := range resolved[key] {
 			build.markReferences()
+		}
+		for _, build := range resolved[key] {
+			if err := build.settleStandard(standard); err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", key.dir, err))
+			}
 		}
 	}
 	for _, file := range files {
@@ -297,6 +311,7 @@ type skipBuild struct {
 	info       *types.Info
 	handles    *skipHandles
 	canCompile bool
+	open       []*skipReference // it does not tell whose these are
 }
 
 // resolvePackage resolves every build of a package that has a reference or can declare a
@@ -340,9 +355,91 @@ func (b *skipBuild) markReferences() {
 			isTesting, isSettled := isTestingReference(reference, b.info, b.handles)
 			reference.isTesting = reference.isTesting || isTesting
 			reference.isSettled = reference.isSettled || isSettled
-			reference.isOpen = reference.isOpen || !isSettled && b.canCompile
+			if !isSettled {
+				b.open = append(b.open, reference)
+			}
 		}
 	}
+}
+
+// settleStandard resolves a build again, with the packages of the standard library that it
+// imports, when a reference would be reported because it is open. All that this can settle
+// is that the method is one of a concrete type of the standard library.
+func (b *skipBuild) settleStandard(standard standardImporter) error {
+	open := slices.DeleteFunc(b.open, func(reference *skipReference) bool {
+		return reference.isTesting || reference.isSettled && !b.canCompile
+	})
+	if len(open) == 0 {
+		return nil
+	}
+	info, err := checkFiles(standard.fset, b.files, standard, true, func(error) {})
+	if err != nil {
+		return err
+	}
+	for _, reference := range open {
+		if isStandardMethod(reference, info) {
+			reference.isSettled = true
+		} else {
+			reference.isOpen = reference.isOpen || b.canCompile
+		}
+	}
+	return nil
+}
+
+// isStandardMethod reports whether a reference is a method that a concrete type of the
+// standard library declares, which is no skip outside the testing package.
+func isStandardMethod(reference *skipReference, info *types.Info) bool {
+	selector, ok := reference.expression.(*ast.SelectorExpr)
+	if !ok || info.Selections[selector] == nil {
+		return false
+	}
+	method, ok := info.Selections[selector].Obj().(*types.Func)
+	if !ok || types.IsInterface(method.Signature().Recv().Type()) || method.Pkg() == nil ||
+		method.Pkg().Path() == testingPath || method.Pkg().Path() == scannedPath {
+		return false
+	}
+	isKnown := true
+	ast.Inspect(selector, func(node ast.Node) bool { // the receiver can be a selection too
+		if inner, ok := node.(*ast.SelectorExpr); ok && info.Selections[inner] != nil {
+			isKnown = isKnown && !canBeHidden(info.Selections[inner])
+		}
+		return isKnown
+	})
+	return isKnown
+}
+
+// canBeHidden reports whether a struct embeds a type that is not read nearer to the
+// receiver than what is selected. That type can have the name too, and then it is meant.
+func canBeHidden(selection *types.Selection) bool {
+	level := []types.Type{selection.Recv()}
+	for range len(selection.Index()) - 2 {
+		var embedded []types.Type
+		for _, of := range level {
+			if pointer, ok := of.Underlying().(*types.Pointer); ok {
+				of = pointer.Elem()
+			}
+			structure, ok := of.Underlying().(*types.Struct)
+			if !ok {
+				continue
+			}
+			for field := range structure.Fields() {
+				if !field.Embedded() {
+					continue
+				}
+				inner := field.Type()
+				if pointer, ok := inner.Underlying().(*types.Pointer); ok {
+					inner = pointer.Elem()
+				}
+				// The types that a struct embeds are on the next level.
+				if _, ok := inner.Underlying().(*types.Struct); !ok && embedsUnread(inner, nil) {
+					return true
+				}
+				embedded = append(embedded, inner)
+			}
+		}
+		level = embedded
+	}
+	return false
 }
 
 // findings reports the references that are a skip and those that a build leaves open.
@@ -965,7 +1062,7 @@ func isUnread(of types.Type) bool {
 
 // resolveUses maps the identifiers and selectors of one build of a package to what they
 // refer to, as far as its files and the testing package settle it. Everything else
-// has no entry: type errors are expected, since no other import is read. handles has
+// has no entry, since no other import is read. handles has
 // the testing handles of the build, and undefined the places of the names that it does
 // not declare.
 func resolveUses(fset *token.FileSet, files []*skipFile, readsBodies bool) (info *types.Info, handles *skipHandles, undefined []token.Pos, err error) {
@@ -973,33 +1070,49 @@ func resolveUses(fset *token.FileSet, files []*skipFile, readsBodies bool) (info
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	info, err = checkFiles(fset, files, testingImporter{stub}, readsBodies, func(err error) {
+		var typeError types.Error
+		if errors.As(err, &typeError) && strings.HasPrefix(typeError.Msg, "undefined: ") {
+			undefined = append(undefined, typeError.Pos)
+		}
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return info, testingHandles(stub, info, syntaxOf(files)), undefined, nil
+}
+
+// syntaxOf returns what the files were parsed to.
+func syntaxOf(files []*skipFile) []*ast.File {
 	syntax := make([]*ast.File, len(files))
 	for i, file := range files {
 		syntax[i] = file.syntax
 	}
-	info = &types.Info{
+	return syntax
+}
+
+// checkFiles type-checks one build of a package. report gets each type error; they are
+// expected, since importer does not provide every package.
+func checkFiles(
+	fset *token.FileSet, files []*skipFile, importer types.Importer, readsBodies bool, report func(error),
+) (*types.Info, error) {
+	info := &types.Info{
 		Types:      map[ast.Expr]types.TypeAndValue{},
 		Defs:       map[*ast.Ident]types.Object{},
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
 	}
 	config := types.Config{
-		Importer:    testingImporter{stub},
-		FakeImportC: true,
-
+		Importer:         importer,
+		FakeImportC:      true,
 		IgnoreFuncBodies: !readsBodies,
-		Error: func(err error) {
-			var typeError types.Error
-			if errors.As(err, &typeError) && strings.HasPrefix(typeError.Msg, "undefined: ") {
-				undefined = append(undefined, typeError.Pos)
-			}
-		},
+		Error:            report,
 	}
 	var typeError types.Error
-	if _, err := config.Check(scannedPath, fset, syntax, info); err != nil && !errors.As(err, &typeError) {
-		return nil, nil, nil, err
+	if _, err := config.Check(scannedPath, fset, syntaxOf(files), info); err != nil && !errors.As(err, &typeError) {
+		return nil, err
 	}
-	return info, testingHandles(stub, info, syntax), undefined, nil
+	return info, nil
 }
 
 // testingPath is the import path of the testing package, and scannedPath stands
@@ -1010,7 +1123,7 @@ const (
 )
 
 // testingSource declares what the scanner has to know of the testing package,
-// so that a scan does not load the standard library.
+// so that a scan does not load that package and all that it imports.
 // A method has no body, and unread stands for a type from a package that is not
 // read: no type that the scanner resolves is identical to it.
 const testingSource = `package testing
@@ -1119,6 +1232,50 @@ func (i testingImporter) Import(path string) (*types.Package, error) {
 		return nil, fmt.Errorf("package %s is not read by the skip scanner", path)
 	}
 	return i.stub, nil
+}
+
+// standardImporter provides the testing package and those of the standard library, each
+// read from the source of Go once and apart: what such a package imports is not read, so
+// a type that it has from there stays unknown.
+type standardImporter struct {
+	fset *token.FileSet
+	read map[string]*types.Package
+}
+
+// Import implements types.Importer.
+func (i standardImporter) Import(imported string) (*types.Package, error) {
+	stub, err := testingStub()
+	if err != nil || imported == testingPath {
+		return stub, err
+	}
+	if i.read[imported] != nil {
+		return i.read[imported], nil
+	}
+	if !isStandardPath(imported) {
+		return nil, fmt.Errorf("package %s is not in the standard library", imported)
+	}
+	settings := build.Default
+	settings.CgoEnabled = false // a file with cgo needs a tool to be read
+	found, err := settings.ImportDir(filepath.Join(settings.GOROOT, "src", filepath.FromSlash(imported)), 0)
+	if err != nil {
+		return nil, err
+	}
+	var syntax []*ast.File
+	for _, name := range found.GoFiles {
+		file, parseErr := parser.ParseFile(i.fset, filepath.Join(found.Dir, name), nil, parser.SkipObjectResolution)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		syntax = append(syntax, file)
+	}
+	config := types.Config{Importer: testingImporter{stub}, IgnoreFuncBodies: true, Error: func(error) {}}
+	var typeError types.Error
+	read, err := config.Check(imported, i.fset, syntax, nil)
+	if err != nil && !errors.As(err, &typeError) {
+		return nil, err
+	}
+	i.read[imported] = read
+	return read, nil
 }
 
 // filepathJoin is filepath.Join with the slash-separated relative paths this

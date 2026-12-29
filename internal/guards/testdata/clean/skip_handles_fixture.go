@@ -3,7 +3,10 @@
 
 package clean
 
-import check "testing"
+import (
+	"encoding/xml"
+	check "testing"
+)
 
 type tokenReader struct{}
 
@@ -47,4 +50,9 @@ func (ownSkip) Skip(int) {}
 // FixtureOwnSkip calls the method that hides the embedded one.
 func FixtureOwnSkip(o ownSkip) {
 	o.Skip(1)
+}
+
+// FixtureStandardLibrary calls the Skip that a type of the standard library declares.
+func FixtureStandardLibrary(d *xml.Decoder) error {
+	return d.Skip()
 }
