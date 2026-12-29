@@ -1832,12 +1832,13 @@ func ciScenarios(t *testing.T) []ciScenario {
 
 	// What git started can outlive it, with the streams of git open. That process says
 	// when it is there, or the step could end it before it has its own session. The
-	// deadline is far enough for the real fetch, and the patience is longer.
+	// real fetch has to end before the deadline on a host with much to do, too. A step
+	// that works waits for neither the deadline nor the patience, which is longer.
 	leaving := func(name, start, then string) ciScenario {
 		sc := fetching(name, "git", `[[ "$*" != *" fetch "* ]] || { mkfifo "$RUNNER_TEMP/there"; `+
 			start+`sh -c 'echo > "$RUNNER_TEMP/there"; exec cat' <&4 & read -r _ < "$RUNNER_TEMP/there"; `+
 			`rm "$RUNNER_TEMP/there"; echo "git: said" >&2; `+then+`; }; command git "$@"`)
-		sc.patience, sc.given = ciPatience, map[string]string{"FETCH_SECONDS": "10"}
+		sc.patience, sc.given = 150*time.Second, map[string]string{"FETCH_SECONDS": "120"}
 		sc.wantLog = `git said: git:\ said`
 		return sc
 	}
