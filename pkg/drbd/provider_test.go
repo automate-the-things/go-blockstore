@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -1067,6 +1068,60 @@ func TestUnmountFailsClosedWhenTheMountTableItselfIsMissing(t *testing.T) {
 		t.Errorf("Unmount = %v, want it to carry the read failure", err)
 	}
 	assertNoUnmount(t, m)
+}
+
+// outsideTable is a MountTable as a caller outside this module can write it; lookup answers for the device
+// it is given.
+type outsideTable struct {
+	lookup func(device string) error
+}
+
+func (o outsideTable) MountPointsFor(_ context.Context, device string) ([]string, error) {
+	return nil, o.lookup(device)
+}
+
+func (o outsideTable) VisibleMountPointsFor(_ context.Context, device string) ([]string, error) {
+	return nil, o.lookup(device)
+}
+
+// TestATableFromOutsideReportsAMissingDevice: a path error that names the device means that it is not
+// mounted; any other missing file means that nothing was looked up.
+func TestATableFromOutsideReportsAMissingDevice(t *testing.T) {
+	missing := func(path string) error {
+		return &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+	}
+	for name, tc := range map[string]struct {
+		lookup  func(device string) error
+		refuses bool
+	}{
+		"a path error of the device": {lookup: missing},
+		"the same, wrapped once more": {
+			lookup: func(device string) error { return fmt.Errorf("looking up mounts: %w", missing(device)) },
+		},
+		"a path error of the mount table": {
+			lookup: func(string) error { return missing("/proc/self/mountinfo") }, refuses: true,
+		},
+		"a bare os.ErrNotExist": {
+			lookup: func(string) error { return os.ErrNotExist }, refuses: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			p.mountTable = outsideTable{tc.lookup}
+
+			err := p.Unmount(context.Background(), testVolume, testMountPoint)
+			var failed *DeviceError
+			switch {
+			case !tc.refuses && err != nil:
+				t.Errorf("Unmount with the device gone = %v, want nil", err)
+			case tc.refuses && (!errors.As(err, &failed) || failed.Op != opLookupMounts || !errors.Is(err, os.ErrNotExist)):
+				t.Errorf("Unmount = %v, want the failed lookup with its cause", err)
+			}
+			assertNoUnmount(t, m)
+		})
+	}
 }
 
 // TestUnmountLeavesAnOverMountedTargetAlone: a target over-mounted by something else is not unmounted.
@@ -4105,6 +4160,74 @@ func TestResizeGoesByTheFilesystemOnTheDevice(t *testing.T) {
 				t.Errorf("grow owed = %v, want %v", meta.FSGrowPending, wantOwed)
 			}
 		})
+	}
+}
+
+// TestResizeTellsAMissingDeviceFromAnEmptyOne: blkid gives one answer for both, and only the empty device
+// may be recorded as resized.
+func TestResizeTellsAMissingDeviceFromAnEmptyOne(t *testing.T) {
+	newSize := testSize * 2
+	for _, fsType := range []string{"ext4", "xfs"} {
+		for name, owed := range map[string]bool{"nothing owed": false, "a grow owed": true} {
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, r := newTestProvider(t)
+				spec := defaultSpec()
+				spec.FSType = fsType
+				provision(t, p, r, spec)
+				before, err := p.loadMeta(testVolume)
+				if err != nil {
+					t.Fatalf("loadMeta: %v", err)
+				}
+				before.FSGrowPending = owed
+				if writeErr := p.writeMeta(&before); writeErr != nil {
+					t.Fatalf("writeMeta: %v", writeErr)
+				}
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				r.scriptLVS(lvsJSON(lvEntry{
+					Name: testVolume, VG: testVG,
+					Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+				}))
+				r.on(binDRBDAdm, "resize", testVolume).returns("")
+				r.blkidEmpty(devicePath(0))
+				r.deviceAbsent(devicePath(0))
+
+				resizeAndLoad := func() (resourceMeta, error) {
+					t.Helper()
+					resizeErr := p.Resize(context.Background(), testVolume, newSize)
+					for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs} {
+						r.assertNotRan(t, tool)
+					}
+					meta, loadErr := p.loadMeta(testVolume)
+					if loadErr != nil {
+						t.Fatalf("loadMeta: %v", loadErr)
+					}
+					return meta, resizeErr
+				}
+
+				meta, err := resizeAndLoad()
+				var failed *DeviceError
+				if !errors.As(err, &failed) || failed.Device != devicePath(0) || !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("Resize without a device node = %v, want a DeviceError for %s with os.ErrNotExist", err, devicePath(0))
+				}
+				if meta.SizeBytes != testSize || meta.FSGrowPending != owed || meta.FSType != fsType {
+					t.Errorf("record after the failure: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+						meta.SizeBytes, meta.FSGrowPending, meta.FSType, testSize, owed, fsType)
+				}
+
+				// The same call with the device there and no signature on it.
+				r.devicePresent(devicePath(0))
+				meta, err = resizeAndLoad()
+				if err != nil {
+					t.Errorf("Resize of a device without a signature = %v, want nil", err)
+				}
+				if meta.SizeBytes != newSize || !meta.FSGrowPending || meta.FSType != fsType {
+					t.Errorf("record of a device without a signature: size %d, grow owed %v, type %q; want %d, true, %q",
+						meta.SizeBytes, meta.FSGrowPending, meta.FSType, newSize, fsType)
+				}
+			})
+		}
 	}
 }
 

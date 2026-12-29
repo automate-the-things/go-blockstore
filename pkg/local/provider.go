@@ -115,6 +115,10 @@ type Mounter = mount.Mounter
 // read is the reason Mounter is one: the answer comes from the running kernel,
 // so a test that cannot substitute it can only run on a host that happens to
 // have the right things mounted.
+//
+// A table reports a missing device with an *fs.PathError that wraps fs.ErrNotExist
+// and whose Path is the device path it was given, as os.Stat returns it. Any other
+// error means that the table could not be read.
 type MountTable = mountinfo.Table
 
 // MountPropagationReader is the optional half of the mount-table seam: the

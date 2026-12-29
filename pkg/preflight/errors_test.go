@@ -197,6 +197,7 @@ var (
 // drbdRemedyCase is an error of the family lookup and what its remedy must and must not say.
 type drbdRemedyCase struct {
 	err       error
+	cause     Cause
 	want, not []string
 }
 
@@ -204,7 +205,7 @@ func checkDRBDRemedies(t *testing.T, cases map[string]drbdRemedyCase) {
 	t.Helper()
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseKernelUnsupported, Err: tc.err}).Remedy()
+			remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: tc.cause, Err: tc.err}).Remedy()
 			for _, want := range tc.want {
 				if !strings.Contains(remedy, want) {
 					t.Errorf("the remedy does not say %q:\n%s", want, remedy)
@@ -219,14 +220,14 @@ func checkDRBDRemedies(t *testing.T, cases map[string]drbdRemedyCase) {
 	}
 }
 
-// TestDRBDRemedyForAnAbsentFamily: an absent family and a refused socket are one cause with
-// different fixes, and this one gives only the module's.
+// TestDRBDRemedyForAnAbsentFamily: an absent family says nothing about a refused socket, so
+// its remedy gives only the module's fix.
 func TestDRBDRemedyForAnAbsentFamily(t *testing.T) {
 	notSocket := append([]string{"address family", "protocol"}, drbdRemedySocket...)
 	checkDRBDRemedies(t, map[string]drbdRemedyCase{
-		"the family is absent":      {syscall.ENOENT, drbdRemedyModule, notSocket},
-		"no underlying error":       {nil, drbdRemedyModule, notSocket},
-		"an error without an errno": {errors.New("no such family"), drbdRemedyModule, drbdRemedySocket},
+		"the family is absent":      {syscall.ENOENT, CauseKernelUnsupported, drbdRemedyModule, notSocket},
+		"no underlying error":       {nil, CauseKernelUnsupported, drbdRemedyModule, notSocket},
+		"an error without an errno": {errors.New("no such family"), CauseKernelUnsupported, drbdRemedyModule, drbdRemedySocket},
 	})
 }
 
@@ -241,6 +242,17 @@ func TestTheSocketRemedyNamesThePolicyBeforeTheKernel(t *testing.T) {
 	}
 	if strings.Contains(remedy, "This kernel offers no") {
 		t.Errorf("the remedy blames the kernel, which the errno does not establish:\n%s", remedy)
+	}
+}
+
+// TestOnlyAMarkedSocketErrorGetsTheSocketRemedy: Remedy goes by the mark, which every system can read.
+func TestOnlyAMarkedSocketErrorGetsTheSocketRemedy(t *testing.T) {
+	for marked, want := range map[bool]string{true: genericNetlinkRemedy, false: causeRemedies[CauseIndeterminate]} {
+		refused := &genlSocketError{err: errors.New("refused"), policyOrKernel: marked}
+		remedy := (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseIndeterminate, Err: refused}).Remedy()
+		if remedy != want {
+			t.Errorf("policyOrKernel=%t got another remedy:\n%s", marked, remedy)
+		}
 	}
 }
 

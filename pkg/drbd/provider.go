@@ -176,6 +176,10 @@ type Mounter = mount.Mounter
 // reason Mounter is: reading /proc/self/mountinfo is not a DRBD concern, and
 // two copies of a parser would be two chances to disagree about the kernel's
 // escaping.
+//
+// A table reports a missing device with an *fs.PathError that wraps fs.ErrNotExist
+// and whose Path is the device path it was given, as os.Stat returns it. Any other
+// error means that the table could not be read.
 type MountTable = mountinfo.Table
 
 // BlockDevices is the seam through which the provider copies and zeroes block
@@ -1332,8 +1336,7 @@ func (p *Provider) mountedAt(ctx context.Context, dev, target string) (bool, err
 	targets, err := p.mountTable.VisibleMountPointsFor(ctx, dev)
 	if err != nil {
 		// Only a missing device converges; an unreadable mount table is an error.
-		var deviceErr *mountinfo.DeviceError
-		if errors.As(err, &deviceErr) && errors.Is(err, os.ErrNotExist) {
+		if mountinfo.IsMissingDevice(err, dev) {
 			return false, nil
 		}
 		return false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
@@ -1646,9 +1649,15 @@ func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev 
 	if !up || role != common.ReplRolePrimary {
 		return false, nil
 	}
-	found, _, err := p.probeDevice(ctx, dev)
+	found, empty, err := p.probeDevice(ctx, dev)
 	if err != nil {
 		return false, err
+	}
+	if empty {
+		// blkid says the same of a device that is not there, and the mount table identifies the device first.
+		if _, err := p.isMounted(ctx, dev); err != nil {
+			return false, err
+		}
 	}
 	if _, supported := supportedFilesystems[found]; !supported {
 		return false, nil
