@@ -319,37 +319,30 @@ func (r *recoveringTable) MountPointsFor(context.Context, string) ([]string, err
 }
 
 // TestUnwindAfterVerifyCouldNotReadTheTable covers a refusal that carries no
-// mount identity: the mount goes when it is the device's only one at the
-// target, and stays, with the reason reported, when that is not certain.
+// mount identity: whatever a later read shows, the mount stays and the error
+// tells the operator to look for it.
 func TestUnwindAfterVerifyCouldNotReadTheTable(t *testing.T) {
 	unreadable := errors.New("reading the mount table failed once")
 	covered := errors.New("another device is visible at the target")
 	unlisted := errors.New("listing the mount points failed")
 
 	for name, tc := range map[string]struct {
-		table       *recoveringTable
-		wantErr     error
-		wantUnmount bool
+		table *recoveringTable
 	}{
 		"the only mount of the device at the target": {
-			table:       &recoveringTable{paths: []string{"/mnt/other", "/mnt/x"}},
-			wantUnmount: true,
+			table: &recoveringTable{paths: []string{"/mnt/other", "/mnt/x"}},
 		},
 		"two mounts of the device at the target": {
-			table:   &recoveringTable{paths: []string{"/mnt/x", "/mnt/x"}},
-			wantErr: ErrMountUnidentified,
+			table: &recoveringTable{paths: []string{"/mnt/x", "/mnt/x"}},
 		},
 		"the mount left between the two reads": {
-			table:   &recoveringTable{paths: []string{"/mnt/other"}},
-			wantErr: ErrMountUnidentified,
+			table: &recoveringTable{paths: []string{"/mnt/other"}},
 		},
 		"another device is visible at the target": {
-			table:   &recoveringTable{laterErr: covered, paths: []string{"/mnt/x"}},
-			wantErr: covered,
+			table: &recoveringTable{laterErr: covered, paths: []string{"/mnt/x"}},
 		},
 		"the mount points could not be listed": {
-			table:   &recoveringTable{pathsErr: unlisted},
-			wantErr: unlisted,
+			table: &recoveringTable{pathsErr: unlisted},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -371,14 +364,19 @@ func TestUnwindAfterVerifyCouldNotReadTheTable(t *testing.T) {
 			if !errors.Is(err, unreadable) {
 				t.Errorf("Unwind = %v, want the guard's finding carried through", err)
 			}
-			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Errorf("Unwind = %v, want it to also report %v", err, tc.wantErr)
+			if !errors.Is(err, ErrMountUnidentified) {
+				t.Errorf("Unwind = %v, want it to also report %v", err, ErrMountUnidentified)
+			}
+			for _, want := range []string{"may still be mounted at the target", "unmount it by hand"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Unwind = %v, want it to tell the operator %q", err, want)
+				}
 			}
 			if errors.Is(err, ErrTargetTakenOver) {
 				t.Errorf("Unwind = %v, which claims a takeover nobody observed", err)
 			}
-			if got := len(unmounted) == 1 && unmounted[0] == "/mnt/x"; got != tc.wantUnmount || len(unmounted) > 1 {
-				t.Errorf("unmounted = %v, want the target unmounted: %v", unmounted, tc.wantUnmount)
+			if len(unmounted) != 0 {
+				t.Errorf("unmounted = %v, want the mount left in place", unmounted)
 			}
 		})
 	}
@@ -421,8 +419,8 @@ func (s *stackTable) MountPointsFor(context.Context, string) ([]string, error) {
 }
 
 // TestUnwindLeavesAMountThatChangedBetweenTheReads changes the mounts at the
-// target between any two reads of a rollback that has no identity: the unmount
-// would detach a mount nobody counted, so nothing is unmounted.
+// target before or between the reads of a rollback that has no identity: no read
+// can tell whose mount is there, so nothing is unmounted.
 func TestUnwindLeavesAMountThatChangedBetweenTheReads(t *testing.T) {
 	covered := errors.New("another device is visible at the target")
 	becomes := func(ids ...uint32) func(*stackTable) {
@@ -430,38 +428,35 @@ func TestUnwindLeavesAMountThatChangedBetweenTheReads(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		stack   []uint32
-		change  map[int]func(*stackTable)
-		wantErr error
+		stack  []uint32
+		change map[int]func(*stackTable)
 	}{
+		"replaced before the first read of the rollback": {
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){0: becomes(8)},
+		},
 		"a second mount lands after the first read": {
-			stack:   []uint32{7},
-			change:  map[int]func(*stackTable){1: becomes(7, 8)},
-			wantErr: ErrMountUnidentified,
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){1: becomes(7, 8)},
 		},
 		"a second mount lands after the second read": {
-			stack:   []uint32{7},
-			change:  map[int]func(*stackTable){2: becomes(7, 8)},
-			wantErr: ErrMountUnidentified,
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){2: becomes(7, 8)},
 		},
 		"another mount replaces it after the first read": {
-			stack:   []uint32{7},
-			change:  map[int]func(*stackTable){1: becomes(8)},
-			wantErr: ErrMountUnidentified,
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){1: becomes(8)},
 		},
 		"the upper mount leaves after the first read": {
-			stack:   []uint32{7, 8},
-			change:  map[int]func(*stackTable){1: becomes(7)},
-			wantErr: ErrMountUnidentified,
+			stack:  []uint32{7, 8},
+			change: map[int]func(*stackTable){1: becomes(7)},
 		},
 		"another device covers it after the second read": {
-			stack:   []uint32{7},
-			change:  map[int]func(*stackTable){2: func(s *stackTable) { s.covered = covered }},
-			wantErr: covered,
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){2: func(s *stackTable) { s.covered = covered }},
 		},
 		"the table gives no identity": {
-			stack:   []uint32{UnknownID},
-			wantErr: ErrMountUnidentified,
+			stack: []uint32{UnknownID},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -478,8 +473,8 @@ func TestUnwindLeavesAMountThatChangedBetweenTheReads(t *testing.T) {
 			if !errors.Is(err, finding) {
 				t.Errorf("Unwind = %v, want the guard's finding carried through", err)
 			}
-			if !errors.Is(err, tc.wantErr) {
-				t.Errorf("Unwind = %v, want it to also report %v", err, tc.wantErr)
+			if !errors.Is(err, ErrMountUnidentified) {
+				t.Errorf("Unwind = %v, want it to also report %v", err, ErrMountUnidentified)
 			}
 			if len(unmounted) != 0 {
 				t.Errorf("unmounted = %v, want the mount left in place", unmounted)

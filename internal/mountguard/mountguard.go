@@ -65,12 +65,15 @@ var ErrTargetTakenOver = errors.New(
 	"the refused mount was left in place: the mount visible at the target is no longer the one this call made, and unmounting the path would detach that one instead")
 
 // ErrMountUnidentified reports a rollback that did not happen because the
-// identity of the refused mount was never read, and the mount table does not
-// show one mount of the device at the target that is the same in every read.
+// identity of the refused mount was never read.
+//
+// Nothing read later can supply it: a mount that took the place of the refused
+// one looks the same. The mount may still be there, so an operator has to look.
 var ErrMountUnidentified = errors.New(
-	"the refused mount was left in place: its identity is unknown, and the mount table does not show exactly one mount of the device that stayed at the target")
+	"nothing was unmounted, because the identity of the refused mount is unknown: the filesystem may still be mounted at the target; check what is mounted there and unmount it by hand")
 
-// UnknownID is the identity Verify returns when it could not read one.
+// UnknownID is the identity Verify returns when it could not read one. Unwind
+// unmounts nothing for it.
 const UnknownID uint32 = 0
 
 // Policy selects whether a provider verifies that the mount it just made can be
@@ -264,11 +267,9 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 // rollback that reached past the same check would be the hazard reintroduced by
 // the path that exists to tidy up.
 //
-// With UnknownID there is no identity to compare, so the device must be mounted
-// at the path exactly once, and the mount visible there must be the same one
-// before and after that count. Anything else is ErrMountUnidentified, a volume
-// that is not visible there is the mount table's own error, and in both cases
-// the mount stays.
+// With UnknownID there is nothing to compare, so it unmounts nothing and reports
+// ErrMountUnidentified. An identity read here would be that of whatever mount is
+// at the path by now, which can be another mount of the same device.
 //
 // The guard's finding is what the caller gets back either way. A failure to
 // unwind — the check, the unmount, or a target that is no longer ours — is
@@ -276,6 +277,10 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 // finding, and what happened to the cleanup is a second fact about the same
 // event, and an operator needs both.
 func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, finding error, umount func(context.Context, string) error) error {
+	if id == UnknownID {
+		return errors.Join(finding, ErrMountUnidentified)
+	}
+
 	ctx, cancel := UnwindContext(ctx)
 	defer cancel()
 
@@ -284,54 +289,18 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 		return errors.Join(finding, ErrTableCannotReport)
 	}
 
-	// Count the mounts before the visibility check below, so that check stays the last read before the unmount.
-	want, mismatch := id, ErrTargetTakenOver
-	if id == UnknownID {
-		only, err := g.onlyMountAt(ctx, reader, device, target)
-		if err != nil {
-			return errors.Join(finding, err)
-		}
-		want, mismatch = only, ErrMountUnidentified
-	}
-
 	// Identify the mount by its kernel ID, which tells this mount from a second mount of the same device at the path.
 	current, _, _, err := reader.PropagationOf(ctx, device, target)
 	if err != nil {
 		return errors.Join(finding, err)
 	}
-	if current != want {
-		return errors.Join(finding, mismatch)
+	if current != id {
+		return errors.Join(finding, ErrTargetTakenOver)
 	}
 	if err := umount(ctx, target); err != nil {
 		return errors.Join(finding, err)
 	}
 	return finding
-}
-
-// onlyMountAt returns the identity of the device's mount at target, and refuses
-// unless it is the only one there, counting mounts that another one covers.
-//
-// The identity is read before the count: a mount that lands between the two is
-// counted, and one that lands after the count has another identity.
-func (g Guard) onlyMountAt(ctx context.Context, reader mountinfo.PropagationReader, device, target string) (uint32, error) {
-	id, _, _, err := reader.PropagationOf(ctx, device, target)
-	if err != nil {
-		return UnknownID, err
-	}
-	paths, err := g.Table.MountPointsFor(ctx, device)
-	if err != nil {
-		return UnknownID, err
-	}
-	mounts := 0
-	for _, path := range paths {
-		if path == target {
-			mounts++
-		}
-	}
-	if mounts != 1 || id == UnknownID {
-		return UnknownID, ErrMountUnidentified
-	}
-	return id, nil
 }
 
 // reader narrows the table to its optional propagation half.
