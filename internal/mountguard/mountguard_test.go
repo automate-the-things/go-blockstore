@@ -592,3 +592,30 @@ func TestCheckMountIDNeverAcceptsUnknownID(t *testing.T) {
 		})
 	}
 }
+
+// TestTheRemedyTellsAMissingIDFromAnUnreadableTable: preflight cannot import this package, so only the marker on
+// ErrNoMountID leads it to the remedy.
+func TestTheRemedyTellsAMissingIDFromAnUnreadableTable(t *testing.T) {
+	const ids, proc = "has to supply mount IDs", "/proc"
+	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: errors.New("unreadable")}
+	for name, tc := range map[string]struct {
+		table         mountinfo.Table
+		want, wantNot string
+	}{
+		"no ID in the answer": {table: &readerTable{}, want: ids, wantNot: proc},
+		"no reader":           {table: visibleTable{}, want: ids, wantNot: proc},
+		"unreadable":          {table: &readerTable{err: unreadable}, want: proc, wantNot: ids},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := (Guard{Table: tc.table}).MountID(context.Background(), "/dev/x", "/mnt/x")
+			remedy := (&preflight.CapabilityError{
+				Capability: preflight.CapabilityMountPropagation,
+				Cause:      preflight.CauseIndeterminate,
+				Err:        err,
+			}).Remedy()
+			if !strings.Contains(remedy, tc.want) || strings.Contains(remedy, tc.wantNot) {
+				t.Errorf("the remedy for %v = %q, want %q in it and not %q", err, remedy, tc.want, tc.wantNot)
+			}
+		})
+	}
+}

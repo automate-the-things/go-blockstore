@@ -243,7 +243,8 @@ func (e *CapabilityError) Is(target error) bool {
 // answer, so a new capability inherits something useful rather than nothing.
 // For the drbd family lookup the underlying error decides as well: a refused
 // socket whose errno names no cause still has a fix of its own. So it does for
-// the ethtool reads, whose table speaks of the ioctl.
+// the ethtool reads, whose table speaks of the ioctl, and for a mount table that
+// gives no mount ID, which is not a /proc that cannot be read.
 // No remedy suggests --privileged as a way around a refusal: that grants every
 // capability, drops the seccomp profile AND the LSM confinement, and exposes
 // every host device, which is the opposite of the deployment this package is
@@ -263,6 +264,10 @@ func (e *CapabilityError) Remedy() string {
 		case e.Cause == CauseIndeterminate && unopened.policyOrKernel:
 			return ethtoolSocketRemedy
 		}
+	}
+	var noID mountIDLack
+	if e.Capability == CapabilityMountPropagation && e.Cause == CauseIndeterminate && errors.As(e.Err, &noID) && noID.LacksMountID() {
+		return mountIDRemedy
 	}
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
 		return specific
@@ -316,6 +321,18 @@ func (e *ethtoolSocketError) Error() string {
 
 // Unwrap exposes the errno.
 func (e *ethtoolSocketError) Unwrap() error { return e.err }
+
+// mountIDRemedy answers a mount table that was read and gave no ID for the mount. The kernel's own table always has one.
+const mountIDRemedy = "The mount table that was handed to the provider gave no ID for the mount, so nothing tells the mount that was checked from another one at the same path. " +
+	"That mount table has to supply mount IDs: its PropagationOf must return the kernel's ID of the mount, which is never 0. " +
+	"Without a mount table of your own the provider reads the kernel's, which has the IDs. No capability, seccomp rule or mount option changes this."
+
+// mountIDLack marks the error of a mount table that gives no mount ID. It is an interface because the package that
+// declares the error imports this one.
+type mountIDLack interface {
+	error
+	LacksMountID() bool
+}
 
 // remedyKey identifies the most specific remedy: the pair of capability and
 // cause. A map rather than nested switches, so adding a capability is adding
