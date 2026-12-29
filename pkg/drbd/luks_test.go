@@ -692,6 +692,7 @@ func TestResizeGrowsTheFilesystemThroughAFreshMapping(t *testing.T) {
 	r.reset()
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(cryptPath(testVolume), "ext4")
 	r.scriptLVS(lvsJSON(lvEntry{
 		Name: testVolume, VG: testVG,
 		Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, true), testExtentSize), 10),

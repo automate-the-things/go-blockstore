@@ -1112,6 +1112,7 @@ func TestResize(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	newSize := testSize * 2
 	r.scriptLVS(lvsJSON(lvEntry{
@@ -1171,6 +1172,7 @@ func TestResizeRepeatFinishesTheFilesystem(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	// The device is already at the recorded size — the state a first attempt
 	// leaves when its filesystem grow failed.
@@ -1244,6 +1246,7 @@ func TestResizeAttemptsTheLargestRepresentableSize(t *testing.T) {
 	limit := maxDataBytes(testExtentSize, false)
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 	r.scriptLVS(lvsJSON(lvEntry{
 		Name: testVolume, VG: testVG,
 		Size:       strconv.FormatInt(roundUpTo(backingBytes(testSize, false), testExtentSize), 10),
@@ -2736,6 +2739,7 @@ func TestResizeConvergesAfterAPartialFailure(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	newSize := testSize * 2
 	// The backing volume is already at the target; only the record is behind.
@@ -2883,6 +2887,7 @@ func TestResizeGrowsTheFilesystem(t *testing.T) {
 			r.on(binDRBDAdm, "resize", testVolume).returns("")
 			if tc.fsType != "" {
 				r.scriptMount("/dev/drbd0", tc.mounted)
+				r.blkidReports(devicePath(0), tc.fsType)
 			}
 			if tc.script != nil {
 				tc.script(r)
@@ -2924,6 +2929,7 @@ func TestResizeFailsWhenTheFilesystemGrowFails(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	newSize := testSize * 2
 	r.scriptLVS(lvsJSON(lvEntry{
@@ -3230,6 +3236,7 @@ func TestOfflineExtGrowStopsOnAnUnfixableCheck(t *testing.T) {
 
 			// Resize refuses a resource that is down, so every case here has one up.
 			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "ext4")
 
 			newSize := testSize * 2
 			r.scriptLVS(lvsJSON(lvEntry{
@@ -3953,6 +3960,150 @@ func TestMountGrowsOnlyAFilesystemItEstablished(t *testing.T) {
 			if meta.FSType != wantRecord {
 				t.Errorf("recorded FSType = %q, want %q", meta.FSType, wantRecord)
 			}
+			if tc.grows {
+				return
+			}
+
+			// The record is as untrue as before, so an equal-size Resize must not go by it either.
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+			if err := p.Resize(context.Background(), testVolume, spec.SizeBytes); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			for _, tool := range []string{"xfs_growfs", "resize2fs", "e2fsck"} {
+				r.assertNotRan(t, tool)
+			}
+			after, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if !after.FSGrowPending {
+				t.Error("Resize cleared the debt although no tool ran")
+			}
+			if after.FSType != wantRecord {
+				t.Errorf("recorded FSType after Resize = %q, want %q", after.FSType, wantRecord)
+			}
+		})
+	}
+}
+
+// TestResizeGoesByTheFilesystemOnTheDevice: the record may be untrue, so the device picks the tool.
+func TestResizeGoesByTheFilesystemOnTheDevice(t *testing.T) {
+	const covered = "/mnt/covered"
+	newSize := testSize * 2
+	found := func(answer string) func(*fakeResponse) {
+		return func(probe *fakeResponse) { probe.returns(answer) }
+	}
+	for name, tc := range map[string]struct {
+		recorded   string
+		probe      func(*fakeResponse) // nil: the device must not be probed
+		secondary  bool
+		mounts     []string
+		wantRan    string // the one grow tool that runs; empty for none
+		wantRecord string
+		wantErr    bool
+	}{
+		"ext4 recorded as xfs": {
+			recorded: "xfs", probe: found("TYPE=ext4\n"), mounts: []string{testMountPoint},
+			wantRan: "resize2fs " + devicePath(0), wantRecord: "ext4",
+		},
+		"xfs recorded as ext4": {
+			recorded: "ext4", probe: found("TYPE=xfs\n"), mounts: []string{testMountPoint},
+			wantRan: "xfs_growfs " + testMountPoint, wantRecord: "xfs",
+		},
+		"xfs recorded as ext4, not mounted": {
+			recorded: "ext4", probe: found("TYPE=xfs\n"), wantRecord: "xfs",
+		},
+		"ext3 recorded as ext4, not mounted": {
+			recorded: "ext4", probe: found("TYPE=ext3\n"), wantRecord: "ext4",
+		},
+		"ext3 under another mount": {
+			recorded: "xfs", probe: found("TYPE=ext3\n"), mounts: []string{covered}, wantRecord: "xfs",
+		},
+		"no type named": {
+			recorded: "ext4", probe: found("PTTYPE=dos\n"), mounts: []string{testMountPoint}, wantRecord: "ext4",
+		},
+		"an empty device": {
+			recorded: "ext4", probe: func(probe *fakeResponse) { probe.fails(blkidNoSig, "") }, wantRecord: "ext4",
+		},
+		"a failed probe": {
+			recorded: "ext4", probe: func(probe *fakeResponse) { probe.fails(4, "cannot open") },
+			mounts: []string{testMountPoint}, wantRecord: "ext4", wantErr: true,
+		},
+		"a secondary": {recorded: "ext4", secondary: true, wantRecord: "ext4"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			spec := defaultSpec()
+			spec.FSType = tc.recorded
+			provision(t, p, r, spec)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			if tc.secondary {
+				r.scriptStatus(secondaryStatus(testVolume, 0))
+			}
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			if tc.probe != nil {
+				tc.probe(r.on(binBlkid, "-p", "-o", "export", devicePath(0)))
+			}
+			r.scriptMounts(devicePath(0), tc.mounts...)
+			r.overMount(covered, "/dev/other")
+			tools := []string{
+				"e2fsck -f -p " + devicePath(0),
+				"resize2fs " + devicePath(0),
+				"xfs_growfs " + testMountPoint,
+				"xfs_growfs " + covered,
+			}
+			r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binXFSGrowfs, covered).returns("")
+
+			err := p.Resize(context.Background(), testVolume, newSize)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Resize = %v, want an error: %v", err, tc.wantErr)
+			}
+			var failed *DeviceError
+			if tc.wantErr && (!errors.As(err, &failed) || failed.Op != opProbe) {
+				t.Errorf("Resize = %v, want the failure of the probe", err)
+			}
+			for _, tool := range tools {
+				if tool == tc.wantRan {
+					r.assertRan(t, tool)
+				} else {
+					r.assertNotRan(t, tool)
+				}
+			}
+			if tc.probe == nil {
+				r.assertNotRan(t, "blkid")
+			}
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != tc.wantRecord {
+				t.Errorf("recorded FSType = %q, want %q", meta.FSType, tc.wantRecord)
+			}
+			wantSize, wantOwed := newSize, tc.wantRan == ""
+			if tc.wantErr {
+				wantSize, wantOwed = testSize, false
+			}
+			if meta.SizeBytes != wantSize {
+				t.Errorf("recorded size = %d, want %d", meta.SizeBytes, wantSize)
+			}
+			if meta.FSGrowPending != wantOwed {
+				t.Errorf("grow owed = %v, want %v", meta.FSGrowPending, wantOwed)
+			}
 		})
 	}
 }
@@ -4119,6 +4270,7 @@ func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 			r.reset()
 
 			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "xfs")
 			r.scriptLVS(lvsJSON(lvEntry{
 				Name: "vol1", VG: testVG,
 				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
@@ -4523,6 +4675,7 @@ func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {
 			r.reset()
 
 			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), tc.fsType)
 			r.scriptLVS(lvsJSON(lvEntry{
 				Name: "vol1", VG: testVG,
 				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
