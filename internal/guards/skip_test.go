@@ -366,6 +366,10 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 		volumes = read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\n"
 		plain   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
 		tokens  = "package p\n\nimport \"example.com/other\"\n\ntype elsewhere interface {\n\tSkipNow()\n\tToken() other.Token\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		sized   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n\tSize() int\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		skipper = "package p\n\ntype skipper interface{ SkipNow() }\n\n"
+		holder  = skipper + "type suite struct{ skipper }"
+		outer   = "\ntype volumeSkipper interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\ntype outer struct{ volumeSkipper }\n\nfunc (outer) Size() int { return 0 }\n"
 	)
 	for name, tc := range map[string]struct {
 		use, types, message string
@@ -412,8 +416,40 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 
 		"a type of another package": {plain, unread + "type suite struct{ *other.Suite }" + volume, unknown},
 
-		// The limit that the comment of SkipGuards states.
-		"an own interface inside it": {plain, read + "type base interface{ SkipNow() }\n\nvar _ base = (*testing.T)(nil)\n\ntype suite struct{ base }" + volume, ""},
+		"an own interface inside it": {plain, read + "type base interface{ SkipNow() }\n\nvar _ base = (*testing.T)(nil)\n\ntype suite struct{ base }" + volume, isSkip},
+		"an interface for a handle":  {plain, holder + volume, isSkip},
+		"one with Skip": {
+			strings.NewReplacer("handle.SkipNow()", "handle.Skip()", "SkipNow()", "Skip(args ...any)").Replace(plain),
+			strings.ReplaceAll(holder, "SkipNow()", "Skip(args ...any)") + volume, isSkip,
+		},
+		"one with Skipf": {
+			strings.NewReplacer("handle.SkipNow()", "handle.Skipf(\"\")", "SkipNow()", "Skipf(format string, args ...any)").Replace(plain),
+			strings.ReplaceAll(holder, "SkipNow()", "Skipf(format string, args ...any)") + volume, isSkip,
+		},
+		"one with Helper":                    {plain, strings.Replace(holder, "SkipNow()", "SkipNow(); Helper()", 1) + volume, isSkip},
+		"one inside a struct inside it":      {plain, skipper + "type base struct{ skipper }\n\ntype suite struct{ *base }" + volume, isSkip},
+		"one that embeds another":            {plain, skipper + "type base interface{ skipper }\n\ntype suite struct{ base }" + volume, isSkip},
+		"one beside a handle":                {plain, read + "type skipper interface{ SkipNow() }\n\ntype suite struct {\n\t*testing.T\n\tskipper\n}" + volume, isSkip},
+		"one in a generic type":              {plain, skipper + "type suite[V any] struct {\n\tskipper\n\tvalue V\n}\n\nfunc (suite[V]) VolumeID() string { return \"\" }\n", isSkip},
+		"a generic one":                      {plain, "package p\n\ntype skipper[V any] interface {\n\tSkipNow()\n\tName() V\n}\n\ntype suite struct{ skipper[string] }" + volume, isSkip},
+		"a generic one of any type":          {plain, "package p\n\ntype skipper[V any] interface {\n\tSkipNow()\n\tName() V\n}\n\ntype suite[V any] struct{ skipper[V] }\n\nfunc (suite[V]) VolumeID() string { return \"\" }\n", unknown},
+		"one in a type without a name":       {plain, skipper + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nvar suite = struct {\n\tskipper\n\tvolume\n}{}\n", isSkip},
+		"one for the type that has one":      {sized, holder + volume + outer, isSkip},
+		"one for the type that has a handle": {sized, read + "type suite struct{ *testing.T }" + volume + outer, isSkip},
+		"one with an unread result":          {plain, unread + "type skipper interface {\n\tSkipNow()\n\tName() other.Name\n}\n\ntype suite struct{ skipper }" + volume, unknown},
+		"one for a type with such a one":     {sized, unread + "type skipper interface {\n\tSkipNow()\n\tName() other.Name\n}\n\ntype suite struct{ skipper }" + volume + outer, unknown},
+		"one with an unread part":            {plain, unread + "type skipper interface {\n\tother.T\n\tSkipNow()\n}\n\ntype suite struct{ skipper }" + volume, unknown},
+
+		"one without the method beside it": {plain, holder + "\n", ""},
+		"one below a SkipNow of its own":   {plain, holder + volume + "\nfunc (suite) SkipNow() {}\n", ""},
+		"one for a lexer":                  {plain, strings.Replace(holder, "SkipNow()", "SkipNow(); Token() int", 1) + volume, ""},
+		"one with an unexported method":    {plain, strings.Replace(holder, "SkipNow()", "SkipNow(); private()", 1) + volume, ""},
+		"one with another signature":       {strings.Replace(plain, "SkipNow()", "SkipNow() bool", 1), strings.Replace(holder, "SkipNow()", "SkipNow() bool", 1) + volume, ""},
+		"one that only its own type has":   {sized, "package p\n" + outer + "\nfunc (outer) VolumeID() string { return \"\" }\n", ""},
+		"two that only each other's type has": {
+			sized, "package p\n" + outer + "\ntype sizeSkipper interface {\n\tSkipNow()\n\tSize() int\n}\n\ntype suite struct{ sizeSkipper }" + volume, "",
+		},
+		"one that lists its own type": {plain, "package p\n\ntype skipper interface {\n\t*suite\n\tSkipNow()\n}\n\ntype suite struct{ skipper }" + volume, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, err := SkipGuards().Scan(newTree(t, map[string]string{"use.go": tc.use, "types.go": tc.types}))
@@ -443,6 +479,9 @@ func TestSkipGuardsComparesTheTypesOfOtherPackages(t *testing.T) {
 		volume  = "\nfunc (Suite) VolumeID() string { return \"\" }\n"
 		wrapper = "\n\nimport \"example.com/q\"\n\ntype suite struct{ *q.Suite }\n\nfunc (suite) VolumeID() string { return \"\" }\n"
 		locked  = "package q\n\nimport \"sync\"\n\n"
+		holder  = "package q\n\ntype skipper interface{ SkipNow() }\n\ntype Suite struct{ skipper }\n"
+		sized   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n\tSize() int\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		outer   = "package r\n\ntype volumeSkipper interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\ntype Outer struct{ volumeSkipper }\n\nfunc (Outer) Size() int { return 0 }\n"
 	)
 	constraint := func(listed string) string {
 		return "package p\n\nimport (\n\t\"testing\"\n\n\t\"example.com/q\"\n)\n\nvar _ *testing.T\n\nvar _ q.Suite\n\n" +
@@ -494,6 +533,21 @@ func TestSkipGuardsComparesTheTypesOfOtherPackages(t *testing.T) {
 		"a wrapper of a wrapper with a go.mod":   {plain, map[string]string{"go.mod": "module example.com\n", "q/suite.go": suite, "r/suite.go": "package r" + wrapper}, true},
 		"one in a function of the third package": {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nfunc make() any {\n\treturn struct {\n\t\t*q.Suite\n\t\tvolume\n\t}{}\n}\n"}, true},
 
+		"an interface for a handle":                     {plain, map[string]string{"q/suite.go": holder + volume}, true},
+		"one without the method beside it":              {plain, map[string]string{"q/suite.go": holder}, false},
+		"one beside another number of results":          {plain, map[string]string{"q/suite.go": holder + "\nfunc (Suite) VolumeID() (string, error) { return \"\", nil }\n"}, false},
+		"one below a SkipNow of its own":                {plain, map[string]string{"q/suite.go": holder + volume + "\nfunc (Suite) SkipNow() {}\n"}, false},
+		"one for a lexer":                               {plain, map[string]string{"q/suite.go": strings.Replace(holder, "SkipNow()", "SkipNow(); Token() int", 1) + volume}, false},
+		"one beside an error":                           {strings.Replace(plain, "VolumeID", "Error", 1), map[string]string{"q/suite.go": strings.Replace(holder, "{ skipper }", "{ skipper; error }", 1)}, true},
+		"one for a type of a third package":             {sized, map[string]string{"q/suite.go": suite + volume, "r/outer.go": outer}, true},
+		"the same in the other order":                   {sized, map[string]string{"z/suite.go": suite + volume, "r/outer.go": outer}, true},
+		"one for a type that has one":                   {sized, map[string]string{"q/suite.go": holder + volume, "r/outer.go": outer}, true},
+		"one for a type that is missing":                {sized, map[string]string{"r/outer.go": outer}, false},
+		"one for a lexer of a third package":            {sized, map[string]string{"q/suite.go": "package q\n\ntype Suite struct{}\n\nfunc (Suite) SkipNow() {}\n" + volume, "r/outer.go": outer}, false},
+		"one for a type in a build that cannot compile": {sized, map[string]string{"q/base.go": "//go:build x\n\npackage q\n\ntype base struct{}\n", "q/suite.go": "package q\n\ntype Suite struct{ base }\n" + volume, "r/outer.go": outer}, false},
+		"an interface of the other package":             {strings.TrimSuffix("package p"+wrapper, "\n") + strings.TrimPrefix(plain, "package p"), map[string]string{"go.mod": "module example.com\n", "q/suite.go": "package q\n\ntype Suite interface{ SkipNow() }\n"}, true},
+		"an interface of the package in the other":      {plain + "\ntype Skipper interface{ SkipNow() }\n", map[string]string{"go.mod": "module example.com\n", "q/suite.go": "package q\n\nimport \"example.com/p\"\n\ntype Suite struct{ p.Skipper }\n" + volume}, true},
+
 		"an unexported method": {strings.ReplaceAll(plain, "VolumeID", "volumeID"), map[string]string{"q/suite.go": strings.ReplaceAll(suite+volume, "VolumeID", "volumeID")}, false},
 		"one from a type of the package": {
 			strings.ReplaceAll(plain, "VolumeID", "volumeID") + "\ntype Volume struct{}\n\nfunc (Volume) volumeID() string { return \"\" }\n",
@@ -501,8 +555,12 @@ func TestSkipGuardsComparesTheTypesOfOtherPackages(t *testing.T) {
 			true,
 		},
 
-		"a constraint that lists the wrapper":  {constraint("*q.Suite"), map[string]string{"q/suite.go": suite + volume}, true},
-		"a constraint that lists its struct":   {constraint("~struct{ *testing.T }"), map[string]string{"q/suite.go": suite + volume}, true},
+		"a constraint that lists the wrapper": {constraint("*q.Suite"), map[string]string{"q/suite.go": suite + volume}, true},
+		"a constraint that lists its struct":  {constraint("~struct{ *testing.T }"), map[string]string{"q/suite.go": suite + volume}, true},
+		"a constraint that lists such a struct": {
+			constraint("~struct{ Skipper }") + "\ntype Skipper interface{ SkipNow() }\n",
+			map[string]string{"q/suite.go": "package q\n\nimport \"example.com/p\"\n\ntype Suite struct{ p.Skipper }\n" + volume}, true,
+		},
 		"a constraint that lists numbers":      {constraint("~int | ~uint"), map[string]string{"q/suite.go": suite + volume}, false},
 		"a constraint that lists other things": {constraint("~struct{ value int }"), map[string]string{"q/suite.go": suite + volume}, false},
 		"a constraint without a list":          {constraint("comparable"), map[string]string{"q/suite.go": suite + volume}, true},
@@ -536,6 +594,9 @@ func TestSkipGuardsComparesTheTypeSet(t *testing.T) {
 		unread  = "package p\n\nimport (\n\t\"testing\"\n\n\t\"example.com/other\"\n)\n\nvar _ testing.TB\n\nvar _ other.T\n\n"
 		suite   = "type suite struct{ *testing.T }\n\nfunc (suite) VolumeID() string { return \"\" }\n\n"
 		generic = "type suite[V any] struct {\n\t*testing.T\n\tvalue V\n}\n\nfunc (suite[V]) VolumeID() string { return \"\" }\n\n"
+		skipper = "type skipper interface{ SkipNow() }\n\n"
+		holder  = skipper + "type holder struct{ skipper }\n\nfunc (holder) VolumeID() string { return \"\" }\n\n"
+		holders = skipper + "type holder[V any] struct {\n\tskipper\n\tvalue V\n}\n\nfunc (holder[V]) VolumeID() string { return \"\" }\n\n"
 		use     = "\n\nfunc use[H elsewhere](handle H) { handle.SkipNow() }\n"
 	)
 	constraint := func(lines ...string) string {
@@ -566,6 +627,12 @@ func TestSkipGuardsComparesTheTypeSet(t *testing.T) {
 		"a number beside a generic type": {read + generic + constraint("~int", "VolumeID() string"), ""},
 		"a pointer to any type":          {read + "func use[V any, H interface{ *V; SkipNow() }](handle H) { handle.SkipNow() }\n", unknown},
 		"a slice of any type":            {read + "func use[V any, H interface{ ~[]V; SkipNow() }](handle H) { handle.SkipNow() }\n", ""},
+		"a type that has an interface":   {read + holder + constraint("holder", "VolumeID() string"), isSkip},
+		"a pointer to such a type":       {read + holder + constraint("*holder", "VolumeID() string"), isSkip},
+		"the struct of such a type":      {read + holder + constraint("~struct{ skipper }", "VolumeID() string"), isSkip},
+		"a number beside such a type":    {read + holder + constraint("~int", "VolumeID() string"), ""},
+		"an instance of a generic one":   {read + holders + constraint("holder[string]", "VolumeID() string"), isSkip},
+		"the struct of a generic one":    {read + holders + constraint("~struct {\n\t\tskipper\n\t\tvalue string\n\t}", "VolumeID() string"), unknown},
 		"an unread type":                 {unread + constraint("*other.T"), unknown},
 		"an unread type in a union":      {unread + constraint("~int | other.T"), unknown},
 		"an unread type below":           {unread + "type base interface{ ~int | *other.T }\n\n" + constraint("base"), unknown},
