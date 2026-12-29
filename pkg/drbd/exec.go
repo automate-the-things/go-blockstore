@@ -43,6 +43,10 @@ import (
 // primary result rather than as a failure signal (findmnt reports "not found"
 // with 1, blkid with 2).
 //
+// Its Stderr MUST carry what the command wrote to standard error. blkid exits
+// with 2 for an empty device and for one it could not open, and only the text
+// tells them apart: without it, a device that holds data can be formatted.
+//
 // NOTE: this seam is duplicated. pkg/local defines an equivalent one for the
 // same reason, and neither can import the other without pkg/common growing a
 // dependency this package is not free to add.

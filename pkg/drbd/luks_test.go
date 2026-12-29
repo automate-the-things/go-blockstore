@@ -219,6 +219,23 @@ func TestPromoteRefusesToFormatOverAFilesystem(t *testing.T) {
 	assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
 }
 
+// TestPromoteFormatsNoContainerOnADeviceBlkidCouldNotOpen: that failure has the exit status of an empty device,
+// and the device may carry the container already.
+func TestPromoteFormatsNoContainerOnADeviceBlkidCouldNotOpen(t *testing.T) {
+	p, r, _ := newEncryptedProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(emptyStatus)
+	r.on(binDRBDAdm, "primary", testVolume).returns("")
+	r.on(binDRBDAdm, "secondary", testVolume).returns("")
+	r.blkidCannotOpen(devicePath(0))
+
+	assertFailedOpen(t, p.Promote(context.Background(), testVolume))
+	assertNotRun(t, r, "luks format /dev/drbd0")
+	assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+}
+
 // TestPromoteRollsBackTheRoleOnItsOwnContext: the demotion runs even when ctx is canceled as the promotion returns.
 func TestPromoteRollsBackTheRoleOnItsOwnContext(t *testing.T) {
 	p, r, _ := newEncryptedProvider(t)
