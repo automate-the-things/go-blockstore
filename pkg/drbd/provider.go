@@ -179,7 +179,8 @@ type Mounter = mount.Mounter
 //
 // A table reports a missing device with an *fs.PathError that wraps fs.ErrNotExist
 // and whose Path is the device path it was given, as os.Stat returns it. Any other
-// error means that the table could not be read.
+// error means that the table could not be read. A device without a signature is only
+// formatted when the table reports no error for it, so a table has to report a missing one.
 type MountTable = mountinfo.Table
 
 // BlockDevices is the seam through which the provider copies and zeroes block
@@ -1212,7 +1213,7 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 
 // probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all. blkid
 // exits blkidNoSig for a device it could not open as well, and says so only on standard error, so only the silent
-// exit counts as empty. A device that is not there gives the silent one too.
+// exit counts as empty. A device that is not there gives the silent one too; see confirmEmpty.
 func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, empty bool, err error) {
 	out, err := p.runner.Run(ctx, binBlkid, "-p", "-o", "export", dev)
 	if err != nil {
@@ -1231,6 +1232,23 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 	return "", false, nil
 }
 
+// confirmEmpty repeats a probe that found nothing, with the mount table asked for the device before and after it,
+// because blkid is as silent about a device that is not there. The caller acts on what the repeat found. A table
+// that cannot identify the device is an error, so nothing is formatted or passed over on silence alone.
+func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string, empty bool, err error) {
+	if _, lookupErr := p.isMounted(ctx, dev); lookupErr != nil {
+		return "", false, lookupErr
+	}
+	found, empty, err := p.probeDevice(ctx, dev)
+	if err != nil || !empty {
+		return found, false, err
+	}
+	if _, lookupErr := p.isMounted(ctx, dev); lookupErr != nil {
+		return "", false, lookupErr
+	}
+	return "", true, nil
+}
+
 // ensureFilesystem probes, formats an empty device and records the type in one critical section.
 // It returns the type to mount with, and the supported type found or just made; the second is empty
 // when the device carries something else, and the first is then only what the caller asked for.
@@ -1238,6 +1256,10 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 	// The caller holds p.mu.
 	dev := p.fsDevice(meta)
 	found, empty, err := p.probeDevice(ctx, dev)
+	// A read-only mount is refused below and writes nothing, so it does not need the mount table.
+	if err == nil && empty && !readOnly {
+		found, empty, err = p.confirmEmpty(ctx, dev)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -1653,14 +1675,11 @@ func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev 
 		return false, nil
 	}
 	found, empty, err := p.probeDevice(ctx, dev)
+	if err == nil && empty {
+		found, _, err = p.confirmEmpty(ctx, dev)
+	}
 	if err != nil {
 		return false, err
-	}
-	if empty {
-		// blkid says the same of a device that is not there, and the mount table identifies the device first.
-		if _, err := p.isMounted(ctx, dev); err != nil {
-			return false, err
-		}
 	}
 	if _, supported := supportedFilesystems[found]; !supported {
 		return false, nil

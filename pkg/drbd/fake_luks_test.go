@@ -27,6 +27,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 )
 
 // luksBinary is the name the fake records LUKS operations under, in the same recorder as commands, so order across both is assertable.
@@ -269,6 +270,50 @@ func (f *fakeRunner) blkidEmpty(dev string) {
 // blkidCannotOpen scripts the device probe as failing to open the device: the exit status of an empty one, with a reason.
 func (f *fakeRunner) blkidCannotOpen(dev string) {
 	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "blkid: error: "+dev+": Permission denied")
+}
+
+// blkidAppears scripts a device that is missing for the first probe and carries fsType from then on.
+func (f *fakeRunner) blkidAppears(dev, fsType string) {
+	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "").then(func() { f.blkidReports(dev, fsType) })
+}
+
+// unseenDevice scripts a silent blkid exit that does not show an empty device, and names the cause of the refusal.
+type unseenDevice struct {
+	script func(r *fakeRunner, dev string)
+	cause  error
+}
+
+var unseenDevices = map[string]unseenDevice{
+	"missing before the probe": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.deviceAbsent(dev).onMountTable(func() { r.devicePresent(dev) })
+		},
+		cause: os.ErrNotExist,
+	},
+	"missing after the probe": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.onMountTable(func() { r.deviceAbsent(dev) })
+		},
+		cause: os.ErrNotExist,
+	},
+	"a mount table that cannot be read": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+		},
+		cause: os.ErrPermission,
+	},
+}
+
+// assertUnseen requires the refusal of a device the mount table did not identify.
+func assertUnseen(t *testing.T, err error, dev string, cause error) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Op != opLookupMounts || failed.Device != dev || !errors.Is(err, cause) {
+		t.Errorf("err = %v, want a DeviceError for the lookup of %s with %v", err, dev, cause)
+	}
 }
 
 // assertFailedOpen requires the failed probe of the first device, with what blkid said about it.
