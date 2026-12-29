@@ -15,6 +15,7 @@ package mountinfo
 
 import (
 	"errors"
+	"io/fs"
 	"strconv"
 )
 
@@ -147,3 +148,17 @@ func (e *DeviceError) Error() string {
 }
 
 func (e *DeviceError) Unwrap() error { return e.Err }
+
+// IsMissingDevice reports whether err, from a mount-table lookup of device, says that the device is not there.
+//
+// fs.ErrNotExist alone does not say that: a mount table that is missing gives it too, and nothing was looked
+// up then. A DeviceError is only ever about the device. A table from outside this module cannot make one, so
+// an fs.PathError that names the device counts as well.
+func IsMissingDevice(err error, device string) bool {
+	var deviceErr *DeviceError
+	if errors.As(err, &deviceErr) && errors.Is(deviceErr, fs.ErrNotExist) {
+		return true
+	}
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) && pathErr.Path == device && errors.Is(pathErr, fs.ErrNotExist)
+}
