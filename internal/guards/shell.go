@@ -102,6 +102,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //   - a here-document whose operator and "$(" are on two lines of one quote.
 //   - a swallow behind a "#" that starts a word in a quote which the line opens,
 //     closed or not, when a quote is wrongly taken as open where the line starts.
+//   - in a Makefile, what .RECIPEPREFIX changes, nor that a line with a tab is no
+//     recipe when no rule is open. Such a line is read as a recipe.
 type shellReader struct {
 	rel string
 	// quote is the one that the lines so far leave open, or 0.
@@ -117,16 +119,27 @@ type shellReader struct {
 	indent, parent int
 	// isContinued: the last line ended with a backslash that joins the next to it.
 	isContinued bool
+	// makeText has the lines that the next line of a Makefile continues, outside a recipe.
+	makeText string
+	// defines is the number of defines that are open.
+	defines int
 }
 
 // isFailOpen reports whether the next line of the file swallows an exit status.
-// Shell is judged by what is left without its comment. Reading that once more with no
-// quote open could only take more away, so it is not done.
 func (r *shellReader) isFailOpen(line string) bool {
-	text, isShell := r.shellText(line)
+	if !hasExt(r.rel, ".sh", ".yml", ".yaml") {
+		return r.isFailOpenInMake(line)
+	}
+	return r.readText(r.shellText(line))
+}
+
+// readText reports whether a line swallows an exit status. Shell is judged by what is
+// left without its comment. Reading that once more with no quote open could only take
+// more away, so it is not done.
+func (r *shellReader) readText(text string, isShell bool) bool {
 	switch {
 	case !isShell:
-		r.quote, r.inWord, r.documents = 0, false, nil
+		r.closeShell()
 	case len(r.documents) > 0:
 		r.inWord = false
 		// The body has no quotes. Leading tabs are dropped for "<<-".
@@ -141,28 +154,173 @@ func (r *shellReader) isFailOpen(line string) bool {
 	return isFailOpen(text)
 }
 
+// closeShell forgets what the shell text so far leaves open.
+func (r *shellReader) closeShell() {
+	r.quote, r.inWord, r.documents = 0, false, nil
+}
+
+// These recognize the lines of a Makefile that are no rule. They match text whose
+// references are masked.
+var (
+	// makeAssignment sets a variable. A colon that no "=" follows makes a rule.
+	makeAssignment = regexp.MustCompile(`^\s*(?:(?:override|export|unexport|private)\s+)*[^\s:=#;]+\s*(?::{1,3}|[?+!])?=`)
+
+	// makeDirective is a word of Make itself. With a colon behind it, it is a target.
+	makeDirective = regexp.MustCompile(`^\s*(?:ifeq|ifneq|ifdef|ifndef|else|endif|[-s]?include|-?load|vpath|export|unexport|undefine)` +
+		`(?:\s+[^\s:]|\s*$)`)
+
+	defineStart = regexp.MustCompile(`^ *(?:(?:override|export|unexport|private)\s+)*define\s+[^\s:=+?!#]`)
+	// Inside a define only the bare word opens another one.
+	defineNested = regexp.MustCompile(`^ *define(?:\s|$)`)
+	defineEnd    = regexp.MustCompile(`^ *endef(?:[\s#]|$)`)
+)
+
+// isFailOpenInMake is isFailOpen for a Makefile. A recipe and the body of a define are
+// read as shell, and every other line by the rules of Make.
+func (r *shellReader) isFailOpenInMake(line string) bool {
+	continues := r.isContinued
+	// Of two backslashes the first one escapes the second.
+	r.isContinued = (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1
+
+	if r.defines > 0 && !continues {
+		switch {
+		case defineNested.MatchString(line):
+			r.defines++
+		case defineEnd.MatchString(line):
+			r.defines--
+		}
+		if r.defines == 0 {
+			return r.isFailOpenOutsideRecipe(line, false)
+		}
+	}
+	// A line with a tab that continues a line of Make is no recipe.
+	r.inBlock = strings.HasPrefix(line, "\t") && !continues || r.inBlock && continues
+	if !r.inBlock && r.defines == 0 {
+		return r.isFailOpenOutsideRecipe(line, continues)
+	}
+
+	if continues { // Make takes one tab of a continued line away
+		line = strings.TrimPrefix(line, "\t")
+	} else {
+		line = withoutRecipePrefixes(line)
+	}
+	if r.readText(line, true) {
+		return true
+	}
+	// The lines of a define can be one script or a recipe, where no quote goes over a
+	// line end. Which one is not known here, so both are read.
+	return r.defines > 0 && !continues && isFailOpen(line)
+}
+
+// isFailOpenOutsideRecipe reads a line by the rules of Make: a "#" starts a comment
+// wherever it stands, also between quotes. A comment that ends in a backslash goes on
+// in the next line, so the lines that are joined are read as one.
+func (r *shellReader) isFailOpenOutsideRecipe(line string, continues bool) bool {
+	r.closeShell()
+	r.inBlock = false
+	if !continues {
+		r.makeText = ""
+	}
+	start := len(r.makeText)
+	whole := r.makeText + line
+	r.makeText = ""
+	if r.isContinued {
+		r.makeText = whole[:len(whole)-1] + " "
+	}
+
+	masked := maskReferences(whole)
+	if !continues && defineStart.MatchString(masked) {
+		r.defines = 1
+	}
+	end := makeCodeEnd(masked)
+	code := whole[min(start, end):end]
+	if end == len(whole) || whole[end] == '#' {
+		return swallowsExit(code)
+	}
+	// Behind the ";" of a rule is a recipe, which the next lines can carry on.
+	r.inBlock = true
+	recipe := strings.TrimLeft(whole[end+1:], "\t @-+")
+	return r.readText(recipe, true) || swallowsExit(code)
+}
+
+// makeCodeEnd returns where the comment of a line starts, or, in a line that can be a
+// rule, the ";" before its recipe. Without either it is the length of the line. masked
+// is the line from maskReferences.
+//
+// A "\;" counts as well: Make reads such a line twice, and splits it the second time.
+func makeCodeEnd(masked string) int {
+	isRule := !makeAssignment.MatchString(masked) && !makeDirective.MatchString(masked)
+	isEscaped := false
+	for i := range len(masked) {
+		switch c := masked[i]; {
+		case c == '\\':
+			isEscaped = !isEscaped
+			continue
+		case c == '#' && !isEscaped, c == ';' && isRule:
+			return i
+		}
+		isEscaped = false
+	}
+	return len(masked)
+}
+
+// maskReferences returns a line of a Makefile, at the same length, with a plain
+// character for each one of "$x", "$(...)" and "${...}". GNU Make since 4.3 takes a "#"
+// in there as text. A reference that the line does not close goes to its end.
+func maskReferences(line string) string {
+	masked := []byte(line)
+	for i := 0; i < len(line); i++ {
+		if line[i] != '$' {
+			continue
+		}
+		end := referenceEnd(line, i)
+		for ; i < end; i++ {
+			masked[i] = 'x'
+		}
+		i-- // the loop steps over the last character
+	}
+	return string(masked)
+}
+
+// referenceEnd returns where the reference ends that starts with the "$" at start.
+func referenceEnd(line string, start int) int {
+	open := start + 1
+	if open >= len(line) {
+		return len(line)
+	}
+	var closing byte
+	switch line[open] {
+	case '(':
+		closing = ')'
+	case '{':
+		closing = '}'
+	default:
+		return open + 1
+	}
+	depth := 0
+	for i := open; i < len(line); i++ {
+		switch line[i] { // Make counts the one kind of bracket only
+		case line[open]:
+			depth++
+		case closing:
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(line)
+}
+
 // blockScalar is the end of a YAML line that opens a block scalar.
 var blockScalar = regexp.MustCompile(`\s[|>][-+1-9]{0,2}\s*$`)
 
-// shellText returns a line without the indent of its YAML block or the prefixes of
-// its recipe, and whether a quote can be open across it: in a script always, in YAML within one block
-// scalar and in a Makefile within one recipe.
+// shellText returns a line of a script or of YAML without the indent of its block, and
+// whether a quote can be open across it: in a script always, in YAML within one block
+// scalar.
 func (r *shellReader) shellText(line string) (text string, isShell bool) {
 	switch {
 	case hasExt(r.rel, ".sh"):
 		return line, true
-	case !hasExt(r.rel, ".yml", ".yaml"):
-		continues := r.isContinued
-		r.inBlock = strings.HasPrefix(line, "\t") || r.inBlock && continues
-		// Of two backslashes the first one escapes the second.
-		r.isContinued = (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1
-		switch {
-		case !continues:
-			line = withoutRecipePrefixes(line)
-		case r.inBlock: // Make takes one tab of a continued line away
-			line = strings.TrimPrefix(line, "\t")
-		}
-		return line, r.inBlock
 	case strings.TrimSpace(line) == "":
 		return "", r.inBlock
 	}
