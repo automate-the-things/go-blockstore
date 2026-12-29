@@ -1100,18 +1100,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		return &common.ArgumentError{Name: "mount target", Reason: fmt.Sprintf("mount target %q", target), Err: targetErr}
 	}
 
-	// A table without mount IDs can never identify the mount for the grow below, so refuse before the format.
-	if meta.FSGrowPending && !opts.ReadOnly && !p.mountGuard().CanReport() {
-		return &VolumeError{
-			Op:     opGrow,
-			Volume: meta.Name,
-			Reason: fmt.Sprintf("volume %q owes a filesystem grow, for which its mount could not be identified: nothing was mounted at %q, and a read-only mount still works", meta.Name, target),
-			Err:    mountguard.ErrNoMountID,
-		}
-	}
-
 	dev := p.fsDevice(&meta)
-	fsType, onDisk, err := p.ensureFilesystem(ctx, &meta, fsType, opts.ReadOnly)
+	fsType, onDisk, err := p.ensureFilesystem(ctx, &meta, fsType, target, opts.ReadOnly)
 	if err != nil {
 		return err
 	}
@@ -1255,10 +1245,25 @@ func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string,
 	return "", true, nil
 }
 
+// requireGrowIdentifiable refuses a writable mount at target whose owed grow would be done, when the mount table has
+// no mount IDs: it can never identify the mount to grow. Only for a filesystem this package grows.
+func (p *Provider) requireGrowIdentifiable(meta *resourceMeta, target string, readOnly bool) error {
+	if !meta.FSGrowPending || readOnly || p.mountGuard().CanReport() {
+		return nil
+	}
+	return &VolumeError{
+		Op:     opGrow,
+		Volume: meta.Name,
+		Reason: fmt.Sprintf("volume %q owes a filesystem grow, for which its mount could not be identified: nothing was mounted at %q, and a read-only mount still works", meta.Name, target),
+		Err:    mountguard.ErrNoMountID,
+	}
+}
+
 // ensureFilesystem probes, formats an empty device and records the type in one critical section.
 // It returns the type to mount with, and the supported type found or just made; the second is empty
 // when the device carries something else, and the first is then only what the caller asked for.
-func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsType string, readOnly bool) (mountType, onDisk string, err error) {
+// A grow that could not be done at target is refused once the type is known, and before anything is written.
+func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsType, target string, readOnly bool) (mountType, onDisk string, err error) {
 	// The caller holds p.mu.
 	dev := p.fsDevice(meta)
 	found, empty, err := p.probeDevice(ctx, dev)
@@ -1272,6 +1277,9 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 	if !empty {
 		// Reconcile the record with a supported filesystem already on the device, e.g. from an attempt that failed before recording.
 		if _, supported := supportedFilesystems[found]; supported {
+			if growErr := p.requireGrowIdentifiable(meta, target, readOnly); growErr != nil {
+				return "", "", growErr
+			}
 			// What is on the device wins over what the caller asked for and
 			// over what the record said, because it is the only one of the
 			// three that is a fact.
@@ -1291,6 +1299,9 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 			Name:   "read-only mount",
 			Reason: fmt.Sprintf("volume %q carries no filesystem and a read-only mount cannot create one: mount it read-write once first", meta.Name),
 		}
+	}
+	if growErr := p.requireGrowIdentifiable(meta, target, readOnly); growErr != nil {
+		return "", "", growErr
 	}
 	if mkfsErr := p.mkfs(ctx, fsType, dev); mkfsErr != nil {
 		return "", "", mkfsErr
