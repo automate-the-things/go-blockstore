@@ -239,7 +239,7 @@ sudo -E GO_BLOCKSTORE_LOCAL_ALLOW_DESTRUCTIVE=1 make integration-test-local
 
 - The tests carry the `local_integration` build tag. Each builds its own volume group on a loopback file and does not touch existing groups.
 - Without root or the variable the suite fails. It does not skip.
-- The host needs the LVM tools, `blkid`, `blockdev`, `dmsetup`, the ext tools, and `cat`, `df` and `truncate`. The suite attaches its loop device with ioctls and does not need `losetup`. `make integration-clean-local` does.
+- The host needs the LVM tools, `blkid`, `wipefs`, `blockdev`, `dmsetup`, the ext tools, and `cat`, `df` and `truncate`. The suite attaches its loop device with ioctls and does not need `losetup`. `make integration-clean-local` does.
 - `make ci` does not run this suite.
 - XFS is not covered by the integration suite. Only unit tests exercise the XFS paths.
 

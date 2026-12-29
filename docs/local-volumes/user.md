@@ -8,7 +8,7 @@ This guide is for whoever configures and runs a program that stores its volumes 
 ## Prerequisites
 
 - Linux 5.6 or later.
-- LVM 2.03.12 or later, and `blkid`.
+- LVM 2.03.12 or later, `blkid` and `wipefs`.
 - For ext filesystems: `mkfs.ext2`, `mkfs.ext3` or `mkfs.ext4`, whichever you use, with `e2fsck` and `resize2fs`.
 - For XFS: `mkfs.xfs` and `xfs_growfs`.
 - An LVM volume group with free space. Its name may hold only letters, digits and hyphens.

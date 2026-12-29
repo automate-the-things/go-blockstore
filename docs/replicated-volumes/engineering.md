@@ -115,9 +115,9 @@ peer authentication.
 2. The state record is written before the backing volume, and marked `incomplete`
    until the resource is up. A crash therefore leaves a record of what exists.
 3. A filesystem is created only on a Primary, at a read-write mount, and only when
-   `blkid` reports an empty device. A read-only mount never formats.
-4. An encrypted container is created only on an empty device. Any other signature
-   is refused.
+   `blkid` and `wipefs` both find nothing. A read-only mount never formats.
+4. An encrypted container is created only when `blkid` and `wipefs` both find nothing.
+   A LUKS container that is already there is opened. Any other signature is refused.
 5. `Promote` never forces.
    The only `drbdadm` command that runs with `--force` is `create-md`. It skips the overwrite
    prompt on a backing volume that the provider has just created.
