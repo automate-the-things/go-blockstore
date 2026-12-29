@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -78,6 +79,10 @@ var skipMethods = map[string]struct{}{
 // followed: naming the method is reported, whether it is called there, kept or
 // passed on. A field or a method of a type of the package that only shares the
 // name is not a skip.
+//
+// With a dot import of the testing package its Short needs no selector. In such a
+// file the plain name is reported too, when it stands for that function. A local
+// variable, a parameter or a field named Short is not one.
 func SkipGuards() Scanner {
 	return Scanner{
 		Name: "no-runtime-skip",
@@ -94,10 +99,12 @@ type skipFile struct {
 	references  []*skipReference
 }
 
-// skipReference is a selector with a watched name, called or not.
+// skipReference is a place with a watched name, called or not: a selector, or the
+// name alone in a file with a dot import of the testing package.
 type skipReference struct {
-	selector *ast.SelectorExpr
-	isCalled bool
+	expression ast.Expr
+	name       *ast.Ident // in a selector the last one
+	isCalled   bool
 	// isTesting: it is the testing package's in at least one build.
 	// isSettled: at least one build tells whose it is.
 	// isOpen: at least one build that can compile does not tell.
@@ -147,7 +154,7 @@ func scanTreeForSkips(root string) (Result, error) {
 	return result, errors.Join(failures...)
 }
 
-// parseSkipFile parses one file and collects its selectors with a watched name.
+// parseSkipFile parses one file and collects its references with a watched name.
 func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	// #nosec G304 -- rel comes from walk over the repository tree, not from a
 	// caller; the scanner's whole job is to read the repository's own files.
@@ -167,19 +174,34 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	}
 
 	file := &skipFile{rel: rel, syntax: syntax, constraints: constraints}
-	called := map[ast.Expr]bool{}
+	called, selected := map[ast.Expr]bool{}, map[*ast.Ident]bool{}
+	hasDotImport := dotImportsTesting(syntax)
 	ast.Inspect(syntax, func(node ast.Node) bool {
 		switch node := node.(type) {
 		case *ast.CallExpr: // visited before the selector it calls
 			called[ast.Unparen(node.Fun)] = true
-		case *ast.SelectorExpr:
+		case *ast.SelectorExpr: // visited before its name
+			selected[node.Sel] = true
 			if _, watched := skipMethods[node.Sel.Name]; watched {
-				file.references = append(file.references, &skipReference{selector: node, isCalled: called[node]})
+				file.references = append(file.references, &skipReference{expression: node, name: node.Sel, isCalled: called[node]})
+			}
+		case *ast.Ident: // a declaration is one too; it resolves to nothing
+			if hasDotImport && node.Name == "Short" && !selected[node] {
+				file.references = append(file.references, &skipReference{expression: node, name: node, isCalled: called[node]})
 			}
 		}
 		return true
 	})
 	return file, nil
+}
+
+// dotImportsTesting reports whether a file has the names of the testing package as
+// its own.
+func dotImportsTesting(syntax *ast.File) bool {
+	return slices.ContainsFunc(syntax.Imports, func(spec *ast.ImportSpec) bool {
+		imported, err := strconv.Unquote(spec.Path.Value)
+		return err == nil && imported == testingPath && spec.Name != nil && spec.Name.Name == "."
+	})
 }
 
 // resolvePackage marks what the builds of a package tell about its references. When
@@ -208,7 +230,7 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) error {
 		}
 		for _, file := range build {
 			for _, reference := range file.references {
-				isTesting, isSettled := isTestingReference(reference.selector, uses)
+				isTesting, isSettled := isTestingReference(reference, uses)
 				reference.isTesting = reference.isTesting || isTesting
 				reference.isSettled = reference.isSettled || isSettled
 				if !isSettled {
@@ -235,7 +257,7 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 		if !reference.isTesting && reference.isSettled && !reference.isOpen {
 			continue
 		}
-		name := types.ExprString(reference.selector)
+		name := types.ExprString(reference.expression)
 		effect := " makes this test report SUCCESS without having run. "
 		if !reference.isCalled {
 			effect = " is a skip, named here to be called later: it makes a test report SUCCESS without having run. "
@@ -248,7 +270,7 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 			message = name + ": the scanner cannot tell what the receiver is, and a testing handle would make this " +
 				"test report SUCCESS without having run. Give the value a type declared in this package, or rename " +
 				"the method (conventions/testing-guidelines.md §No Skip Guards)."
-		case reference.selector.Sel.Name == "Short":
+		case reference.name.Name == "Short":
 			if reference.isCalled {
 				name += "()"
 			}
@@ -257,23 +279,26 @@ func (f *skipFile) findings(fset *token.FileSet) []Finding {
 				"(conventions/testing-guidelines.md §No Skip Guards)."
 		}
 		findings = append(findings, Finding{
-			File: f.rel, Line: fset.Position(reference.selector.Pos()).Line, Message: message,
+			File: f.rel, Line: fset.Position(reference.expression.Pos()).Line, Message: message,
 		})
 	}
 	return findings
 }
 
-// isTestingReference reports whether a selector with a watched name belongs to the
+// isTestingReference reports whether a reference with a watched name belongs to the
 // testing package, and whether this build settles that.
-func isTestingReference(selector *ast.SelectorExpr, uses map[*ast.Ident]types.Object) (isTesting, isSettled bool) {
-	object := uses[selector.Sel]
-	receiver, isIdent := selector.X.(*ast.Ident)
+func isTestingReference(reference *skipReference, uses map[*ast.Ident]types.Object) (isTesting, isSettled bool) {
+	object := uses[reference.name]
+	selector, isSelector := reference.expression.(*ast.SelectorExpr)
 	switch {
 	case object != nil && object.Pkg() != nil && object.Pkg().Path() == testingPath:
 		return true, true
-	case selector.Sel.Name == "Short":
+	case !isSelector:
+		return false, true // something else of that name, or its declaration
+	case reference.name.Name == "Short":
 		// No testing handle has this method. Only the package has the function,
 		// and it is unresolved when the file does not import the package.
+		receiver, isIdent := selector.X.(*ast.Ident)
 		return isIdent && receiver.Name == testingPath && uses[receiver] == nil, true
 	case object == nil:
 		return false, false

@@ -297,6 +297,57 @@ func TestSkipGuardsReadsReferences(t *testing.T) {
 	}
 }
 
+// TestSkipGuardsReadsADotImport: with a dot import of testing, Short stands without the
+// name of the package. Only the function of testing counts, and nothing else of that name.
+func TestSkipGuardsReadsADotImport(t *testing.T) {
+	const (
+		dot   = "package p\n\nimport . \"testing\"\n\n"
+		plain = "package p\n\n"
+	)
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  []string
+	}{
+		"a call":                   {map[string]string{"use.go": dot + "func use(t *T) {\n\tif Short() {\n\t\treturn\n\t}\n}\n"}, []string{"use.go:6"}},
+		"a call in parentheses":    {map[string]string{"use.go": dot + "var short = (Short)()\n"}, []string{"use.go:5"}},
+		"a saved value":            {map[string]string{"use.go": dot + "func use() bool {\n\tshort := Short\n\treturn short()\n}\n"}, []string{"use.go:6"}},
+		"a value passed on":        {map[string]string{"use.go": dot + "func use() { run(Short) }\n\nfunc run(f func() bool) { f() }\n"}, []string{"use.go:5"}},
+		"a value for a helper":     {map[string]string{"use.go": "package p\n\nimport (\n\t. \"testing\"\n\n\t\"example.com/helpers\"\n)\n\nfunc use(*T) { helpers.Run(Short) }\n"}, []string{"use.go:9"}},
+		"a raw import path":        {map[string]string{"use.go": "package p\n\nimport . `testing`\n\nvar short = Short()\n"}, []string{"use.go:5"}},
+		"both imports":             {map[string]string{"use.go": "package p\n\nimport (\n\t\"testing\"\n\t. \"testing\"\n)\n\nvar a = testing.Short()\nvar b = Short()\n"}, []string{"use.go:8", "use.go:9"}},
+		"behind a build tag":       {map[string]string{"use.go": "//go:build x\n\n" + dot + "var short = Short()\n", "b.go": plain}, []string{"use.go:7"}},
+		"a variable that is Short": {map[string]string{"use.go": dot + "func use(*T) bool {\n\tShort := Short\n\treturn Short()\n}\n"}, []string{"use.go:6"}},
+
+		"a function without the import": {map[string]string{"use.go": plain + "func Short() bool { return true }\n\nvar short = Short()\n"}, nil},
+		"a function beside the import": {map[string]string{
+			"use.go": "//go:build !x\n\n" + plain + "func Short() bool { return true }\n\nvar short = Short()\n",
+			"dot.go": "//go:build x\n\n" + dot + "func use(*T) {}\n",
+		}, nil},
+		"a dot import of something else": {map[string]string{"use.go": "package p\n\nimport . \"example.com/other\"\n\nvar short = Short()\n"}, nil},
+		"a local variable":               {map[string]string{"use.go": dot + "func use(*T) bool {\n\tShort := func() bool { return true }\n\treturn Short()\n}\n"}, nil},
+		"a parameter":                    {map[string]string{"use.go": dot + "func use(_ *T, Short func() bool) bool { return Short() }\n"}, nil},
+		"a field and a method": {map[string]string{
+			"use.go": dot + "type options struct{ Short bool }\n\ntype reader struct{}\n\nfunc (reader) Short() bool { return true }\n\n" +
+				"func use(_ *T, r reader) bool {\n\to := options{Short: true}\n\treturn o.Short || r.Short()\n}\n",
+		}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := SkipGuards().Scan(newTree(t, tc.files))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v", got, tc.want)
+			}
+			for _, finding := range result.Findings {
+				if want := "gates a test on a flag"; !strings.Contains(finding.Message, want) {
+					t.Errorf("the message does not say %q: %s", want, finding.Message)
+				}
+			}
+		})
+	}
+}
+
 // TestSkipGuardsSaysWhatItCannotTell: a receiver the package does not settle is
 // not called a skip; the message says what is unknown and how to settle it.
 func TestSkipGuardsSaysWhatItCannotTell(t *testing.T) {
