@@ -4483,6 +4483,56 @@ func TestResizeOfADeviceWithSignatures(t *testing.T) {
 	}
 }
 
+// TestResizeRetriesOverAnAmbivalentDevice: the grow is owed until the conflict is gone, and no retry fails for it.
+func TestResizeRetriesOverAnAmbivalentDevice(t *testing.T) {
+	newSize := testSize * 2
+	for name, mounts := range map[string][]string{"not mounted": nil, "mounted": {testMountPoint}} {
+		for _, probe := range []string{"blkid calls it ambivalent", "blkid calls it ambivalent at the second probe"} {
+			t.Run(name+"/"+probe, func(t *testing.T) {
+				p, r := newTestProvider(t)
+				provision(t, p, r, defaultSpec())
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				r.scriptLVS(lvsJSON(lvEntry{
+					Name: testVolume, VG: testVG,
+					Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+				}))
+				r.on(binDRBDAdm, "resize", testVolume).returns("")
+				r.scriptMounts(devicePath(0), mounts...)
+
+				resize := func(wantOwed bool) {
+					t.Helper()
+					if err := p.Resize(context.Background(), testVolume, newSize); err != nil {
+						t.Fatalf("Resize: %v", err)
+					}
+					meta, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					if meta.SizeBytes != newSize || meta.FSGrowPending != wantOwed || meta.FSType != "ext4" {
+						t.Errorf("record: size %d, grow owed %v, type %q; want %d, %v, ext4",
+							meta.SizeBytes, meta.FSGrowPending, meta.FSType, newSize, wantOwed)
+					}
+				}
+				for range 2 {
+					signedDevices[probe].script(r, devicePath(0))
+					resize(true)
+				}
+				for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs, "mkfs"} {
+					r.assertNotRan(t, tool)
+				}
+
+				r.blkidReports(devicePath(0), "ext4")
+				r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+				r.on(binResize2fs, devicePath(0)).returns("")
+				resize(false)
+				r.assertRan(t, "resize2fs "+devicePath(0))
+			})
+		}
+	}
+}
+
 // TestResizeRefusesADeviceBlkidCouldNotOpen: blkid exits as for an empty device, and only its text shows the failure.
 func TestResizeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
 	p, r := newTestProvider(t)

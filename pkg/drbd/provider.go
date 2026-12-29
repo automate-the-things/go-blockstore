@@ -49,7 +49,8 @@ const (
 
 // Exit codes this package interprets rather than treats as failure.
 const (
-	blkidNoSig = 2 // blkid: no one signature it can name, or no answer; see probeDevice.
+	blkidNoSig   = 2 // blkid: no one signature it can name, or no answer; see probeDevice.
+	blkidAmbival = 8 // blkid -p: conflicting signatures, by its manual page; see probeDevice.
 
 	// e2fsck exit 1: errors found and fixed; with 0 the filesystem can be resized, 2 and above cannot.
 	e2fsckCorrected = 1
@@ -1206,13 +1207,17 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 // probeDevice reports the filesystem type blkid finds and whether blkid was silent about the device. blkid exits
 // blkidNoSig for a device it could not open as well, and says so only on standard error, so that is an error here.
 // Silence does not show an empty device: a missing one and one with conflicting signatures give it too. Only
-// confirmEmpty tells them apart.
+// confirmEmpty tells them apart. Where blkid names the conflict itself, with blkidAmbival, the error matches
+// ErrDeviceHasSignatures.
 func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, silent bool, err error) {
 	out, err := p.runner.Run(ctx, binBlkid, "-p", "-o", "export", dev)
 	if err != nil {
 		var exit *CommandError
 		if errors.As(err, &exit) && exit.ExitCode == blkidNoSig && exit.Stderr == "" {
 			return "", true, nil
+		}
+		if exit != nil && exit.ExitCode == blkidAmbival {
+			err = errors.Join(ErrDeviceHasSignatures, err)
 		}
 		return "", false, &DeviceError{Op: opProbe, Device: dev, Err: err}
 	}
@@ -1718,11 +1723,11 @@ func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev 
 	found, silent, err := p.probeDevice(ctx, dev)
 	if err == nil && silent {
 		found, _, err = p.confirmEmpty(ctx, dev)
-		// Nothing is formatted here, and a volume is often mounted while it grows: its type is just not known.
-		// Neither is that of a device with conflicting signatures, so its grow stays owed as well.
-		if errors.Is(err, ErrDeviceMounted) || errors.Is(err, ErrDeviceHasSignatures) {
-			return false, nil
-		}
+	}
+	// Nothing is formatted here, and a volume is often mounted while it grows: its type is just not known.
+	// Neither is that of a device with conflicting signatures, which either probe can report: its grow stays owed.
+	if errors.Is(err, ErrDeviceMounted) || errors.Is(err, ErrDeviceHasSignatures) {
+		return false, nil
 	}
 	if err != nil {
 		return false, err
