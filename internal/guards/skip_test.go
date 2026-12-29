@@ -410,8 +410,9 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 		"a named one with its own SkipNow":    {plain, volumes + "type suite struct {\n\t*testing.T\n\tvolume\n}\n\nfunc (suite) SkipNow() {}\n", ""},
 		"the same with parentheses around it": {plain, volumes + "type suite (struct {\n\t*testing.T\n\tvolume\n})\n\nfunc (suite) SkipNow() {}\n", ""},
 
-		// The limits that the comment of SkipGuards states.
-		"a type of another package":  {plain, unread + "type suite struct{ *other.Suite }" + volume, ""},
+		"a type of another package": {plain, unread + "type suite struct{ *other.Suite }" + volume, unknown},
+
+		// The limit that the comment of SkipGuards states.
 		"an own interface inside it": {plain, read + "type base interface{ SkipNow() }\n\nvar _ base = (*testing.T)(nil)\n\ntype suite struct{ base }" + volume, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -427,6 +428,99 @@ func TestSkipGuardsComparesTheTypesOfThePackage(t *testing.T) {
 			}
 			if len(result.Findings) != 1 || result.Findings[0].File != "use.go" || !strings.Contains(result.Findings[0].Message, tc.message) {
 				t.Errorf("findings = %v, want one in use.go that says %q", result.Findings, tc.message)
+			}
+		})
+	}
+}
+
+// TestSkipGuardsComparesTheTypesOfOtherPackages: a package can wrap a testing handle, and
+// another one can call the skip through an interface that only the wrapper satisfies.
+func TestSkipGuardsComparesTheTypesOfOtherPackages(t *testing.T) {
+	const (
+		plain   = "package p\n\ntype elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use(handle elsewhere) { handle.SkipNow() }\n"
+		read    = "package q\n\nimport \"testing\"\n\n"
+		suite   = read + "type Suite struct{ *testing.T }\n"
+		volume  = "\nfunc (Suite) VolumeID() string { return \"\" }\n"
+		wrapper = "\n\nimport \"example.com/q\"\n\ntype suite struct{ *q.Suite }\n\nfunc (suite) VolumeID() string { return \"\" }\n"
+		locked  = "package q\n\nimport \"sync\"\n\n"
+	)
+	constraint := func(listed string) string {
+		return "package p\n\nimport (\n\t\"testing\"\n\n\t\"example.com/q\"\n)\n\nvar _ *testing.T\n\nvar _ q.Suite\n\n" +
+			"type elsewhere interface {\n\t" + listed + "\n\tSkipNow()\n\tVolumeID() string\n}\n\nfunc use[H elsewhere](handle H) { handle.SkipNow() }\n"
+	}
+	for name, tc := range map[string]struct {
+		use       string
+		others    map[string]string
+		isUnknown bool
+	}{
+		"a wrapper":                       {plain, map[string]string{"q/suite.go": suite + volume}, true},
+		"one that is read first":          {plain, map[string]string{"a/suite.go": suite + volume}, true},
+		"one in a test file":              {plain, map[string]string{"q/suite_test.go": suite + volume}, true},
+		"one in an external test":         {plain, map[string]string{"p/suite_test.go": strings.Replace(suite+volume, "package q", "package p_test", 1)}, true},
+		"one behind a build tag":          {plain, map[string]string{"q/doc.go": "package q\n", "q/suite.go": "//go:build x\n\n" + suite + volume}, true},
+		"one in a function":               {plain, map[string]string{"q/suite.go": read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nfunc make() any {\n\ttype suite struct {\n\t\t*testing.T\n\t\tvolume\n\t}\n\treturn suite{}\n}\n"}, true},
+		"one without a name":              {plain, map[string]string{"q/suite.go": read + "type volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nvar Suite = struct {\n\t*testing.T\n\tvolume\n}{}\n"}, true},
+		"a type made of testing.T":        {plain, map[string]string{"q/suite.go": read + "type Suite testing.T\n\nfunc (*Suite) VolumeID() string { return \"\" }\n"}, true},
+		"a generic wrapper":               {plain, map[string]string{"q/suite.go": read + "type Suite[V any] struct {\n\t*testing.T\n\tvalue V\n}\n\nfunc (Suite[V]) VolumeID() (id V) { return id }\n"}, true},
+		"a method that is missing":        {plain, map[string]string{"q/suite.go": suite}, false},
+		"another number of results":       {plain, map[string]string{"q/suite.go": suite + "\nfunc (Suite) VolumeID() (string, error) { return \"\", nil }\n"}, false},
+		"another number of parameters":    {plain, map[string]string{"q/suite.go": suite + "\nfunc (Suite) VolumeID(int) string { return \"\" }\n"}, false},
+		"a field that is no method":       {plain, map[string]string{"q/suite.go": read + "type Suite struct {\n\t*testing.T\n\tVolumeID func() string\n}\n"}, false},
+		"a SkipNow of its own":            {plain, map[string]string{"q/suite.go": suite + volume + "\nfunc (Suite) SkipNow() {}\n"}, false},
+		"a lexer":                         {plain, map[string]string{"q/suite.go": "package q\n\ntype Suite struct{}\n\nfunc (Suite) SkipNow() {}\n" + volume}, false},
+		"a type without a skip":           {plain, map[string]string{"q/suite.go": "package q\n\ntype base struct{}\n\ntype Suite struct{ base }\n" + volume}, false},
+		"a testing method of other types": {strings.ReplaceAll(plain, "VolumeID() string", "Name() []byte"), map[string]string{"q/suite.go": suite + volume}, false},
+
+		"a wrapper of a wrapper":              {"package p" + wrapper + "\n" + strings.TrimPrefix(plain, "package p\n"), map[string]string{"q/suite.go": suite}, true},
+		"one in a third package":              {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r" + wrapper}, true},
+		"one that is made of the type":        {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite q.Suite\n\nfunc (suite) VolumeID() string { return \"\" }\n"}, true},
+		"one of an interface":                 {plain, map[string]string{"q/suite.go": read + "type Suite interface{ testing.TB }\n", "r/suite.go": "package r" + strings.Replace(wrapper, "*q", "q", 1)}, true},
+		"one with a SkipNow of its own":       {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r" + wrapper + "\nfunc (suite) SkipNow() {}\n"}, false},
+		"one with another number of results":  {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r" + strings.Replace(wrapper, "string { return \"\" }", "(string, error) { return \"\", nil }", 1)}, false},
+		"one in a build that cannot compile":  {plain, map[string]string{"q/base.go": "//go:build x\n\npackage q\n\ntype base struct{}\n", "q/suite.go": "package q\n\ntype Suite struct{ base }\n" + volume}, false},
+		"a type with a lock":                  {plain, map[string]string{"q/suite.go": locked + "type Suite struct{ sync.Mutex }\n" + volume}, false},
+		"a type with an interface for a lock": {plain, map[string]string{"q/suite.go": locked + "type lock interface{ sync.Locker }\n\ntype Suite struct{ lock }\n" + volume}, false},
+		"a type made of a lock":               {plain, map[string]string{"q/suite.go": locked + "type lock sync.Mutex\n\ntype Suite struct{ *lock }\n" + volume}, false},
+		"a wrapper with a lock":               {plain, map[string]string{"q/suite.go": strings.Replace(locked, "\"sync\"", "(\n\t\"sync\"\n\n\t\"example.com/other\"\n)", 1) + "type Suite struct {\n\tsync.Mutex\n\t*other.Suite\n}\n" + volume}, true},
+
+		"a type that adds nothing":               {plain, map[string]string{"go.mod": "module example.com\n", "q/suite.go": suite, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite struct{ *q.Suite }\n"}, false},
+		"one made of a type that adds nothing":   {plain, map[string]string{"go.mod": "module example.com\n", "q/suite.go": suite, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite q.Suite\n"}, false},
+		"one made of a dot import":               {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r\n\nimport . \"example.com/q\"\n\ntype suite Suite\n\nfunc (suite) VolumeID() string { return \"\" }\n"}, true},
+		"one that embeds a wrapper":              {plain, map[string]string{"go.mod": "module example.com\n", "q/suite.go": suite + volume, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite struct{ *q.Suite }\n"}, true},
+		"one of another module":                  {plain, map[string]string{"go.mod": "module example.com/tree\n", "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite struct{ *q.Suite }\n"}, true},
+		"one of a package that is missing":       {plain, map[string]string{"go.mod": "module example.com\n", "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite struct{ *q.Suite }\n"}, true},
+		"one of two packages":                    {plain, map[string]string{"go.mod": "module example.com\n", "q/suite.go": suite + "\ntype Volume struct{}\n\nfunc (Volume) VolumeID() string { return \"\" }\n", "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite struct {\n\t*q.Suite\n\tq.Volume\n}\n"}, true},
+		"an alias of a type of the tree":         {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype suite = q.Suite\n"}, false},
+		"a wrapper of a wrapper with a go.mod":   {plain, map[string]string{"go.mod": "module example.com\n", "q/suite.go": suite, "r/suite.go": "package r" + wrapper}, true},
+		"one in a function of the third package": {plain, map[string]string{"q/suite.go": suite, "r/suite.go": "package r\n\nimport \"example.com/q\"\n\ntype volume struct{}\n\nfunc (volume) VolumeID() string { return \"\" }\n\nfunc make() any {\n\treturn struct {\n\t\t*q.Suite\n\t\tvolume\n\t}{}\n}\n"}, true},
+
+		"an unexported method": {strings.ReplaceAll(plain, "VolumeID", "volumeID"), map[string]string{"q/suite.go": strings.ReplaceAll(suite+volume, "VolumeID", "volumeID")}, false},
+		"one from a type of the package": {
+			strings.ReplaceAll(plain, "VolumeID", "volumeID") + "\ntype Volume struct{}\n\nfunc (Volume) volumeID() string { return \"\" }\n",
+			map[string]string{"q/suite.go": "package q\n\nimport (\n\t\"testing\"\n\n\t\"example.com/p\"\n)\n\ntype Suite struct {\n\t*testing.T\n\tp.Volume\n}\n"},
+			true,
+		},
+
+		"a constraint that lists the wrapper":  {constraint("*q.Suite"), map[string]string{"q/suite.go": suite + volume}, true},
+		"a constraint that lists its struct":   {constraint("~struct{ *testing.T }"), map[string]string{"q/suite.go": suite + volume}, true},
+		"a constraint that lists numbers":      {constraint("~int | ~uint"), map[string]string{"q/suite.go": suite + volume}, false},
+		"a constraint that lists other things": {constraint("~struct{ value int }"), map[string]string{"q/suite.go": suite + volume}, false},
+		"a constraint without a list":          {constraint("comparable"), map[string]string{"q/suite.go": suite + volume}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.others["p/use.go"] = tc.use
+			result, err := SkipGuards().Scan(newTree(t, tc.others))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if !tc.isUnknown {
+				if len(result.Findings) > 0 {
+					t.Errorf("findings = %v, want none", result.Findings)
+				}
+				return
+			}
+			if len(result.Findings) != 1 || result.Findings[0].File != "p/use.go" || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+				t.Errorf("findings = %v, want one in p/use.go that cannot tell", result.Findings)
 			}
 		})
 	}
@@ -653,7 +747,7 @@ func TestSkipGuardsNamesTheSkipBeforeTheOpenQuestion(t *testing.T) {
 
 // TestResolveUsesWithoutFiles: a build can be empty, and that is not a failure.
 func TestResolveUsesWithoutFiles(t *testing.T) {
-	info, _, _, err := resolveUses(token.NewFileSet(), nil)
+	info, _, _, err := resolveUses(token.NewFileSet(), nil, true)
 	if err != nil {
 		t.Fatalf("resolveUses: %v", err)
 	}
