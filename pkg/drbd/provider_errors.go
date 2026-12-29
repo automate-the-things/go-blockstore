@@ -98,8 +98,9 @@ func opMakeFilesystem(fsType string) string {
 var ErrDeviceMounted = errors.New("the device is mounted, so it is not empty")
 
 // ErrDeviceHasSignatures is returned where a device would be formatted that blkid names nothing on and wipefs
-// lists signatures on, such as those of two filesystems: it can hold data, so whoever knows which has to decide.
-var ErrDeviceHasSignatures = errors.New("wipefs lists signatures on the device, so it is not empty")
+// lists signatures on, or that blkid itself reports conflicting signatures on, such as those of two filesystems:
+// it can hold data, so whoever knows which has to decide.
+var ErrDeviceHasSignatures = errors.New("the device carries signatures, so it is not empty")
 
 // VolumeError reports an operation that was refused, or a step that failed, on
 // one volume.
