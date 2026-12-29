@@ -297,3 +297,63 @@ func TestSettledFSType(t *testing.T) {
 		})
 	}
 }
+
+const snapDevice = "/dev/vg0/data" + snapSeparator + "nightly"
+
+// restoreSpec asks for a restore of the snapshot in snapshotFixtures.
+var restoreSpec = common.VolumeSpec{
+	Name: "restored", SizeBytes: gib, SourceSnapshotID: common.SnapshotID("data" + snapSeparator + "nightly"),
+}
+
+// TestRestoreOfAnEncryptedSnapshotWhoseFirstProbeWasSilent: taken for plaintext, the image would be copied with no
+// key check and the restored volume would carry no tag.
+func TestRestoreOfAnEncryptedSnapshotWhoseFirstProbeWasSilent(t *testing.T) {
+	for name, configure := range map[string]func(*Options){"plain provider": withKey, "encrypting provider": encrypted} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().withLVs(snapshotFixtures()...).
+				withBlkid(map[string]string{snapDevice: fsTypeLUKS}).
+				silenceProbes(snapDevice, 1)
+			p := newTestProvider(t, runner, configure)
+
+			if _, err := p.Provision(context.Background(), restoreSpec); err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			assertLine(t, runner, "luks test-key "+snapDevice)
+			assertCopied(t, runner, snapDevice, "/dev/vg0/restored")
+			assertLine(t, runner, "lvchange --addtag blockstore.luks-header=16777216 vg0/restored")
+		})
+	}
+}
+
+func TestRestoreRefusesASnapshotWhoseDeviceIsMissing(t *testing.T) {
+	runner := newFakeRunner().withLVs(snapshotFixtures()...).
+		failMountTable(&mountinfo.DeviceError{Path: snapDevice, Err: os.ErrNotExist})
+	p := newTestProvider(t, runner, withKey)
+
+	_, err := p.Provision(context.Background(), restoreSpec)
+	var failed *LVMError
+	if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != snapDevice || !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Provision = %v, want an LVMError for %s with fs.ErrNotExist", err, snapDevice)
+	}
+	runner.mustNotRun(t, "lvcreate")
+	assertNothingCopied(t, runner)
+	// The origin was inactive before the look and is again.
+	assertLine(t, runner, "lvchange --activate n --yes vg0/data")
+}
+
+// TestRestoreOfAPlainSnapshotCarriesNoTag: a snapshot with a filesystem and one that is empty are both plaintext.
+func TestRestoreOfAPlainSnapshotCarriesNoTag(t *testing.T) {
+	for name, types := range map[string]map[string]string{"ext4": {snapDevice: "ext4"}, "empty": nil} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().withLVs(snapshotFixtures()...).withBlkid(types)
+			p := newTestProvider(t, runner, withKey)
+
+			if _, err := p.Provision(context.Background(), restoreSpec); err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			assertCopied(t, runner, snapDevice, "/dev/vg0/restored")
+			assertNoLine(t, runner, "luks test-key "+snapDevice)
+			assertNoLine(t, runner, "lvchange --addtag blockstore.luks-header=16777216 vg0/restored")
+		})
+	}
+}
