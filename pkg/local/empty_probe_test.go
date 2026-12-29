@@ -1,0 +1,299 @@
+// Copyright (c) 2025 Jeremy Hahn
+// Copyright (c) 2025 Automate The Things, LLC
+//
+// This file is part of go-blockstore.
+//
+// go-blockstore is dual-licensed:
+//
+// 1. GNU Affero General Public License v3.0 (AGPL-3.0)
+//    See LICENSE file or visit https://www.gnu.org/licenses/agpl-3.0.html
+//
+// 2. Commercial License
+//    Contact licensing@automatethethings.com for commercial licensing options.
+
+package local
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
+	"github.com/jeremyhahn/go-blockstore/pkg/common"
+)
+
+const (
+	dataDevice  = "/dev/vg0/data"
+	dataMapping = "/dev/mapper/bs-vg0_data"
+)
+
+// silenceProbes makes the nth blkid calls for device (1-based) answer as for a node that is not there yet.
+func (f *fakeRunner) silenceProbes(device string, nth ...int) *fakeRunner {
+	f.mu.Lock()
+	answer := f.handlers["blkid"]
+	f.mu.Unlock()
+
+	var probes int
+	return f.on("blkid", func(args []string, stdin []byte) ([]byte, error) {
+		if args[len(args)-1] == device {
+			f.mu.Lock()
+			probes++
+			silent := slices.Contains(nth, probes)
+			f.mu.Unlock()
+			if silent {
+				return nil, &ExitError{Name: "blkid", Args: args, Code: blkidNoSignature}
+			}
+		}
+		return answer(args, stdin)
+	})
+}
+
+// probesOf counts the blkid calls for device.
+func (f *fakeRunner) probesOf(device string) int {
+	var n int
+	for _, line := range f.lines() {
+		if line == "blkid -o export "+device {
+			n++
+		}
+	}
+	return n
+}
+
+// luksVolume is a tagged LUKS volume with ext4 inside, whose nth probes are silent.
+func luksVolume(active bool, nth ...int) *fakeRunner {
+	return newFakeRunner().
+		withLVs(lvFixture{
+			Name: "data", SizeBytes: gib + luksHeaderBytes, Active: active,
+			Tags: []string{encryptedTagFor(luksHeaderBytes)},
+		}).
+		withBlkid(map[string]string{dataDevice: fsTypeLUKS, dataMapping: "ext4"}).
+		silenceProbes(dataDevice, nth...)
+}
+
+// assertTagKept fails when the header tag was written or removed.
+func assertTagKept(t *testing.T, runner *fakeRunner) {
+	t.Helper()
+	for _, line := range runner.lines() {
+		if strings.Contains(line, "--deltag blockstore.luks-header") || strings.Contains(line, "--addtag blockstore.luks-header") {
+			t.Errorf("the header tag of a valid container was changed: %q", line)
+		}
+	}
+}
+
+func TestAttachUnlocksAContainerWhoseFirstProbeWasSilent(t *testing.T) {
+	runner := luksVolume(false, 1)
+	p := newTestProvider(t, runner, withKey)
+
+	info, err := p.Attach(context.Background(), "data", "node-a")
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if info.DevicePath != dataMapping {
+		t.Errorf("DevicePath = %q, want the mapping %q", info.DevicePath, dataMapping)
+	}
+	assertLine(t, runner, "luks open "+dataDevice+" bs-vg0_data")
+	assertTagKept(t, runner)
+}
+
+func TestDetachLocksAContainerWhoseFirstProbeWasSilent(t *testing.T) {
+	runner := luksVolume(true, 1).withOpenMappings("bs-vg0_data")
+	p := newTestProvider(t, runner, withKey)
+
+	if err := p.Detach(context.Background(), "data", "node-a"); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	assertLine(t, runner, "luks close bs-vg0_data")
+	assertTagKept(t, runner)
+}
+
+// TestResizeGrowsAContainerThroughASilentProbe: Resize probes the volume to size it, again to open it, and then
+// the mapping.
+func TestResizeGrowsAContainerThroughASilentProbe(t *testing.T) {
+	for name, runner := range map[string]*fakeRunner{
+		"sizing":     luksVolume(false, 1),
+		"opening":    luksVolume(false, 2),
+		"filesystem": luksVolume(false).silenceProbes(dataMapping, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProvider(t, runner, withKey)
+
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			assertLine(t, runner, "lvextend --size 2164260864b vg0/data")
+			assertLine(t, runner, "resize2fs "+dataMapping)
+			assertTagKept(t, runner)
+		})
+	}
+}
+
+// TestResizeRefusesAnUnlockedContainerThroughASilentProbe: taken for a raw volume, it would grow under its mapping.
+func TestResizeRefusesAnUnlockedContainerThroughASilentProbe(t *testing.T) {
+	runner := luksVolume(true, 2).withOpenMappings("bs-vg0_data")
+	p := newTestProvider(t, runner, withKey)
+
+	if err := p.Resize(context.Background(), "data", 2*gib); !errors.Is(err, ErrResizeWhileAttached) {
+		t.Errorf("Resize = %v, want ErrResizeWhileAttached", err)
+	}
+	runner.mustNotRun(t, "lvextend")
+}
+
+func TestMountUsesTheMappingAfterASilentProbe(t *testing.T) {
+	runner := luksVolume(true, 1).withOpenMappings("bs-vg0_data")
+	p := newTestProvider(t, runner, withKey)
+
+	if err := p.Mount(context.Background(), "data", "/mnt/data", common.MountOptions{FSType: "ext4"}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	if calls := runner.mountCalls(); len(calls) != 1 || calls[0].Source != dataMapping {
+		t.Errorf("mounts = %+v, want one of %s", calls, dataMapping)
+	}
+}
+
+func TestUnmountFindsTheMappingAfterASilentProbe(t *testing.T) {
+	runner := luksVolume(true, 1).withOpenMappings("bs-vg0_data").
+		withMounts(map[string][]string{dataMapping: {"/mnt/data"}})
+	p := newTestProvider(t, runner, withKey)
+
+	if err := p.Unmount(context.Background(), "data", "/mnt/data"); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if got := runner.unmountCalls(); !slices.Equal(got, []string{"/mnt/data"}) {
+		t.Errorf("unmounted %v, want /mnt/data", got)
+	}
+}
+
+// TestDeleteTearsDownAContainerThroughASilentProbe: Delete probes once for the mounts and once for the mapping.
+func TestDeleteTearsDownAContainerThroughASilentProbe(t *testing.T) {
+	for name, nth := range map[string]int{"mounts": 1, "mapping": 2} {
+		t.Run(name, func(t *testing.T) {
+			runner := luksVolume(true, nth).withOpenMappings("bs-vg0_data").
+				withMounts(map[string][]string{dataMapping: {"/mnt/data"}})
+			p := newTestProvider(t, runner, withKey)
+
+			if err := p.Delete(context.Background(), "data"); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			if got := runner.unmountCalls(); !slices.Equal(got, []string{"/mnt/data"}) {
+				t.Errorf("unmounted %v, want /mnt/data", got)
+			}
+			assertLine(t, runner, "luks close bs-vg0_data")
+		})
+	}
+}
+
+// TestStatusSizesAContainerWhoseFirstProbeWasSilent: without a tag nothing else tells it from a raw volume.
+func TestStatusSizesAContainerWhoseFirstProbeWasSilent(t *testing.T) {
+	runner := luksVolume(true, 1).
+		withLVs(lvFixture{Name: "data", SizeBytes: gib + luksHeaderBytes, Active: true})
+	p := newTestProvider(t, runner)
+
+	status, err := p.Status(context.Background(), "data")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.State != common.VolumeStateAvailable || status.SizeBytes != gib {
+		t.Errorf("Status = %s with %d bytes, want %s with %d", status.State, status.SizeBytes, common.VolumeStateAvailable, gib)
+	}
+}
+
+// TestStatusOfAVolumeDeletedUnderneathIsNotFound: its node goes with it, and the volume is what was asked about.
+func TestStatusOfAVolumeDeletedUnderneathIsNotFound(t *testing.T) {
+	for name, tags := range map[string][]string{"tagged": {encryptedTagFor(luksHeaderBytes)}, "untagged": nil} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVsThen([]lvFixture{{Name: "data", SizeBytes: gib, Active: true, Tags: tags}}, nil).
+				failMountTable(&mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist})
+			p := newTestProvider(t, runner)
+
+			if _, err := p.Status(context.Background(), "data"); !errors.Is(err, common.ErrNotFound) {
+				t.Errorf("Status = %v, want ErrNotFound", err)
+			}
+		})
+	}
+}
+
+// TestAnEmptyDeviceStaysARawVolume: a device that is there and silent twice is raw, and a tag on it is wrong.
+func TestAnEmptyDeviceStaysARawVolume(t *testing.T) {
+	ctx := context.Background()
+	for method, call := range map[string]func(*Provider) error{
+		"Attach": func(p *Provider) error {
+			info, err := p.Attach(ctx, "data", "node-a")
+			if err == nil && info.DevicePath != dataDevice {
+				t.Errorf("DevicePath = %q, want %q", info.DevicePath, dataDevice)
+			}
+			return err
+		},
+		"Detach": func(p *Provider) error { return p.Detach(ctx, "data", "node-a") },
+		"Resize": func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+	} {
+		t.Run(method, func(t *testing.T) {
+			runner := newFakeRunner().withLVs(lvFixture{
+				Name: "data", SizeBytes: gib, Active: true,
+				Tags: []string{encryptedTagFor(luksHeaderBytes)},
+			})
+			if err := call(newTestProvider(t, runner, withKey)); err != nil {
+				t.Fatalf("%s: %v", method, err)
+			}
+			if n := runner.probesOf(dataDevice); n < 2 {
+				t.Errorf("%s acted on an empty answer after %d probe, want a second one", method, n)
+			}
+			assertLine(t, runner, "lvchange --deltag blockstore.luks-header=16777216 vg0/data")
+			assertNoLine(t, runner, "luks open "+dataDevice+" bs-vg0_data")
+		})
+	}
+}
+
+// TestAMissingDeviceIsNoRawVolume: with no tag to protect, the answer is still about nothing.
+func TestAMissingDeviceIsNoRawVolume(t *testing.T) {
+	ctx := context.Background()
+	for method, call := range map[string]func(*Provider) error{
+		"Attach": func(p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err },
+		"Detach": func(p *Provider) error { return p.Detach(ctx, "data", "node-a") },
+		"Resize": func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+	} {
+		t.Run(method, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				failMountTable(&mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist})
+
+			err := call(newTestProvider(t, runner, withKey))
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != dataDevice || !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s = %v, want an LVMError for %s with fs.ErrNotExist", method, err, dataDevice)
+			}
+			runner.mustNotRun(t, "lvextend")
+		})
+	}
+}
+
+// TestSettledFSType: only an empty answer costs a second probe, and it needs the device before and after that.
+func TestSettledFSType(t *testing.T) {
+	missing := &mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist}
+	for name, tc := range map[string]struct {
+		runner *fakeRunner
+		want   string
+		probes int
+		err    error
+	}{
+		"found at once":           {runner: luksVolume(true), want: fsTypeLUKS, probes: 1},
+		"found by the second":     {runner: luksVolume(true, 1), want: fsTypeLUKS, probes: 2},
+		"empty":                   {runner: newFakeRunner(), probes: 2},
+		"missing":                 {runner: newFakeRunner().failMountTable(missing), probes: 1, err: fs.ErrNotExist},
+		"gone at the second look": {runner: newFakeRunner().failMountTableAfter(1, missing), probes: 2, err: fs.ErrNotExist},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := newTestProvider(t, tc.runner).settledFSType(context.Background(), dataDevice)
+			if got != tc.want || !errors.Is(err, tc.err) {
+				t.Errorf("settledFSType = %q, %v, want %q, %v", got, err, tc.want, tc.err)
+			}
+			if n := tc.runner.probesOf(dataDevice); n != tc.probes {
+				t.Errorf("%d probes, want %d", n, tc.probes)
+			}
+		})
+	}
+}
