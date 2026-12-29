@@ -100,6 +100,20 @@ func withinPath(resolved, dir string) bool {
 	return strings.HasPrefix(resolved, dir+string(filepath.Separator))
 }
 
+// requireRemovableMount refuses a key file with a mount table that can never give the ID needed to remove a refused mount.
+func (p *Provider) requireRemovableMount() error {
+	if p.keyFile == "" || p.mountGuard().CanReport() {
+		return nil
+	}
+	return &KeyPathError{
+		Path: p.keyFile,
+		Reason: "the configured MountTable does not implement MountPropagationReader, so a mount refused because of " +
+			SettingLUKSKeyFile + " " + strconv.Quote(p.keyFile) + " could not be removed",
+		Kind: ErrKeyFileUnresolvable,
+		Err:  mountguard.ErrNoMountID,
+	}
+}
+
 // checkKeyFileOutside refuses a key file inside the resolved target; before a mount it can refuse but not approve.
 func (p *Provider) checkKeyFileOutside(target, why string) error {
 	if p.keyFile == "" {
