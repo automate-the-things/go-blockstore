@@ -1378,16 +1378,19 @@ func (p *Provider) growPath(ctx context.Context, meta *resourceMeta, dev, at str
 // made on both nodes, and DRBD holds the device at the smaller of the two sizes
 // until it has been.
 //
-// The filesystem is grown too. ext4 grows mounted or not — unmounted it is
-// checked first, which is what resize2fs demands — and XFS only while mounted,
-// having no offline form. Where the filesystem cannot be grown as things stand
-// (an unmounted XFS volume, or any filesystem on a Secondary, whose device DRBD
-// will not open) the device still grows and the call still succeeds, the record
-// notes the grow it owes (FSGrowPending), and the next Mount from a Primary
-// pays it online; repeating the same request from the Primary finishes the job
-// as well. See growFilesystem. A volume that is mounted, but covered by another
-// mount at every path, is refused after the device half: a grow at such a path
-// would reach the filesystem on top. The repeat converges once a path is clear.
+// The filesystem is grown too. The type found on the device picks the tool, and
+// the record follows it. ext4 grows mounted or not — unmounted it is checked
+// first, which is what resize2fs demands — and XFS only while mounted, having no
+// offline form. Where the filesystem cannot be grown as things stand (an
+// unmounted XFS volume, or any filesystem on a Secondary, whose device DRBD will
+// not open) the device still grows and the call still succeeds, the record notes
+// the grow it owes (FSGrowPending), and the next Mount from a Primary pays it
+// online; repeating the same request from the Primary finishes the job as well.
+// The grow is owed in the same way when the device carries neither ext4 nor XFS,
+// until it does. See growFilesystem. An ext4 or XFS volume that is mounted, but
+// covered by another mount at every path, is refused after the device half: a
+// grow at such a path would reach the filesystem on top. The repeat converges
+// once a path is clear.
 //
 // AN ENCRYPTED VOLUME follows the same rule with one more state in it. Its
 // filesystem lives on a dm-crypt mapping that Promote sized when it opened the
@@ -1518,12 +1521,15 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	return nil
 }
 
-// growFilesystem grows the filesystem after the device grew and reports whether it did; false with nil means deferred (Secondary, unmounted XFS, closed container), and a stale mapping is ErrMappingStale.
+// growFilesystem grows the filesystem after the device grew and reports whether it did; false with nil means deferred
+// (Secondary, unmounted XFS, closed container, nothing on the device this package manages), and a stale mapping is
+// ErrMappingStale. It goes by the type on the device and leaves that in meta.
 func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool, error) {
 	return p.growFilesystemAt(ctx, meta, "", mountguard.UnknownID)
 }
 
-// growFilesystemAt is growFilesystem for a volume mounted at target; with an empty target it finds a path itself.
+// growFilesystemAt is growFilesystem for a volume mounted at target, whose type the caller has established;
+// with an empty target it finds the type and a path itself.
 // With the ID of the mount the caller made there, the grow counts only on that mount; UnknownID means it made none.
 func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, target string, made uint32) (bool, error) {
 	if p.cfg.Encrypted {
@@ -1547,6 +1553,12 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 	}
 
 	dev := p.fsDevice(meta)
+	if target == "" {
+		// Before growPath: a mount over a filesystem that is not grown anyway is no error.
+		if managed, err := p.establishFSType(ctx, meta, dev); err != nil || !managed {
+			return false, err
+		}
+	}
 	path, err := p.growPath(ctx, meta, dev, target)
 	if err != nil {
 		return false, err
@@ -1556,15 +1568,6 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 	switch meta.FSType {
 	case "ext4":
 		if !mounted {
-			// Mounted implies Primary — DRBD will not open a Secondary's
-			// device at all — so the role only has to be established here.
-			role, up, roleErr := p.localRole(ctx, meta.Name)
-			if roleErr != nil {
-				return false, roleErr
-			}
-			if !up || role != common.ReplRolePrimary {
-				return false, nil
-			}
 			if err := p.checkExtFilesystem(ctx, dev); err != nil {
 				return false, err
 			}
@@ -1607,7 +1610,7 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 			}
 		}
 	default:
-		// Unreachable: FSType passed validateFSType at provision time, and the
+		// Unreachable: FSType was checked against the allowlist, and the
 		// allowlist is these two. A third filesystem added there without a
 		// grow here would otherwise silently leave the filesystem short.
 		return false, &VolumeError{
@@ -1617,6 +1620,28 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 			Kind:   common.ErrUnsupported,
 		}
 	}
+	return true, nil
+}
+
+// establishFSType puts the type found on dev into meta and reports whether this package grows it. The recorded
+// type is no evidence: Mount leaves it as it is over a filesystem this package does not manage.
+func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev string) (bool, error) {
+	// DRBD will not open a Secondary's device at all, so there is nothing to probe there.
+	role, up, err := p.localRole(ctx, meta.Name)
+	if err != nil {
+		return false, err
+	}
+	if !up || role != common.ReplRolePrimary {
+		return false, nil
+	}
+	found, _, err := p.probeDevice(ctx, dev)
+	if err != nil {
+		return false, err
+	}
+	if _, supported := supportedFilesystems[found]; !supported {
+		return false, nil
+	}
+	meta.FSType = found
 	return true, nil
 }
 
