@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -1067,6 +1068,60 @@ func TestUnmountFailsClosedWhenTheMountTableItselfIsMissing(t *testing.T) {
 		t.Errorf("Unmount = %v, want it to carry the read failure", err)
 	}
 	assertNoUnmount(t, m)
+}
+
+// outsideTable is a MountTable as a caller outside this module can write it; lookup answers for the device
+// it is given.
+type outsideTable struct {
+	lookup func(device string) error
+}
+
+func (o outsideTable) MountPointsFor(_ context.Context, device string) ([]string, error) {
+	return nil, o.lookup(device)
+}
+
+func (o outsideTable) VisibleMountPointsFor(_ context.Context, device string) ([]string, error) {
+	return nil, o.lookup(device)
+}
+
+// TestATableFromOutsideReportsAMissingDevice: a path error that names the device means that it is not
+// mounted; any other missing file means that nothing was looked up.
+func TestATableFromOutsideReportsAMissingDevice(t *testing.T) {
+	missing := func(path string) error {
+		return &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+	}
+	for name, tc := range map[string]struct {
+		lookup  func(device string) error
+		refuses bool
+	}{
+		"a path error of the device": {lookup: missing},
+		"the same, wrapped once more": {
+			lookup: func(device string) error { return fmt.Errorf("looking up mounts: %w", missing(device)) },
+		},
+		"a path error of the mount table": {
+			lookup: func(string) error { return missing("/proc/self/mountinfo") }, refuses: true,
+		},
+		"a bare os.ErrNotExist": {
+			lookup: func(string) error { return os.ErrNotExist }, refuses: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			p.mountTable = outsideTable{tc.lookup}
+
+			err := p.Unmount(context.Background(), testVolume, testMountPoint)
+			var failed *DeviceError
+			switch {
+			case !tc.refuses && err != nil:
+				t.Errorf("Unmount with the device gone = %v, want nil", err)
+			case tc.refuses && (!errors.As(err, &failed) || failed.Op != opLookupMounts || !errors.Is(err, os.ErrNotExist)):
+				t.Errorf("Unmount = %v, want the failed lookup with its cause", err)
+			}
+			assertNoUnmount(t, m)
+		})
+	}
 }
 
 // TestUnmountLeavesAnOverMountedTargetAlone: a target over-mounted by something else is not unmounted.
