@@ -14,6 +14,7 @@
 package guards
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -188,6 +189,37 @@ func TestPrivilegedJudgesAFlagByItsPlace(t *testing.T) {
 		{"fence behind another one", "a.md", "```\necho 'a\n```\n\n```\necho \"never use --privileged\"\n```\n", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) { requireOffers(t, tc.file, tc.text, 0, tc.want) })
+	}
+}
+
+// The memory that a line takes grows as its length does, and not as the square of it.
+func TestPrivilegedReadsALongLineInOneCopy(t *testing.T) {
+	const short, factor = 4 * 1024, 16
+	for _, tc := range []struct{ name, start, part, end string }{
+		{"a word", "", "a", ""},
+		{"words", "", "run image ", ""},
+		{"a quote", "echo '", "never use it ", "'"},
+		{"escaped characters", "", `\a`, ""},
+		{"text around substitutions", "echo ", "a$(b)", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allocated := func(length int) uint64 {
+				line := tc.start + strings.Repeat(tc.part, length/len(tc.part)) + tc.end
+				reader := shellReader{rel: "a.sh"}
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				parts := reader.readEachWay(line)
+				runtime.ReadMemStats(&after)
+				if len(parts[0].passages) == 0 {
+					t.Fatal("the line has no passage")
+				}
+				return after.TotalAlloc - before.TotalAlloc
+			}
+			few, many := allocated(short), allocated(short*factor)
+			if many > 4*factor*few { // the square would be factor*factor
+				t.Errorf("%d bytes for %d characters, and %d bytes for %d times as many", few, short, many, factor)
+			}
+		})
 	}
 }
 
