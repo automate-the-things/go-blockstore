@@ -41,6 +41,7 @@ const (
 	binDRBDAdm   = "drbdadm"
 	binDRBDSetup = "drbdsetup"
 	binBlkid     = "blkid"
+	binWipefs    = "wipefs"
 	binResize2fs = "resize2fs"
 	binXFSGrowfs = "xfs_growfs"
 	binE2fsck    = "e2fsck"
@@ -48,7 +49,7 @@ const (
 
 // Exit codes this package interprets rather than treats as failure.
 const (
-	blkidNoSig = 2 // blkid: no recognized signature, or no answer; see probeDevice.
+	blkidNoSig = 2 // blkid: no one signature it can name, or no answer; see probeDevice.
 
 	// e2fsck exit 1: errors found and fixed; with 0 the filesystem can be resized, 2 and above cannot.
 	e2fsckCorrected = 1
@@ -1041,9 +1042,10 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 //
 // If the device carries no filesystem signature, the recorded filesystem is
 // created on it first. That is the only circumstance in which this provider
-// runs mkfs: blkid must report the device as carrying nothing at all, and a
-// blkid that fails for any other reason leaves the device untouched. A
-// read-only mount never formats — it is refused instead, since creating a
+// runs mkfs: blkid must name nothing on the device and wipefs must list no
+// signature, because blkid is silent about conflicting ones too. A device with
+// signatures is refused with ErrDeviceHasSignatures, and either tool failing
+// for any other reason leaves the device untouched. A read-only mount never formats — it is refused instead, since creating a
 // filesystem is the one write a caller asking for read-only most clearly did
 // not ask for.
 //
@@ -1201,10 +1203,11 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	return err
 }
 
-// probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all. blkid
-// exits blkidNoSig for a device it could not open as well, and says so only on standard error, so only the silent
-// exit counts as empty. A device that is not there gives the silent one too; see confirmEmpty.
-func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, empty bool, err error) {
+// probeDevice reports the filesystem type blkid finds and whether blkid was silent about the device. blkid exits
+// blkidNoSig for a device it could not open as well, and says so only on standard error, so that is an error here.
+// Silence does not show an empty device: a missing one and one with conflicting signatures give it too. Only
+// confirmEmpty tells them apart.
+func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, silent bool, err error) {
 	out, err := p.runner.Run(ctx, binBlkid, "-p", "-o", "export", dev)
 	if err != nil {
 		var exit *CommandError
@@ -1225,15 +1228,23 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 // confirmEmpty repeats a probe that found nothing, with the mount table asked for the device before and after it,
 // because blkid is as silent about a device that is not there. The caller acts on what the repeat found. A table
 // that cannot identify the device is an error, so nothing is formatted or passed over on silence alone. So is a
-// mount in either answer, with ErrDeviceMounted: the device carries a filesystem that blkid does not know.
+// mount in either answer, with ErrDeviceMounted: the device carries a filesystem that blkid does not know. And so
+// is a signature that wipefs lists, with ErrDeviceHasSignatures: blkid is silent about several that conflict.
 func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string, empty bool, err error) {
 	before, err := p.isMounted(ctx, dev)
 	if err != nil {
 		return "", false, err
 	}
-	found, empty, err := p.probeDevice(ctx, dev)
-	if err != nil || !empty {
+	found, silent, err := p.probeDevice(ctx, dev)
+	if err != nil || !silent {
 		return found, false, err
+	}
+	// A device known to be mounted is refused as such, whatever wipefs makes of it.
+	signed := false
+	if !before {
+		if signed, err = p.hasSignatures(ctx, dev); err != nil {
+			return "", false, err
+		}
 	}
 	after, err := p.isMounted(ctx, dev)
 	if err != nil {
@@ -1242,7 +1253,20 @@ func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string,
 	if before || after {
 		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceMounted}
 	}
+	if signed {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceHasSignatures}
+	}
 	return "", true, nil
+}
+
+// hasSignatures reports whether wipefs lists any signature on the device. It lists each one it finds, where blkid
+// has to settle on one. Without --no-act the same program erases them.
+func (p *Provider) hasSignatures(ctx context.Context, dev string) (bool, error) {
+	out, err := p.runner.Run(ctx, binWipefs, "--no-act", "--noheadings", dev)
+	if err != nil {
+		return false, &DeviceError{Op: opListSignatures, Device: dev, Err: err}
+	}
+	return len(out) > 0, nil
 }
 
 // requireGrowIdentifiable refuses a writable mount at target whose owed grow would be done, when the mount table has
@@ -1691,11 +1715,12 @@ func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev 
 	if !up || role != common.ReplRolePrimary {
 		return false, nil
 	}
-	found, empty, err := p.probeDevice(ctx, dev)
-	if err == nil && empty {
+	found, silent, err := p.probeDevice(ctx, dev)
+	if err == nil && silent {
 		found, _, err = p.confirmEmpty(ctx, dev)
 		// Nothing is formatted here, and a volume is often mounted while it grows: its type is just not known.
-		if errors.Is(err, ErrDeviceMounted) {
+		// Neither is that of a device with conflicting signatures, so its grow stays owed as well.
+		if errors.Is(err, ErrDeviceMounted) || errors.Is(err, ErrDeviceHasSignatures) {
 			return false, nil
 		}
 	}
