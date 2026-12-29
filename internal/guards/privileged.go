@@ -278,7 +278,10 @@ func warnsAfter(before, after, behind string) bool {
 		return !takenBack(behind[warning[1]:])
 	}
 	refused := refusedAfter.FindStringIndex(after)
-	if refused == nil || takenBack(behind[refused[1]:]) {
+	if refused == nil {
+		return false
+	}
+	if takenBack(behind[refused[1]:]) {
 		return false
 	}
 	if !clauseBreak.MatchString(after[:refused[1]]) {
