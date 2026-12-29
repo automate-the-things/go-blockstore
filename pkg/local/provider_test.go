@@ -1654,8 +1654,6 @@ func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
 	}
 }
 
-// TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
-// is nothing to compare with after it, so the tool does not run.
 // TestResizeGrowsAMountedExt4WithoutAMountID: resize2fs takes the device, so a table without IDs is enough.
 func TestResizeGrowsAMountedExt4WithoutAMountID(t *testing.T) {
 	runner := newFakeRunner().
@@ -1670,6 +1668,8 @@ func TestResizeGrowsAMountedExt4WithoutAMountID(t *testing.T) {
 	assertLine(t, runner, "resize2fs /dev/vg0/data")
 }
 
+// TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
+// is nothing to compare with after it, so the tool does not run.
 func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
 	runner := newFakeRunner().
 		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).

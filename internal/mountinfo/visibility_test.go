@@ -295,7 +295,6 @@ func TestVisibilityFailsOpenOnADuplicatedMountID(t *testing.T) {
 	}
 }
 
-// TestParseRejectsAMalformedParentID pins the refusal rather than a zero.
 // TestVisibilityHidesAMountBelowACoveredPlainDirectory: 0:87 is the volume and 0:88 the filesystem mounted at /data.
 func TestVisibilityHidesAMountBelowACoveredPlainDirectory(t *testing.T) {
 	const (
@@ -349,6 +348,7 @@ func TestVisibilityHidesAMountBelowACoveredPlainDirectory(t *testing.T) {
 	}
 }
 
+// TestParseRejectsAMalformedParentID pins the refusal rather than a zero.
 func TestParseRejectsAMalformedParentID(t *testing.T) {
 	const bad = `580 notanumber 252:3 / /tmp/scratch/mi2 rw,relatime - ext4 /dev/mapper/bsmi-vol rw`
 

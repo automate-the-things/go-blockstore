@@ -68,8 +68,9 @@ var skipMethods = map[string]struct{}{
 // field of type *testing.T, *testing.B, *testing.F or testing.TB. The files of
 // a package are resolved together, in every combination their build tags allow.
 // Other packages are not read. A method of an interface counts when a testing
-// handle has it with the same signature. A receiver that one build leaves open is reported
-// as unknown, because a helper package can hand out a testing handle.
+// handle has it with the same signature. A receiver that one build leaves open
+// is reported as unknown, because a helper package can hand out a testing
+// handle.
 func SkipGuards() Scanner {
 	return Scanner{
 		Name: "no-runtime-skip",
