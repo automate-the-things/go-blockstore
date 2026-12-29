@@ -382,6 +382,18 @@ func TestProbeFSTypeTreatsNoSignatureAsEmpty(t *testing.T) {
 	}
 }
 
+// TestProbeFSTypeRefusesADeviceBlkidCouldNotOpen: the exit status is that of a raw device, and the text is not.
+func TestProbeFSTypeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
+	runner := newFakeRunner().fail("blkid", blkidNoSignature, "blkid: error: /dev/vg0/data: Permission denied")
+	p := newTestProvider(t, runner)
+
+	fsType, err := p.probeFSType(context.Background(), "/dev/vg0/data")
+	var failed *LVMError
+	if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != "/dev/vg0/data" {
+		t.Errorf("probeFSType = %q, %v, want an LVMError for /dev/vg0/data", fsType, err)
+	}
+}
+
 // TestProbeFSTypeOnlyAcceptsTheNotFoundStatus checks that "no filesystem here"
 // is read from blkid's one status that means it, not from any failure at all.
 // Exit 8 is the dangerous one: it means low-level probing found an ambivalent

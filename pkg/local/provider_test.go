@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"strings"
@@ -1712,6 +1713,48 @@ func TestResizeLeavesRawVolumesAlone(t *testing.T) {
 	}
 	runner.mustNotRun(t, "resize2fs")
 	runner.mustNotRun(t, "xfs_growfs")
+}
+
+// TestResizeReportsAMissingDevice: blkid says the same of a device that is not there as of a raw one, and only
+// the raw one is done when no tool ran.
+func TestResizeReportsAMissingDevice(t *testing.T) {
+	for name, active := range map[string]bool{"attached": true, "detached": false} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: active}).
+				failMountTable(&mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrNotExist})
+			p := newTestProvider(t, runner)
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != "/dev/vg0/data" || !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Resize without a device node = %v, want an LVMError for /dev/vg0/data with fs.ErrNotExist", err)
+			}
+
+			// The same call with the device back.
+			runner.failMountTable(nil)
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Errorf("Resize of a raw volume = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestResizeOfARawVolumeNeedsNoMountTable: a table that cannot be read says nothing about the device.
+func TestResizeOfARawVolumeNeedsNoMountTable(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{
+			Name: "data", SizeBytes: gib, Active: true,
+			Tags: []string{encryptedTagFor(luksHeaderBytes)},
+		}).
+		failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist})
+	p := newTestProvider(t, runner)
+
+	if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	assertLine(t, runner, "lvextend --size 2147483648b vg0/data")
+	assertLine(t, runner, "lvchange --deltag blockstore.luks-header=16777216 vg0/data")
 }
 
 // --- Snapshots -------------------------------------------------------------
@@ -3645,6 +3688,59 @@ func TestDetachReconcilesBeforeItLeaves(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestTheHeaderTagOutlivesAFailedProbe: a device nobody could look at is no evidence against the tag, which is
+// what a detached container's capacity is read from.
+func TestTheHeaderTagOutlivesAFailedProbe(t *testing.T) {
+	ctx := context.Background()
+	calls := map[string]func(*Provider) error{
+		"Attach": func(p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err },
+		"Detach": func(p *Provider) error { return p.Detach(ctx, "data", "node-a") },
+		"Resize": func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+	}
+	failures := map[string]struct {
+		script func(*fakeRunner)
+		cause  func(error) bool
+	}{
+		"the device could not be opened": {
+			script: func(r *fakeRunner) {
+				r.fail("blkid", blkidNoSignature, "blkid: error: /dev/vg0/data: Permission denied")
+			},
+			cause: func(err error) bool {
+				exit, ok := asExitError(err)
+				return ok && exit.Stderr != ""
+			},
+		},
+		"the device is missing": {
+			script: func(r *fakeRunner) {
+				r.failMountTable(&mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrNotExist})
+			},
+			cause: func(err error) bool { return errors.Is(err, fs.ErrNotExist) },
+		},
+	}
+	for method, call := range calls {
+		for name, failure := range failures {
+			t.Run(method+"/"+name, func(t *testing.T) {
+				runner := newFakeRunner().withLVs(lvFixture{
+					Name: "data", SizeBytes: gib, Active: true,
+					Tags: []string{encryptedTagFor(luksHeaderBytes)},
+				})
+				failure.script(runner)
+
+				err := call(newTestProvider(t, runner, withKey))
+				var failed *LVMError
+				if !errors.As(err, &failed) || failed.Op != opProbe || !failure.cause(err) {
+					t.Errorf("%s = %v, want the LVMError of the probe with its cause", method, err)
+				}
+				for _, line := range runner.lines() {
+					if strings.Contains(line, "--deltag") || strings.HasPrefix(line, "lvextend") {
+						t.Errorf("%s ran %q on a device nobody could look at", method, line)
+					}
+				}
+			})
+		}
+	}
 }
 
 // TestDeleteDoesNotFailOverATagRepair is the deliberate exception. Delete is

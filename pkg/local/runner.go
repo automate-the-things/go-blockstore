@@ -55,6 +55,10 @@ import (
 // failure to start at all — blkid reports "no such thing" as a non-zero exit,
 // and treating a missing binary the same way would
 // silently turn a broken host into an empty answer.
+//
+// Its Stderr MUST carry what the command wrote to standard error. blkid exits
+// with 2 for a device without a signature, and can do so for one it could not
+// open; only the text tells them apart.
 type CommandRunner interface {
 	Run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error)
 }
