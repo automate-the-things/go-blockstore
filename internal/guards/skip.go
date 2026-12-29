@@ -745,7 +745,10 @@ func (h *skipHandles) canComeFromOutside(of *types.Interface, name string) bool 
 	}
 	for method := range of.Methods() {
 		if !method.Exported() {
-			return false // another module cannot declare it
+			if !h.canBeEmbedded(method) {
+				return false // another module cannot declare it
+			}
+			continue
 		}
 		if method.Name() != name {
 			continue
@@ -756,6 +759,34 @@ func (h *skipHandles) canComeFromOutside(of *types.Interface, name string) bool 
 		}
 	}
 	return true
+}
+
+// canBeEmbedded reports whether a type of another module can have a private method of this
+// package from a type that it embeds. Each method is asked for alone: one that embeds
+// several types can have them all.
+func (h *skipHandles) canBeEmbedded(method *types.Func) bool {
+	return slices.ContainsFunc(h.embeddable, func(of types.Type) bool {
+		object, _, _ := types.LookupFieldOrMethod(of, false, method.Pkg(), method.Name())
+		own, isMethod := object.(*types.Func)
+		return isMethod && (isUnsettled(method.Type()) || isUnsettled(own.Type()) || types.Identical(method.Type(), own.Type()))
+	})
+}
+
+// embeddableForms returns the forms in which another module can embed a type that it can
+// name: the type, and the struct below it, since a type made of it has only the methods of
+// what that struct embeds. A pointer has the methods of its type too.
+func embeddableForms(of types.Type) []types.Type {
+	switch below := of.Underlying().(type) {
+	case *types.Interface:
+		if below.IsMethodSet() { // a constraint cannot be embedded in a struct
+			return []types.Type{of}
+		}
+		return nil
+	case *types.Struct:
+		return []types.Type{types.NewPointer(of), types.NewPointer(below)}
+	default: // nothing is found through a pointer to a pointer, which cannot be embedded either
+		return []types.Type{types.NewPointer(of)}
+	}
 }
 
 // settleHeld finds the types that have a skip method from an interface which a testing
@@ -903,6 +934,8 @@ type skipHandles struct {
 	// are not read, and standard the types where all of those are in the standard library.
 	unread   map[types.Type][]string
 	standard map[types.Type]bool
+	// embeddable has the types of the package that another module can embed.
+	embeddable []types.Type
 	// isRead reports whether a package is in the tree, so that its types are judged there.
 	isRead func(imported string) bool
 	// reachesOutside: the files of the build, or a package that imports this one, import a
@@ -968,8 +1001,33 @@ func (h *skipHandles) addsNothing(handle types.Type, of *types.Interface) bool {
 	return true
 }
 
+// isImportable reports whether another module can name a type: it is exported by a package
+// that is no command, and not in a test file.
+func isImportable(declared *types.TypeName, fset *token.FileSet) bool {
+	return declared.Exported() && declared.Parent() == declared.Pkg().Scope() && declared.Pkg().Name() != "main" &&
+		!strings.HasSuffix(fset.PositionFor(declared.Pos(), false).Filename, "_test.go")
+}
+
+// ownInstance returns a generic type with its own type parameters as the arguments, because
+// go/types answers for an instance only. Any other type is returned as it is.
+func ownInstance(of types.Type) types.Type {
+	generic, ok := of.(*types.Named)
+	if !ok || generic.TypeParams().Len() <= generic.TypeArgs().Len() {
+		return of
+	}
+	var own []types.Type
+	for parameter := range generic.TypeParams().TypeParams() {
+		own = append(own, parameter)
+	}
+	instance, err := types.Instantiate(nil, generic, own, false)
+	if err != nil {
+		return of
+	}
+	return instance
+}
+
 // testingHandles returns the testing handles of one build.
-func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) *skipHandles {
+func testingHandles(fset *token.FileSet, stub *types.Package, info *types.Info, syntax []*ast.File) *skipHandles {
 	handles := &skipHandles{unread: unreadParts(info, syntax), standard: map[types.Type]bool{}, held: map[heldSkip]*heldAnswer{}}
 	for of, parts := range handles.unread {
 		handles.standard[of] = !slices.ContainsFunc(parts, func(imported string) bool { return !isStandardPath(imported) })
@@ -978,17 +1036,7 @@ func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) *
 		handles.bare = append(handles.bare, types.NewPointer(stub.Scope().Lookup(name).Type()))
 	}
 	add := func(of types.Type) {
-		if generic, ok := of.(*types.Named); ok && generic.TypeParams().Len() > generic.TypeArgs().Len() {
-			// go/types answers for an instance only, so it gets its own type parameters.
-			var own []types.Type
-			for parameter := range generic.TypeParams().TypeParams() {
-				own = append(own, parameter)
-			}
-			if instance, err := types.Instantiate(nil, generic, own, false); err == nil {
-				of = instance
-			}
-		}
-		handle := types.NewPointer(of)
+		handle := types.NewPointer(ownInstance(of))
 		isWrapper := false
 		for _, name := range []string{"Skip", "Skipf", "SkipNow"} {
 			isTesting, in := promotedSkip(handle, name)
@@ -1003,6 +1051,9 @@ func testingHandles(stub *types.Package, info *types.Info, syntax []*ast.File) *
 	}
 	for _, object := range info.Defs {
 		declared, ok := object.(*types.TypeName)
+		if ok && isImportable(declared, fset) {
+			handles.embeddable = append(handles.embeddable, embeddableForms(ownInstance(types.Unalias(declared.Type())))...)
+		}
 		// A type parameter counts as an interface, and an alias can be a type that is not read.
 		if ok && !types.IsInterface(declared.Type()) && !isUnread(declared.Type()) {
 			add(declared.Type())
@@ -1284,7 +1335,7 @@ func resolveUses(fset *token.FileSet, files []*skipFile, readsBodies bool) (info
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return info, testingHandles(stub, info, syntaxOf(files)), undefined, nil
+	return info, testingHandles(fset, stub, info, syntaxOf(files)), undefined, nil
 }
 
 // syntaxOf returns what the files were parsed to.
