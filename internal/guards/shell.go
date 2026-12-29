@@ -100,8 +100,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //   - a quote that spans lines of a here-document, or lines of YAML outside a
 //     block scalar.
 //   - a here-document whose operator and "$(" are on two lines of one quote.
-//   - a swallow behind a "#" in a quote that the line opens and leaves open, when
-//     a quote is wrongly taken as open where the line starts.
+//   - a swallow behind a "#" that starts a word in a quote which the line opens,
+//     closed or not, when a quote is wrongly taken as open where the line starts.
 type shellReader struct {
 	rel string
 	// quote is the one that the lines so far leave open, or 0.
@@ -120,8 +120,8 @@ type shellReader struct {
 }
 
 // isFailOpen reports whether the next line of the file swallows an exit status.
-// The line is also judged by itself, so that a quote which is followed wrongly
-// can hide nothing that one line with all its quotes closed shows.
+// Shell is judged by what is left without its comment. Reading that once more with no
+// quote open could only take more away, so it is not done.
 func (r *shellReader) isFailOpen(line string) bool {
 	text, isShell := r.shellText(line)
 	switch {
@@ -134,15 +134,9 @@ func (r *shellReader) isFailOpen(line string) bool {
 			r.documents = r.documents[1:]
 		}
 	default:
-		followed := r.quote != 0
 		var code string
 		code, r.quote, r.inWord, r.documents = stripShellComment(text, r.quote, r.inWord)
-		if swallowsExit(code) {
-			return true
-		}
-		if _, open, _, _ := stripShellComment(text, 0, false); followed && open != 0 {
-			return false // by itself the line has its quotes inside out
-		}
+		return swallowsExit(code)
 	}
 	return isFailOpen(text)
 }
