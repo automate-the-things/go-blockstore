@@ -16,7 +16,6 @@ package preflight
 import (
 	"errors"
 	"strings"
-	"syscall"
 )
 
 // Cause classifies WHY a capability is unavailable, because the remedies are
@@ -261,11 +260,6 @@ func (e *CapabilityError) Remedy() string {
 		return general
 	}
 	return "This is not a condition this package knows a fix for; the error above is the kernel's own answer."
-}
-
-// isSocketUnsupported reports whether the socket itself was refused, by the kernel or by a policy, before any lookup.
-func isSocketUnsupported(err error) bool {
-	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
 }
 
 // genericNetlinkRemedy answers a drbd family lookup that had no generic netlink to ask.
