@@ -14,6 +14,7 @@
 package guards
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -72,8 +73,9 @@ func FailOpenShell() Scanner {
 // scanShellForFailOpen reads one file and reports unexplained exit-swallows.
 func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 	var findings []Finding
+	reader := shellReader{rel: rel}
 	err := scanLines(root, rel, func(number int, previous, line string) {
-		if !isFailOpen(line) || strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
+		if !reader.isFailOpen(line) || strings.Contains(line, failOpenMarker) || strings.Contains(previous, failOpenMarker) {
 			return
 		}
 		findings = append(findings, Finding{
@@ -90,24 +92,112 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 	return findings, nil
 }
 
+// shellReader follows the shell text of one file from line to line. It is no
+// shell parser. It does not see:
+//
+//   - a quote inside "$( )" within double quotes, nor \' within $' '. Each can
+//     turn inside and outside round until the next quote, or the block, ends.
+//   - a quote that spans lines of a here-document, or lines of YAML outside a
+//     block scalar.
+//   - a here-document whose operator and "$(" are on two lines of one quote.
+type shellReader struct {
+	rel string
+	// quote is the one that the lines so far leave open, or 0.
+	quote byte
+	// documents has the ends of the here-documents that are still to come.
+	documents []string
+	// inBlock: the last line was in a YAML block scalar, or opened one, or was in
+	// a recipe. A YAML block has the indent of its first line; until that is
+	// read, indent is negative and parent has the indent of the key.
+	inBlock        bool
+	indent, parent int
+	// isContinued: the last line ended with a backslash.
+	isContinued bool
+}
+
+// isFailOpen reports whether the next line of the file swallows an exit status.
+// The line is also judged by itself, so that a quote which is followed wrongly
+// can hide nothing that one line shows.
+func (r *shellReader) isFailOpen(line string) bool {
+	text, isShell := r.shellText(line)
+	switch {
+	case !isShell:
+		r.quote, r.documents = 0, nil
+	case len(r.documents) > 0:
+		// The body has no quotes. Leading tabs are dropped for "<<-".
+		if strings.TrimLeft(text, "\t") == r.documents[0] {
+			r.documents = r.documents[1:]
+		}
+	default:
+		var code string
+		code, r.quote, r.documents = stripShellComment(text, r.quote)
+		if swallowsExit(code) {
+			return true
+		}
+	}
+	return isFailOpen(line)
+}
+
+// blockScalar is the end of a YAML line that opens a block scalar.
+var blockScalar = regexp.MustCompile(`\s[|>][-+1-9]{0,2}\s*$`)
+
+// shellText returns a line without the indent of its YAML block, and whether a
+// quote can be open across it: in a script always, in YAML within one block
+// scalar and in a Makefile within one recipe.
+func (r *shellReader) shellText(line string) (text string, isShell bool) {
+	switch {
+	case hasExt(r.rel, ".sh"):
+		return line, true
+	case !hasExt(r.rel, ".yml", ".yaml"):
+		r.inBlock = strings.HasPrefix(line, "\t") || r.inBlock && r.isContinued
+		r.isContinued = strings.HasSuffix(line, "\\")
+		return line, r.inBlock
+	case strings.TrimSpace(line) == "":
+		return "", r.inBlock
+	}
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	if r.inBlock && r.indent < 0 && indent > r.parent {
+		r.indent = indent
+	}
+	if r.inBlock && r.indent >= 0 && indent >= r.indent {
+		return line[r.indent:], true
+	}
+	code, _, _ := stripShellComment(line, 0)
+	r.inBlock, r.indent, r.parent = blockScalar.MatchString(code), -1, indent
+	return line, false
+}
+
 // isFailOpen reports whether a line swallows an exit status outside a comment.
 // Text that a line only prints counts, because another file can run it.
 func isFailOpen(line string) bool {
-	code := stripShellComment(line)
+	code, _, _ := stripShellComment(line, 0)
+	return swallowsExit(code)
+}
+
+// swallowsExit reports whether code has one of the failOpenPatterns.
+func swallowsExit(code string) bool {
 	return slices.ContainsFunc(failOpenPatterns, func(pattern string) bool { return strings.Contains(code, pattern) })
 }
+
+// hereDocument is the operator of a here-document and the word that ends it.
+var hereDocument = regexp.MustCompile(`^<<-?[ \t]*(?:\\?([A-Za-z_][\w.-]*)|'([^']+)'|"([^"]+)")`)
 
 // stripShellComment returns the part of a line that is executed: everything
 // before a "#" that starts a word outside quotes. Any other "#", as in "$#",
 // "${#list[@]}" or a quoted string, is part of the command.
 //
-// It sees one line at a time. A quote left open on the line hides a later
-// comment, so the error is on the side of reporting.
-func stripShellComment(line string) string {
-	var quote byte
+// quote is the one that is open where the line starts, or 0, and open is the one
+// that is open where it ends. documents has the ends of the here-documents that
+// the line starts.
+func stripShellComment(line string, quote byte) (code string, open byte, documents []string) {
 	wordStart := true
 	for i := 0; i < len(line); i++ {
 		c := line[i]
+		if c == '<' && startsDocument(line[:i], quote) {
+			if word := hereDocument.FindStringSubmatch(line[i:]); word != nil {
+				documents = append(documents, word[1]+word[2]+word[3])
+			}
+		}
 		switch {
 		case c == '\\' && quote != '\'':
 			i++ // the next character is literal
@@ -118,9 +208,18 @@ func stripShellComment(line string) string {
 		case c == '\'' || c == '"':
 			quote = c
 		case c == '#' && wordStart:
-			return line[:i]
+			return line[:i], 0, documents
 		}
 		wordStart = quote == 0 && strings.IndexByte(" \t;&|()<>", c) >= 0
 	}
-	return line
+	return line, quote, documents
+}
+
+// startsDocument reports whether "<<" after before can start a here-document: it
+// is no here-string and no shift, and a command stands there.
+func startsDocument(before string, quote byte) bool {
+	if strings.HasSuffix(before, "<") || strings.Contains(before, "((") {
+		return false
+	}
+	return quote == 0 || quote == '"' && (strings.Contains(before, "$(") || strings.Contains(before, "`"))
 }
