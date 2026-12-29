@@ -429,11 +429,333 @@ func (l pageLine) isComment() bool { return strings.HasPrefix(strings.TrimSpace(
 
 // offers returns whether a line of a script offers the flag. The command and the comment
 // are judged apart, so that "# never use it" does not excuse the command in front of it.
-func (l pageLine) offers() bool {
-	return slices.ContainsFunc(l.parts, func(part reading) bool {
-		return len(mentionsWithoutWarning([]string{part.command})) > 0 ||
-			len(mentionsWithoutWarning([]string{part.comment})) > 0
+func (l pageLine) offers() bool { return slices.ContainsFunc(l.parts, reading.offers) }
+
+// offers returns whether the reading offers the flag. In the command the place of the flag
+// decides: what a program receives is an offer whatever stands around it, and only text
+// that is printed is judged as prose.
+func (p reading) offers() bool {
+	isOffer := func(text string) bool { return len(mentionsWithoutWarning([]string{text})) > 0 }
+	if p.isGuess {
+		return isOffer(p.command)
+	}
+	count := func(text string) int { return strings.Count(normalizeProse(text), privilegedFlag) }
+	printed := 0
+	for _, passage := range p.passages {
+		mentions := count(passage.text)
+		if mentions > 0 && (!passage.isPrinted() || isOffer(passage.text)) {
+			return true
+		}
+		printed += mentions
+	}
+	// A mention that is in no passage has no place that is known.
+	return printed < count(p.command) || isOffer(p.comment)
+}
+
+// passage is the text that one command has on a line.
+type passage struct {
+	text    string
+	command *shellCommand
+	// isDocument: the text is the body of a here-document.
+	isDocument bool
+}
+
+// isPrinted reports whether the text is printed, and no program receives it.
+func (p passage) isPrinted() bool {
+	isPrinted := p.command.prints
+	if p.isDocument {
+		isPrinted = p.command.copies
+	}
+	for command := p.command; command != nil; command = command.group {
+		isPrinted = isPrinted && !command.isPassedOn
+	}
+	return isPrinted
+}
+
+// shellCommand is a command, or a group of commands such as "{ }" and "if fi".
+type shellCommand struct {
+	// prints: it prints its arguments. copies: it prints its here-document.
+	prints, copies bool
+	// isPassedOn: its output goes to another program or to a file, which can be a script.
+	// That can stand behind the text, so it is asked for when the file has been read.
+	isPassedOn bool
+	// group is what the command stands in, or nil.
+	group *shellCommand
+	// closer is the word that ends a group, or empty when a ")" or a "`" does.
+	closer string
+}
+
+// shellScope is a script, or what stands in "( )", "$( )" or "` `" in one.
+type shellScope struct {
+	// kind is subshell, substitution, '`', or 0 for the script itself.
+	kind byte
+	// quotes has the quotes and the "${" that are open, the outer one first.
+	quotes []byte
+	// command is the current one, and group the innermost one that is open.
+	command, group *shellCommand
+	// word is what is read of the current word, and isNamed that its command has its name.
+	word    []byte
+	isNamed bool
+	// line is where the command got its last passage, and at the index of that.
+	line, at int
+}
+
+// ansiQuote is a "$' '", where a backslash escapes the quote.
+const ansiQuote = 'e'
+
+func (s *shellScope) quote() byte {
+	if len(s.quotes) == 0 {
+		return 0
+	}
+	return s.quotes[len(s.quotes)-1]
+}
+
+func (s *shellScope) openQuote(quote byte) { s.quotes = append(s.quotes, quote) }
+
+func (s *shellScope) closeQuote() { s.quotes = s.quotes[:len(s.quotes)-1] }
+
+// These words of the shell stand where the name of a command can stand.
+var (
+	groupClosers = map[string]string{
+		"{": "}", "if": "fi", "case": "esac", "for": "done", "select": "done", "while": "done", "until": "done",
+	}
+	// Behind these are words, and no command.
+	wordGroups = []string{"case", "for", "select"}
+	// Behind these the name is still to come.
+	leadingWords = []string{"then", "do", "else", "elif", "!", "time"}
+	assignedWord = regexp.MustCompile(`^\w+\+?=`)
+)
+
+// endWord ends the current word, which can be the name of the command.
+func (s *shellScope) endWord() {
+	word := string(s.word)
+	s.word = nil
+	if word == "" || s.isNamed || assignedWord.MatchString(word) || slices.Contains(leadingWords, word) {
+		return
+	}
+	s.line = 0 // what follows is another passage than the name
+	closer, opensGroup := groupClosers[word]
+	switch {
+	case s.group != nil && s.group.closer == word:
+		s.command, s.group = s.group, s.group.group
+	case opensGroup:
+		s.group = &shellCommand{group: s.group, closer: closer}
+		s.command, s.isNamed = &shellCommand{group: s.group}, slices.Contains(wordGroups, word)
+	default:
+		s.command = &shellCommand{
+			prints: word == "echo" || word == "printf", copies: word == "cat",
+			isPassedOn: s.command.isPassedOn, group: s.group,
+		}
+		s.isNamed = true
+	}
+}
+
+// endCommand ends the current command.
+func (s *shellScope) endCommand() {
+	s.endWord()
+	s.command, s.isNamed, s.line = &shellCommand{group: s.group}, false, 0
+}
+
+// commandReader follows the commands of a script from line to line, to tell the text that
+// is only printed from what a program receives. It does not follow what a function or a
+// variable is used for, so text that is given to one is received.
+type commandReader struct {
+	// scopes has what is open, the outer one first.
+	scopes []*shellScope
+	// line counts the lines, and passages has those of the current one.
+	line     int
+	passages []passage
+	// documents has the commands of the here-documents that the line starts.
+	documents []*shellCommand
+	// isContinued: the line ended with a backslash that joins the next to it.
+	isContinued bool
+	// isLost: what is open is no longer known.
+	isLost bool
+}
+
+func (r *commandReader) scope() *shellScope { return r.scopes[len(r.scopes)-1] }
+
+// read returns the passages of the next line, whose comment is taken away.
+func (r *commandReader) read(text string) []passage {
+	if len(r.scopes) == 0 {
+		r.scopes = []*shellScope{{command: &shellCommand{}}}
+	}
+	r.line++
+	r.passages, r.documents, r.isContinued = nil, nil, false
+	for i := 0; i < len(text); {
+		i += r.step(text[i:])
+	}
+	if scope := r.scope(); !r.isContinued && scope.quote() == 0 {
+		scope.endCommand()
+	}
+	return r.passages
+}
+
+// isOpen reports whether a quote or a substitution is open.
+func (r *commandReader) isOpen() bool {
+	return slices.ContainsFunc(r.scopes, func(scope *shellScope) bool {
+		return len(scope.quotes) > 0 || scope.kind == substitution || scope.kind == '`'
 	})
+}
+
+// put adds text to the passage of the current command.
+func (r *commandReader) put(text string) {
+	scope := r.scope()
+	if scope.line != r.line {
+		scope.line, scope.at = r.line, len(r.passages)
+		r.passages = append(r.passages, passage{command: scope.command})
+	}
+	r.passages[scope.at].text += text
+}
+
+// putWord adds text that is also part of the current word.
+func (r *commandReader) putWord(text string) {
+	r.put(text)
+	r.scope().word = append(r.scope().word, text...)
+}
+
+// open starts a scope in the current one.
+func (r *commandReader) open(kind byte, group *shellCommand) {
+	r.scopes = append(r.scopes, &shellScope{kind: kind, group: group, command: &shellCommand{group: group}})
+}
+
+// openSubstitution starts a scope whose output becomes a part of a command.
+func (r *commandReader) openSubstitution(kind byte) {
+	r.scope().word = append(r.scope().word, '$') // a name with it is not known
+	r.open(kind, &shellCommand{isPassedOn: true})
+}
+
+// close ends the current scope.
+func (r *commandReader) close() {
+	closed := r.scope()
+	closed.endWord()
+	r.scopes = r.scopes[:len(r.scopes)-1]
+	if closed.kind == subshell { // a "|" behind it is for all that stands in it
+		scope := r.scope()
+		scope.command, scope.isNamed, scope.line = closed.group, false, 0
+	}
+}
+
+// step reads what rest starts with, and returns its length.
+func (r *commandReader) step(rest string) int {
+	scope := r.scope()
+	quote := scope.quote()
+	switch {
+	case rest[0] == '\\' && quote != '\'':
+		if len(rest) == 1 {
+			r.isContinued = true
+			return 1
+		}
+		r.put(rest[:2])
+		scope.word = append(scope.word, rest[1])
+		return 2
+	case quote == '\'' || quote == ansiQuote:
+		if rest[0] == '\'' {
+			scope.closeQuote()
+		} else {
+			r.putWord(rest[:1])
+		}
+		return 1
+	case strings.HasPrefix(rest, "$("):
+		r.openSubstitution(substitution)
+		return 2
+	case strings.HasPrefix(rest, "${"):
+		scope.word = append(scope.word, '$')
+		scope.openQuote(expansion)
+		return 2
+	case strings.HasPrefix(rest, "$'") && quote == 0:
+		scope.openQuote(ansiQuote)
+		return 2
+	}
+	return r.stepMark(scope, quote, rest)
+}
+
+// stepMark is step for what is no escape and starts with no "$".
+func (r *commandReader) stepMark(scope *shellScope, quote byte, rest string) int {
+	// In "${a:-it's}" within double quotes the apostrophe is a character.
+	isInDouble := quote == '"' || quote == expansion && slices.Contains(scope.quotes, '"')
+	switch c := rest[0]; {
+	case c == '`' && scope.kind == '`':
+		r.close()
+	case c == '`':
+		r.openSubstitution('`')
+	case c == '"' && quote == '"', c == '}' && quote == expansion:
+		scope.closeQuote()
+	case c == '"', c == '\'' && !isInDouble:
+		scope.openQuote(c)
+	case quote != 0:
+		r.putWord(rest[:1])
+	default:
+		return r.stepOperator(scope, rest)
+	}
+	return 1
+}
+
+// harmlessTarget is a redirection that ends at the one who reads the output.
+var harmlessTarget = regexp.MustCompile(`^(>(?:&[ \t]*(?:\d+|-)|>?[&|]?[ \t]*"?/dev/(?:stdout|stderr|tty|null)"?))(?:[\s;|&)]|$)`)
+
+// stepOperator is step outside of quotes.
+func (r *commandReader) stepOperator(scope *shellScope, rest string) int {
+	switch rest[0] {
+	case ' ', '\t':
+		scope.endWord()
+		r.put(rest[:1])
+	case ';':
+		scope.endCommand()
+	case '&':
+		if !strings.HasPrefix(rest, "&>") {
+			scope.endCommand()
+		}
+	case '|':
+		if strings.HasPrefix(rest, "||") {
+			scope.endCommand()
+			return 2
+		}
+		scope.endWord()
+		scope.command.isPassedOn = true
+		scope.endCommand()
+	case '(':
+		isList := len(scope.word) > 0 // as in "a=(b)"
+		scope.endWord()
+		r.open(subshell, &shellCommand{isPassedOn: isList, group: scope.group})
+	case ')':
+		if isPattern := scope.group != nil && scope.group.closer == "esac"; isPattern || scope.kind != subshell && scope.kind != substitution {
+			scope.endCommand()
+		} else {
+			r.close()
+		}
+	case '<', '>':
+		return r.stepRedirection(scope, rest)
+	default:
+		r.putWord(rest[:1])
+	}
+	return 1
+}
+
+// stepRedirection is step for a "<" or a ">" outside of quotes.
+func (r *commandReader) stepRedirection(scope *shellScope, rest string) int {
+	scope.endWord()
+	switch {
+	case strings.HasPrefix(rest, "<("):
+		r.openSubstitution(substitution)
+		return 2
+	case strings.HasPrefix(rest, "<<<"):
+		return 3
+	case strings.HasPrefix(rest, "<<"):
+		r.documents = append(r.documents, scope.command)
+		return 2
+	case rest[0] == '<':
+		return 1
+	}
+	if target := harmlessTarget.FindStringSubmatch(rest); target != nil {
+		return len(target[1])
+	}
+	scope.command.isPassedOn = true
+	if strings.HasPrefix(rest, ">(") {
+		r.openSubstitution(substitution)
+		return 2
+	}
+	return len(rest) - len(strings.TrimLeft(rest, ">&|"))
 }
 
 // fenceMark is the line that starts or ends a fence. It can stand in a quote or an item.

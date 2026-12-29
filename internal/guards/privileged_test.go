@@ -15,6 +15,7 @@ package guards
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -89,5 +90,120 @@ func TestPrivilegedJudgesACommandApartFromItsComment(t *testing.T) {
 				t.Errorf("reported lines %v, want %v for %q", got, tc.want, tc.text)
 			}
 		})
+	}
+}
+
+// TestPrivilegedJudgesAFlagByItsPlace has the flag as an argument of a program, which no
+// warning excuses, and the flag in text that is only printed, which is judged as prose.
+func TestPrivilegedJudgesAFlagByItsPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		want       []int
+	}{
+		{"a warning in the next command", `docker run --privileged image && echo "never use it"`, []int{1}},
+		{"a warning in the arguments", `docker run --privileged image sh -c 'echo never use it'`, []int{1}},
+		{"a warning in front", `echo "never use it" && docker run --privileged image`, []int{1}},
+		{"behind a semicolon", `echo "never use it"; docker run --privileged image; echo "never use it"`, []int{1}},
+		{"behind a pipe", `echo "never use it" | docker run --privileged image`, []int{1}},
+		{"in front of a pipe", `docker run --privileged image | echo "never use it"`, []int{1}},
+		{"with a value", `docker run --privileged=true image && echo "never use it"`, []int{1}},
+		{"in quotes", `docker run "--privileged" image && echo "never use it"`, []int{1}},
+		{"in a script of its own", `sh -c 'docker run --privileged image; echo "never use it"'`, []int{1}},
+		{"in a script of its own over lines", "sh -c '\ndocker run --privileged image; echo \"never use it\"\n'", []int{2}},
+		{"on the next line of a command", "docker run \\\n  --privileged image && echo \"never use it\"", []int{2}},
+		{"behind a condition", `if true; then docker run --privileged image; else echo "never use it"; fi`, []int{1}},
+		{"in a subshell", `(docker run --privileged image; echo "never use it")`, []int{1}},
+		{"in a substitution that is printed", `echo "$(docker run --privileged image) never use it"`, []int{1}},
+		{"in backquotes that are printed", "echo \"`docker run --privileged image` never use it\"", []int{1}},
+		{"in a variable", `ARGS=--privileged # never use it`, []int{1}},
+		{"in a variable for a print", `ARGS=--privileged echo "never use it"`, []int{1}},
+		{"in a list", `ARGS=(echo "never use --privileged")`, []int{1}},
+		{"in a word of a loop", `for x in echo never use --privileged; do run "$x"; done`, []int{1}},
+		{"behind a quote with a backslash", `echo $'it\'s'; docker run --privileged image 'never use it'`, []int{1}},
+		{"behind an apostrophe in an expansion", `echo "${a:-it's}"; docker run --privileged image "never use it"`, []int{1}},
+		{"in a document for a shell", "sh <<'EOF'\ndocker run --privileged image && echo \"never use it\"\nEOF", []int{2}},
+		{"in a document that goes to a shell", "cat <<'EOF' | sh\ndocker run --privileged image && echo \"never use it\"\nEOF", []int{2}},
+		{"in a document that goes to a file", "cat > run <<'EOF'\ndocker run --privileged image && echo \"never use it\"\nEOF", []int{2}},
+		{"in a substitution of a document", "cat <<EOF\n$(docker run --privileged image) never use it\nEOF", []int{2}},
+
+		{"printed for another program", `docker run $(echo "never use --privileged") image`, []int{1}},
+		{"printed into a pipe", `echo "docker run --privileged image; echo never use it" | sh`, []int{1}},
+		{"printed into a pipe over lines", "echo '\ndocker run --privileged image; echo never use it\n' | sh", []int{2}},
+		{"printed into a pipe by a group", `{ echo "never use it: --privileged is not the fix"; } | sh`, []int{1}},
+		{"printed into a pipe by a loop", `while true; do echo "--privileged is not the fix"; done | sh`, []int{1}},
+		{"printed into a file", `echo "docker run --privileged image; echo never use it" > run`, []int{1}},
+		{"printed into a file named first", `> run echo "--privileged is not the fix"`, []int{1}},
+		{"printed by another program", `docker run image echo "never use --privileged"`, []int{1}},
+
+		{"a printed offer", `echo "Use --privileged"`, []int{1}},
+		{"a printed offer in front of a warning", `echo "Use --privileged"; echo "never use it"`, []int{1}},
+		{"a printed offer behind a warning", `echo "never use it"; echo "--privileged"`, []int{1}},
+		{"a printed offer over lines", "echo \"\nUse --privileged\n\"", []int{2}},
+
+		{"a printed warning", `echo "never use --privileged"`, nil},
+		{"a printed warning without quotes", `echo never use --privileged`, nil},
+		{"a printed warning in a format", `printf '%s: do not use --privileged\n' "$0"`, nil},
+		{"a printed warning behind a command", `docker run image && echo "never use --privileged"`, nil},
+		{"a printed warning in front of a command", `echo "never use --privileged"; docker run image`, nil},
+		{"a printed warning to the error output", `echo "never use --privileged" >&2; exit 1`, nil},
+		{"a printed warning to a device", `echo "never use --privileged" > /dev/stderr`, nil},
+		{"a printed warning over lines", "echo \"\nnever use --privileged\n\" >&2", nil},
+		{"a printed warning on the next line", "echo \\\n  \"never use --privileged\"", nil},
+		{"a printed warning behind a condition", `if true; then echo "never use --privileged"; fi`, nil},
+		{"a printed warning in a function", "warn() {\necho \"never use --privileged\"\n}", nil},
+		{"a printed warning in a case", "case $x in\na | b) echo \"never use --privileged\" ;;\nesac", nil},
+		{"a printed warning in a subshell", `(echo "never use --privileged")`, nil},
+		{"a printed warning with a variable", `X=1 echo "$(name) ${y:-z}: never use --privileged"`, nil},
+		{"a printed warning in a document", "cat >&2 <<EOF\nnever use --privileged\nEOF", nil},
+	} {
+		inBlock, inRecipe := "- run: |\n", "all:\n"
+		for _, line := range strings.Split(tc.text, "\n") {
+			inBlock += "    " + line + "\n"
+			inRecipe += "\t" + strings.ReplaceAll(line, "$", "$$") + "\n"
+		}
+		t.Run(tc.name+" in a script", func(t *testing.T) { requireOffers(t, "a.sh", tc.text+"\n", 0, tc.want) })
+		t.Run(tc.name+" in a run block", func(t *testing.T) { requireOffers(t, "a.yml", inBlock, 1, tc.want) })
+		t.Run(tc.name+" in a recipe", func(t *testing.T) { requireOffers(t, "Makefile", inRecipe, 1, tc.want) })
+		t.Run(tc.name+" in a fence", func(t *testing.T) { requireOffers(t, "a.md", "```sh\n"+tc.text+"\n```\n", 1, tc.want) })
+		if !strings.Contains(tc.text, "\n") {
+			t.Run(tc.name+" in a line of YAML", func(t *testing.T) { requireOffers(t, "a.yml", "- run: "+tc.text+"\n", 0, tc.want) })
+			t.Run(tc.name+" in a define", func(t *testing.T) {
+				requireOffers(t, "Makefile", "define run\n"+strings.ReplaceAll(tc.text, "$", "$$")+"\nendef\n", 1, tc.want)
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name, file, text string
+		want             []int
+	}{
+		{"variable of Make", "Makefile", "RUN = docker run --privileged image && echo \"never use it\"\n", []int{1}},
+		{"reference of Make", "Makefile", "x:\n\techo \"$(if $(P),--privileged) is not the fix\"\n", []int{2}},
+		{"reference of Make as the program", "Makefile", "x:\n\t$(RUN) echo \"never use --privileged\"\n", []int{2}},
+		{"rule with its recipe", "Makefile", "x: ; docker run --privileged image && echo \"never use it\"\n", []int{1}},
+		{"printed warning on the line of a rule", "Makefile", "x: ; @echo \"never use --privileged\"\n", nil},
+		{"argument in a list of YAML", "a.yml", "args:\n  - --privileged\n  - never use it\n", []int{2}},
+		{"key of YAML", "a.yml", "--privileged: never use it\n", []int{1}},
+		{"block of YAML whose lines are joined", "a.yml", "- run: >\n    docker run image\n    echo never use --privileged\n", []int{3}},
+		{"block behind another one", "a.yml", "- run: |\n    echo 'a\n- run: |\n    echo \"never use --privileged\"\n", nil},
+		{"fence behind another one", "a.md", "```\necho 'a\n```\n\n```\necho \"never use --privileged\"\n```\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) { requireOffers(t, tc.file, tc.text, 0, tc.want) })
+	}
+}
+
+// requireOffers requires the lines of a file that offer the flag, counted behind the first
+// above ones.
+func requireOffers(t *testing.T, name, text string, above int, want []int) {
+	t.Helper()
+	result, err := PrivilegedAsRemedy().Scan(newTree(t, map[string]string{name: text}))
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	var got []int
+	for _, finding := range result.Findings {
+		got = append(got, finding.Line-above)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("reported lines %v, want %v for %q", got, want, text)
 	}
 }
