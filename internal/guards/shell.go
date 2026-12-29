@@ -104,6 +104,8 @@ type shellReader struct {
 	rel string
 	// quote is the one that the lines so far leave open, or 0.
 	quote byte
+	// inWord: the last line ends within an unquoted word, which the next one carries on.
+	inWord bool
 	// documents has the ends of the here-documents that are still to come.
 	documents []string
 	// inBlock: the last line was in a YAML block scalar, or opened one, or was in
@@ -122,15 +124,16 @@ func (r *shellReader) isFailOpen(line string) bool {
 	text, isShell := r.shellText(line)
 	switch {
 	case !isShell:
-		r.quote, r.documents = 0, nil
+		r.quote, r.inWord, r.documents = 0, false, nil
 	case len(r.documents) > 0:
+		r.inWord = false
 		// The body has no quotes. Leading tabs are dropped for "<<-".
 		if strings.TrimLeft(text, "\t") == r.documents[0] {
 			r.documents = r.documents[1:]
 		}
 	default:
 		var code string
-		code, r.quote, r.documents = stripShellComment(text, r.quote)
+		code, r.quote, r.inWord, r.documents = stripShellComment(text, r.quote, r.inWord)
 		if swallowsExit(code) {
 			return true
 		}
@@ -153,8 +156,11 @@ func (r *shellReader) shellText(line string) (text string, isShell bool) {
 		r.inBlock = strings.HasPrefix(line, "\t") || r.inBlock && continues
 		// Of two backslashes the first one escapes the second.
 		r.isContinued = (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1
-		if !continues {
+		switch {
+		case !continues:
 			line = withoutRecipePrefixes(line)
+		case r.inBlock: // Make takes one tab of a continued line away
+			line = strings.TrimPrefix(line, "\t")
 		}
 		return line, r.inBlock
 	case strings.TrimSpace(line) == "":
@@ -167,7 +173,7 @@ func (r *shellReader) shellText(line string) (text string, isShell bool) {
 	if r.inBlock && r.indent >= 0 && indent >= r.indent {
 		return line[r.indent:], true
 	}
-	code, _, _ := stripShellComment(line, 0)
+	code, _, _, _ := stripShellComment(line, 0, false)
 	r.inBlock, r.indent, r.parent = blockScalar.MatchString(code), -1, indent
 	return line, false
 }
@@ -185,7 +191,7 @@ func withoutRecipePrefixes(line string) string {
 // isFailOpen reports whether a line swallows an exit status outside a comment.
 // Text that a line only prints counts, because another file can run it.
 func isFailOpen(line string) bool {
-	code, _, _ := stripShellComment(line, 0)
+	code, _, _, _ := stripShellComment(line, 0, false)
 	return swallowsExit(code)
 }
 
@@ -202,10 +208,11 @@ var hereDocument = regexp.MustCompile(`^<<-?[ \t]*(?:\\?([A-Za-z_][\w.-]*)|'([^'
 // "${#list[@]}" or a quoted string, is part of the command.
 //
 // quote is the one that is open where the line starts, or 0, and open is the one
-// that is open where it ends. documents has the ends of the here-documents that
-// the line starts.
-func stripShellComment(line string, quote byte) (code string, open byte, documents []string) {
-	wordStart := true
+// that is open where it ends. inWord tells that the line carries on an unquoted word
+// of the line before it, and goesOn that the next line does so with this one.
+// documents has the ends of the here-documents that the line starts.
+func stripShellComment(line string, quote byte, inWord bool) (code string, open byte, goesOn bool, documents []string) {
+	wordStart := !inWord
 	for i := 0; i < len(line); i++ {
 		c := line[i]
 		if c == '<' && startsDocument(line[:i], quote) {
@@ -215,6 +222,9 @@ func stripShellComment(line string, quote byte) (code string, open byte, documen
 		}
 		switch {
 		case c == '\\' && quote != '\'':
+			if i == len(line)-1 { // it joins the next line to this one
+				return line, quote, quote == 0 && !wordStart, documents
+			}
 			i++ // the next character is literal
 		case quote != 0:
 			if c == quote {
@@ -223,11 +233,11 @@ func stripShellComment(line string, quote byte) (code string, open byte, documen
 		case c == '\'' || c == '"':
 			quote = c
 		case c == '#' && wordStart:
-			return line[:i], 0, documents
+			return line[:i], 0, false, documents
 		}
 		wordStart = quote == 0 && strings.IndexByte(" \t;&|()<>", c) >= 0
 	}
-	return line, quote, documents
+	return line, quote, false, documents
 }
 
 // startsDocument reports whether "<<" after before can start a here-document: it

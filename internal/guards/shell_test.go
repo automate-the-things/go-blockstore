@@ -14,6 +14,7 @@
 package guards
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -152,6 +153,82 @@ func TestFailOpenReadsRecipePrefixes(t *testing.T) {
 		"no recipe":                      {"Makefile", "@# cmd || true\n", []string{"Makefile:1"}},
 		"a script":                       {"a.sh", "\t@# cmd || true\n", []string{"a.sh:1"}},
 		"a run block":                    {"a.yml", "      - run: |\n          @# cmd || true\n", []string{"a.yml:2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := FailOpenShell().Scan(newTree(t, map[string]string{tc.file: tc.text}))
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if got := locations(result.Findings); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %v, want %v in %q", got, tc.want, tc.text)
+			}
+		})
+	}
+}
+
+// TestFailOpenFollowsAContinuedWord: a "#" at the start of a line starts no comment
+// when an escaped newline joins the line to a word.
+func TestFailOpenFollowsAContinuedWord(t *testing.T) {
+	const (
+		script = "%s\n%s\n"
+		block  = "      - run: |\n          %s\n          %s\n"
+		recipe = "all:\n\t@%s\n\t%s\n"
+		noTab  = "all:\n\t@%s\n%s\n"
+	)
+	for name, tc := range map[string]struct {
+		first, second string
+		reported      bool
+	}{
+		"a word":                        {`cmd arg\`, `#suffix || true`, true},
+		"a word after a quote":          {`cmd "arg"\`, `#suffix || true`, true},
+		"a word with an escaped blank":  {`cmd arg\ \`, `#suffix || true`, true},
+		"a word with a swallow behind":  {`cmd arg\`, `#suffix # || true`, false},
+		"a blank":                       {`cmd \`, `# why || true`, false},
+		"an operator":                   {`cmd;\`, `# why || true`, false},
+		"a blank on the next line":      {`cmd arg\`, ` # why || true`, false},
+		"an escaped backslash":          {`cmd arg\\`, `# why || true`, false},
+		"three backslashes":             {`cmd arg\\\`, `#suffix || true`, true},
+		"no backslash":                  {`cmd arg`, `# why || true`, false},
+		"a comment with a backslash":    {`cmd # why\`, `# why || true`, false},
+		"a quote that goes on":          {`cmd "one\`, `# two" || true`, true},
+		"a backslash in single quotes":  {`cmd 'a\'`, `# why || true`, false},
+		"a swallow in the first line":   {`cmd || true;\`, `# why`, true},
+		"a word that is only a newline": {`\`, `# why || true`, false},
+	} {
+		for kind, file := range map[string]struct{ name, text string }{
+			"script": {"a.sh", script}, "run block": {"a.yml", block}, "recipe": {"Makefile", recipe}, "recipe without a tab": {"Makefile", noTab},
+		} {
+			t.Run(name+" in a "+kind, func(t *testing.T) {
+				text := fmt.Sprintf(file.text, tc.first, tc.second)
+				result, err := FailOpenShell().Scan(newTree(t, map[string]string{file.name: text}))
+				if err != nil {
+					t.Fatalf("Scan: %v", err)
+				}
+				if got := len(result.Findings) > 0; got != tc.reported {
+					t.Errorf("reported = %v, want %v for %q", got, tc.reported, text)
+				}
+			})
+		}
+	}
+}
+
+// TestFailOpenEndsAContinuedWord: a word goes over one line end only, and over
+// none that the shell does not see.
+func TestFailOpenEndsAContinuedWord(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file, text string
+		want       []string
+	}{
+		"over two lines":                {"a.sh", "cmd arg\\\n\\\n#suffix || true\n", []string{"a.sh:3"}},
+		"a blank line":                  {"a.sh", "cmd arg\\\n\n# why || true\n", nil},
+		"two tabs in a recipe":          {"Makefile", "all:\n\t@cmd arg\\\n\t\t# why || true\n", nil},
+		"a tab in a script":             {"a.sh", "cmd arg\\\n\t# why || true\n", nil},
+		"a variable of a Makefile":      {"Makefile", "FILES = one\\\n# why || true\n", nil},
+		"text of YAML outside a block":  {"a.yml", "about: one\\\n# why || true\n", nil},
+		"the end of a block":            {"a.yml", "      - run: |\n          cmd arg\\\n# why || true\n", nil},
+		"a line of a here-document":     {"a.sh", "cat <<EOF\none\\\nEOF\n# why || true\n", nil},
+		"the start of a here-document":  {"a.sh", "cat <<EOF >file\\\none\nEOF\n# why || true\n", nil},
+		"a second recipe after a first": {"Makefile", "all:\n\t@cmd arg\\\n\nother:\n\t# why || true\n", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, err := FailOpenShell().Scan(newTree(t, map[string]string{tc.file: tc.text}))
