@@ -126,6 +126,7 @@ func TestSystemCommandFailuresSurface(t *testing.T) {
 		},
 		{
 			"Mount: mkfs", func(r *fakeRunner) {
+				r.scriptMount(dev, "") // a mounted device is not formatted
 				r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
 				r.on("mkfs.ext4", "-q", dev).fails(1, "mkfs.ext4: Device busy")
 			},

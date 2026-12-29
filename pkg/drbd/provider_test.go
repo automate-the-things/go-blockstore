@@ -951,6 +951,50 @@ func TestMountFormatsNoDeviceItDidNotSee(t *testing.T) {
 	}
 }
 
+// TestMountFormatsNoMountedDevice: a mounted device carries a filesystem, also one that blkid does not know.
+func TestMountFormatsNoMountedDevice(t *testing.T) {
+	for name, script := range mountedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			script(r, devicePath(0))
+			r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "xfs"})
+			assertMountedRefusal(t, err, devicePath(0))
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != "ext4" {
+				t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestMountReadsAMountedDeviceTheRepeatRecognizes: a mount stops only the format, and there is none to stop.
+func TestMountReadsAMountedDeviceTheRepeatRecognizes(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidAppears(devicePath(0), "xfs")
+	r.scriptMount(devicePath(0), "/mnt/elsewhere")
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	r.assertNotRan(t, "mkfs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "xfs", 0, "")
+}
+
 // TestMountReadsADeviceThatAppearsAfterTheProbe: the silence was about its absence, so its filesystem is mounted.
 func TestMountReadsADeviceThatAppearsAfterTheProbe(t *testing.T) {
 	p, r, m := newTestProviderWithMounter(t)
@@ -4299,6 +4343,41 @@ func TestResizeTellsAMissingDeviceFromAnEmptyOne(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestResizeOfAMountedDeviceOfAnUnknownTypeOwesTheGrow: only a format is stopped by a mount, and Resize formats nothing.
+func TestResizeOfAMountedDeviceOfAnUnknownTypeOwesTheGrow(t *testing.T) {
+	newSize := testSize * 2
+	for name, script := range mountedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			script(r, devicePath(0))
+
+			if err := p.Resize(context.Background(), testVolume, newSize); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs, "mkfs"} {
+				r.assertNotRan(t, tool)
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.SizeBytes != newSize || !meta.FSGrowPending || meta.FSType != "ext4" {
+				t.Errorf("record: size %d, grow owed %v, type %q; want %d, true, ext4",
+					meta.SizeBytes, meta.FSGrowPending, meta.FSType, newSize)
+			}
+		})
 	}
 }
 
