@@ -418,7 +418,7 @@ func ParseConfig(settings map[string]string) (Config, error) {
 				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", ")),
 			}
 		}
-		cfg.Preflight = mode
+		cfg.Preflight = PreflightMode(mode)
 	}
 	if raw, ok := settings[SettingMountPropagation]; ok && raw != "" {
 		policy, known := mountguard.Parse(raw)

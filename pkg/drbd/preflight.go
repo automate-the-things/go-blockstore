@@ -24,21 +24,24 @@ import (
 // PreflightMode selects which privilege checks New runs before it hands back a
 // Provider. See preflight.Mode; requiredCapabilities derives what each mode
 // checks here, which is not the local provider's set.
-type PreflightMode = preflight.Mode
+//
+// It is a type of its own, not an alias, so a caller can tell the modes of two
+// providers apart by type.
+type PreflightMode preflight.Mode
 
 const (
 	// PreflightConfigured checks the capabilities this provider's configuration
 	// will exercise, for each seam left at its real implementation. It is the
 	// zero value; see preflight.ModeConfigured for why.
-	PreflightConfigured = preflight.ModeConfigured
+	PreflightConfigured = PreflightMode(preflight.ModeConfigured)
 
 	// PreflightAll checks every capability this provider could need, whatever
 	// seams were injected.
-	PreflightAll = preflight.ModeAll
+	PreflightAll = PreflightMode(preflight.ModeAll)
 
 	// PreflightOff runs no checks. It is an explicit choice, never a default;
 	// see preflight.ModeOff.
-	PreflightOff = preflight.ModeOff
+	PreflightOff = PreflightMode(preflight.ModeOff)
 )
 
 // injectedSeams records which seams a caller replaced.

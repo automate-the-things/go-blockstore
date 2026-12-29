@@ -384,6 +384,110 @@ func TestUnwindAfterVerifyCouldNotReadTheTable(t *testing.T) {
 	}
 }
 
+// stackTable is a target with a stack of mounts of one device, lowest first,
+// that changes after a given read.
+type stackTable struct {
+	plainTable
+
+	stack   []uint32
+	covered error
+
+	reads  int
+	change map[int]func(*stackTable)
+}
+
+func (s *stackTable) read() {
+	s.reads++
+	if change := s.change[s.reads-1]; change != nil {
+		change(s)
+	}
+}
+
+func (s *stackTable) PropagationOf(context.Context, string, string) (uint32, bool, string, error) {
+	s.read()
+	if s.covered != nil {
+		return 0, false, "", s.covered
+	}
+	return s.stack[len(s.stack)-1], false, "private", nil
+}
+
+func (s *stackTable) MountPointsFor(context.Context, string) ([]string, error) {
+	s.read()
+	paths := make([]string, len(s.stack))
+	for i := range paths {
+		paths[i] = "/mnt/x"
+	}
+	return paths, nil
+}
+
+// TestUnwindLeavesAMountThatChangedBetweenTheReads changes the mounts at the
+// target between any two reads of a rollback that has no identity: the unmount
+// would detach a mount nobody counted, so nothing is unmounted.
+func TestUnwindLeavesAMountThatChangedBetweenTheReads(t *testing.T) {
+	covered := errors.New("another device is visible at the target")
+	becomes := func(ids ...uint32) func(*stackTable) {
+		return func(s *stackTable) { s.stack = ids }
+	}
+
+	for name, tc := range map[string]struct {
+		stack   []uint32
+		change  map[int]func(*stackTable)
+		wantErr error
+	}{
+		"a second mount lands after the first read": {
+			stack:   []uint32{7},
+			change:  map[int]func(*stackTable){1: becomes(7, 8)},
+			wantErr: ErrMountUnidentified,
+		},
+		"a second mount lands after the second read": {
+			stack:   []uint32{7},
+			change:  map[int]func(*stackTable){2: becomes(7, 8)},
+			wantErr: ErrMountUnidentified,
+		},
+		"another mount replaces it after the first read": {
+			stack:   []uint32{7},
+			change:  map[int]func(*stackTable){1: becomes(8)},
+			wantErr: ErrMountUnidentified,
+		},
+		"the upper mount leaves after the first read": {
+			stack:   []uint32{7, 8},
+			change:  map[int]func(*stackTable){1: becomes(7)},
+			wantErr: ErrMountUnidentified,
+		},
+		"another device covers it after the second read": {
+			stack:   []uint32{7},
+			change:  map[int]func(*stackTable){2: func(s *stackTable) { s.covered = covered }},
+			wantErr: covered,
+		},
+		"the table gives no identity": {
+			stack:   []uint32{UnknownID},
+			wantErr: ErrMountUnidentified,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			finding := errors.New("reading the mount table failed once")
+			table := &stackTable{stack: tc.stack, change: tc.change}
+
+			var unmounted []string
+			err := (Guard{Policy: Shared, Table: table}).Unwind(context.Background(), "/dev/x", "/mnt/x", UnknownID, finding,
+				func(_ context.Context, target string) error {
+					unmounted = append(unmounted, target)
+					return nil
+				})
+
+			if !errors.Is(err, finding) {
+				t.Errorf("Unwind = %v, want the guard's finding carried through", err)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("Unwind = %v, want it to also report %v", err, tc.wantErr)
+			}
+			if len(unmounted) != 0 {
+				t.Errorf("unmounted = %v, want the mount left in place", unmounted)
+			}
+		})
+	}
+}
+
 func TestUnwindRunsOnItsOwnContext(t *testing.T) {
 	table := &readerTable{id: 5}
 	ctx, cancel := context.WithCancel(context.Background())

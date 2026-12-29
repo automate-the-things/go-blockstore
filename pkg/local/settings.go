@@ -170,7 +170,7 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", ")),
 			}
 		}
-		opts.Preflight = mode
+		opts.Preflight = PreflightMode(mode)
 	}
 
 	if raw, ok := settings[SettingMountPropagation]; ok && raw != "" {
