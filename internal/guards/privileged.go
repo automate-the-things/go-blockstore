@@ -565,6 +565,8 @@ type commandReader struct {
 	// line counts the lines, and passages has those of the current one.
 	line     int
 	passages []passage
+	// texts has the text of each passage while the line is read, which goes on byte by byte.
+	texts [][]byte
 	// documents has the commands of the here-documents that the line starts.
 	documents []*shellCommand
 	// isContinued: the line ended with a backslash that joins the next to it.
@@ -581,12 +583,15 @@ func (r *commandReader) read(text string) []passage {
 		r.scopes = []*shellScope{{command: &shellCommand{}}}
 	}
 	r.line++
-	r.passages, r.documents, r.isContinued = nil, nil, false
+	r.passages, r.texts, r.documents, r.isContinued = nil, nil, nil, false
 	for i := 0; i < len(text); {
 		i += r.step(text[i:])
 	}
 	if scope := r.scope(); !r.isContinued && scope.quote() == 0 {
 		scope.endCommand()
+	}
+	for i, text := range r.texts {
+		r.passages[i].text = string(text)
 	}
 	return r.passages
 }
@@ -603,9 +608,9 @@ func (r *commandReader) put(text string) {
 	scope := r.scope()
 	if scope.line != r.line {
 		scope.line, scope.at = r.line, len(r.passages)
-		r.passages = append(r.passages, passage{command: scope.command})
+		r.passages, r.texts = append(r.passages, passage{command: scope.command}), append(r.texts, nil)
 	}
-	r.passages[scope.at].text += text
+	r.texts[scope.at] = append(r.texts[scope.at], text...)
 }
 
 // putWord adds text that is also part of the current word.
