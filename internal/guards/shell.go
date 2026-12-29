@@ -111,7 +111,7 @@ type shellReader struct {
 	// read, indent is negative and parent has the indent of the key.
 	inBlock        bool
 	indent, parent int
-	// isContinued: the last line ended with a backslash.
+	// isContinued: the last line ended with a backslash that joins the next to it.
 	isContinued bool
 }
 
@@ -135,22 +135,27 @@ func (r *shellReader) isFailOpen(line string) bool {
 			return true
 		}
 	}
-	return isFailOpen(line)
+	return isFailOpen(text)
 }
 
 // blockScalar is the end of a YAML line that opens a block scalar.
 var blockScalar = regexp.MustCompile(`\s[|>][-+1-9]{0,2}\s*$`)
 
-// shellText returns a line without the indent of its YAML block, and whether a
-// quote can be open across it: in a script always, in YAML within one block
+// shellText returns a line without the indent of its YAML block or the prefixes of
+// its recipe, and whether a quote can be open across it: in a script always, in YAML within one block
 // scalar and in a Makefile within one recipe.
 func (r *shellReader) shellText(line string) (text string, isShell bool) {
 	switch {
 	case hasExt(r.rel, ".sh"):
 		return line, true
 	case !hasExt(r.rel, ".yml", ".yaml"):
-		r.inBlock = strings.HasPrefix(line, "\t") || r.inBlock && r.isContinued
-		r.isContinued = strings.HasSuffix(line, "\\")
+		continues := r.isContinued
+		r.inBlock = strings.HasPrefix(line, "\t") || r.inBlock && continues
+		// Of two backslashes the first one escapes the second.
+		r.isContinued = (len(line)-len(strings.TrimRight(line, "\\")))%2 == 1
+		if !continues {
+			line = withoutRecipePrefixes(line)
+		}
 		return line, r.inBlock
 	case strings.TrimSpace(line) == "":
 		return "", r.inBlock
@@ -165,6 +170,16 @@ func (r *shellReader) shellText(line string) (text string, isShell bool) {
 	code, _, _ := stripShellComment(line, 0)
 	r.inBlock, r.indent, r.parent = blockScalar.MatchString(code), -1, indent
 	return line, false
+}
+
+// withoutRecipePrefixes returns the first line of a recipe command as the shell gets
+// it: Make takes the tab, and every "@", "-" and "+" with the blanks around them, away.
+// Any other line is returned as it is.
+func withoutRecipePrefixes(line string) string {
+	if !strings.HasPrefix(line, "\t") {
+		return line
+	}
+	return strings.TrimLeft(line, "\t @-+")
 }
 
 // isFailOpen reports whether a line swallows an exit status outside a comment.
