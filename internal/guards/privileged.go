@@ -272,7 +272,7 @@ func warnsBefore(before, behind string) bool {
 		return true
 	}
 	clause := lastClause(before)
-	if at := aside.FindStringSubmatchIndex(before); at != nil && !excludedWithin.MatchString(before[at[2]:at[3]]) {
+	if at := aside.FindStringSubmatchIndex(before); len(at) > 3 && !excludedWithin.MatchString(before[at[2]:at[3]]) {
 		if joined := lastClause(before[:at[2]] + before[at[3]:]); !condition.MatchString(joined) {
 			clause = joined
 		}
