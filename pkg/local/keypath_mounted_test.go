@@ -374,7 +374,7 @@ func TestAKeyPathRefusalIsUnwoundWhenTheCallerGaveUp(t *testing.T) {
 	}
 }
 
-// TestAnUnreadableMountIDAloneDoesNotFailAMount: the ID is needed for a rollback only.
+// TestAnUnreadableMountIDAloneDoesNotFailAMount: without required propagation the ID is needed for a rollback only.
 func TestAnUnreadableMountIDAloneDoesNotFailAMount(t *testing.T) {
 	for name, table := range map[string]func(*fakeRunner) MountTable{
 		"a table without IDs": func(runner *fakeRunner) MountTable { return plainMountTable{runner} },
