@@ -42,6 +42,14 @@ const (
 	offering    = `(?:use|run|start|pass|add|set|grant|give|enable|recommend|suggest|offer)\s+(?:\S+\s+){0,6}`
 )
 
+// These take something out of a refusal. An exception can stand on both sides of the
+// flag. The rest of exclusion counts in front of it only, where it makes "do not use
+// anything short of X" ask for the flag.
+const (
+	exception = `(?:except(?:ing)?|other\s+than|apart\s+from|aside\s+from|save\s+for|with\s+the\s+exception\s+of)`
+	exclusion = `(?:` + exception + `|besides|save|short\s+of|(?:less|rather)\s+than|instead\s+of|without)`
+)
+
 // These recognize a warning that applies to the flag. They match lower-case
 // text without quotes or emphasis, split at the flag: "before" patterns end
 // where the flag starts and "after" patterns begin where it ends.
@@ -59,6 +67,14 @@ var (
 	// condition is what keeps an aside from being skipped: "if they do not, on old
 	// nodes, use" is an instruction.
 	condition = regexp.MustCompile(`\b(?:if|when|whenever|where|while)\b`)
+
+	// These find an exclusion in the words that lead up to the flag. "But" also starts a
+	// clause, as in "grant one, but X is not the fix", so by itself it counts only within
+	// the words of a refusal, and elsewhere as "anything but".
+	excludedWithin = regexp.MustCompile(`\b(?:` + exclusion + `|but)\s`)
+	excludedBefore = regexp.MustCompile(`\b` + exclusion + `\s`)
+	exceptedBefore = regexp.MustCompile(`\b` + exception + `\s`)
+	allButBefore   = regexp.MustCompile(`\b(?:(?:any|every|no)(?:thing|\s+\S+)|all|none)\s+but\s+(?:(?:the|a|an)\s+)?$`)
 
 	// rejectedBefore is the flag named as the choice not to make.
 	rejectedBefore = regexp.MustCompile(`\b(?:(?:avoid|without|instead of|rather than)\s+` +
@@ -95,8 +111,7 @@ var (
 	refusedAfter = regexp.MustCompile(`^[^.!?]*?\b(?:do not|dont|never)\s+use\s+(?:it|this)\b`)
 
 	// exceptionBehind limits a refusal, so that the flag is offered for the rest.
-	exceptionBehind = regexp.MustCompile(`\b(?:(?:except(?:ing)?|unless|until)\b|(?:other than|apart from|aside from|save for|` +
-		`with the exception of)\s)|` + turn + `\s*only\s+(?:for|if|when|where|while|during|on|in|to)\b`)
+	exceptionBehind = regexp.MustCompile(`\b(?:` + exception + `|unless|until)\b|` + turn + `\s*only\s+(?:for|if|when|where|while|during|on|in|to)\b`)
 
 	// noDemand is what demandBehind must not take for a demand: a refusal, a condition
 	// that leads to a harm, as in "if you use it", and "pass it the device".
@@ -253,11 +268,11 @@ func warnsBefore(before, behind string) bool {
 	if takenBack(behind) {
 		return false
 	}
-	if nothingOffersBefore.MatchString(before) {
+	if list := nothingOffersBefore.FindString(before); list != "" && !excludedWithin.MatchString(list) {
 		return true
 	}
 	clause := lastClause(before)
-	if at := aside.FindStringSubmatchIndex(before); at != nil {
+	if at := aside.FindStringSubmatchIndex(before); at != nil && !excludedWithin.MatchString(before[at[2]:at[3]]) {
 		if joined := lastClause(before[:at[2]] + before[at[3]:]); !condition.MatchString(joined) {
 			clause = joined
 		}
@@ -267,9 +282,18 @@ func warnsBefore(before, behind string) bool {
 		if strings.HasPrefix(clause[rejected[0]:], "without") && leadsClause.MatchString(lead) && needBehind(behind) {
 			return false
 		}
-		return !negation.MatchString(lead)
+		// "Running without X is not allowed" refuses the absence of the flag.
+		return !negation.MatchString(lead) && !exceptedBefore.MatchString(lead) && !warningAfter.MatchString(behind)
 	}
-	return prohibitedBefore.MatchString(clause)
+	refusal := prohibitedBefore.FindString(clause)
+	return refusal != "" && !excludedWithin.MatchString(refusal)
+}
+
+// isExcluded reports whether the clause that names the flag takes it out of what it
+// says, as in "flags other than X are not allowed". A flag that begins a clause is not.
+func isExcluded(before string) bool {
+	return allButBefore.MatchString(before) ||
+		!clauseStart.MatchString(before) && excludedBefore.MatchString(lastClause(before))
 }
 
 // lastClause returns the end of text that a negation in it can reach.
@@ -311,6 +335,9 @@ func takenBack(behind string) bool {
 // a later clause can limit an offer, as in "use X for this, but do not use it for
 // that". There it counts only behind a harm that the flag itself is said to do.
 func warnsAfter(before, behind string) bool {
+	if isExcluded(before) {
+		return false
+	}
 	if warning := warningAfter.FindStringIndex(behind); warning != nil {
 		return !takenBack(behind[warning[1]:])
 	}
