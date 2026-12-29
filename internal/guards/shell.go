@@ -93,25 +93,28 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 }
 
 // shellReader follows the shell text of one file from line to line. It is no
-// shell parser. It does not see:
+// shell parser. Inside "$( )" within double quotes the quoting starts afresh. Where the
+// end of such a substitution is not sure, no comment is taken away any more until the
+// script, the block or the recipes end. So a swallow is reported there, and so is a
+// comment that mentions one. That is the case behind a "case", whose patterns have a
+// lone ")", behind a backquote, and behind the rest of what losesTrack names.
 //
-//   - a quote inside "$( )" within double quotes, nor \' within $' '. Each can
-//     turn inside and outside round until the next quote, or the block, ends.
+// It does not see:
+//
+//   - a quote inside "` `" within double quotes, nor \' within $' ' outside a quoted
+//     substitution. Each can turn inside and outside round until the next quote, or
+//     the block, ends.
 //   - a quote that spans lines of a here-document, or lines of YAML outside a
 //     block scalar.
-//   - a here-document whose operator and "$(" are on two lines of one quote.
+//   - a here-document whose operator and "`" are on two lines of one quote.
 //   - a swallow behind a "#" that starts a word in a quote which the line opens,
 //     closed or not, when a quote is wrongly taken as open where the line starts.
 //   - in a Makefile, what .RECIPEPREFIX changes, nor that a line with a tab is no
 //     recipe when no rule is open. Such a line is read as a recipe.
 type shellReader struct {
 	rel string
-	// quote is the one that the lines so far leave open, or 0.
-	quote byte
-	// inWord: the last line ends within an unquoted word, which the next one carries on.
-	inWord bool
-	// documents has the ends of the here-documents that are still to come.
-	documents []string
+	// shell is what the shell text so far leaves open.
+	shell shellState
 	// inBlock: the last line was in a YAML block scalar, or opened one, or was in
 	// a recipe. A YAML block has the indent of its first line; until that is
 	// read, indent is negative and parent has the indent of the key.
@@ -140,23 +143,24 @@ func (r *shellReader) readText(text string, isShell bool) bool {
 	switch {
 	case !isShell:
 		r.closeShell()
-	case len(r.documents) > 0:
-		r.inWord = false
+	case r.shell.isLost:
+		return swallowsExit(text)
+	case len(r.shell.documents) > 0:
+		r.shell.inWord = false
 		// The body has no quotes. Leading tabs are dropped for "<<-".
-		if strings.TrimLeft(text, "\t") == r.documents[0] {
-			r.documents = r.documents[1:]
+		if strings.TrimLeft(text, "\t") == r.shell.documents[0] {
+			r.shell.documents = r.shell.documents[1:]
 		}
 	default:
-		var code string
-		code, r.quote, r.inWord, r.documents = stripShellComment(text, r.quote, r.inWord)
-		return swallowsExit(code)
+		r.shell.isMake = !hasExt(r.rel, ".sh", ".yml", ".yaml")
+		return swallowsExit(stripShellComment(text, &r.shell))
 	}
 	return isFailOpen(text)
 }
 
 // closeShell forgets what the shell text so far leaves open.
 func (r *shellReader) closeShell() {
-	r.quote, r.inWord, r.documents = 0, false, nil
+	r.shell = shellState{}
 }
 
 // These recognize the lines of a Makefile that are no rule. They match text whose
@@ -331,8 +335,7 @@ func (r *shellReader) shellText(line string) (text string, isShell bool) {
 	if r.inBlock && r.indent >= 0 && indent >= r.indent {
 		return line[r.indent:], true
 	}
-	code, _, _, _ := stripShellComment(line, 0, false)
-	r.inBlock, r.indent, r.parent = blockScalar.MatchString(code), -1, indent
+	r.inBlock, r.indent, r.parent = blockScalar.MatchString(stripLineComment(line)), -1, indent
 	return line, false
 }
 
@@ -349,8 +352,7 @@ func withoutRecipePrefixes(line string) string {
 // isFailOpen reports whether a line swallows an exit status outside a comment.
 // Text that a line only prints counts, because another file can run it.
 func isFailOpen(line string) bool {
-	code, _, _, _ := stripShellComment(line, 0, false)
-	return swallowsExit(code)
+	return swallowsExit(stripLineComment(line))
 }
 
 // swallowsExit reports whether code has one of the failOpenPatterns.
@@ -361,48 +363,205 @@ func swallowsExit(code string) bool {
 // hereDocument is the operator of a here-document and the word that ends it.
 var hereDocument = regexp.MustCompile(`^<<-?[ \t]*(?:\\?([A-Za-z_][\w.-]*)|'([^']+)'|"([^"]+)")`)
 
+// These are what shellState.open can have besides the two quotes.
+const (
+	substitution = '$' // "$( )"
+	arithmetic   = '+' // "$(( ))"
+	subshell     = '(' // any other "( )" in a substitution
+	group        = '-' // "( )" in arithmetic
+	expansion    = '{' // "${ }" in a substitution
+)
+
+// shellState is what a line of shell text leaves open for the next one.
+type shellState struct {
+	// open has the quotes and brackets that are open, the outer one first. Brackets are
+	// followed only inside a double quote, so the first one is always a quote.
+	open []byte
+	// inWord: the line ends within an unquoted word, which the next one carries on.
+	inWord bool
+	// documents has the ends of the here-documents that are still to come.
+	documents []string
+	// isLost: what is open is no longer known.
+	isLost bool
+	// isMake: the text is a recipe, where "$$" stands for "$", and "$(x)" is Make's own.
+	isMake bool
+	// isPlain: the text is a line by itself that need not be shell, as in YAML, whose
+	// double quote is no quote of the shell. No substitution is followed in it.
+	isPlain bool
+}
+
+// top returns what was opened last, or 0.
+func (s *shellState) top() byte {
+	if len(s.open) == 0 {
+		return 0
+	}
+	return s.open[len(s.open)-1]
+}
+
+func (s *shellState) push(opened byte) { s.open = append(s.open, opened) }
+
+func (s *shellState) pop() { s.open = s.open[:len(s.open)-1] }
+
+// inSubstitution reports whether the text is inside a "$( )" within double quotes.
+func (s *shellState) inSubstitution() bool { return len(s.open) > 1 }
+
+// isCode reports whether a command, and so a comment, can stand here.
+func (s *shellState) isCode() bool {
+	top := s.top()
+	return top == 0 || top == substitution || top == subshell
+}
+
+// stripLineComment is stripShellComment for a line by itself.
+func stripLineComment(line string) string {
+	return stripShellComment(line, &shellState{isPlain: true})
+}
+
 // stripShellComment returns the part of a line that is executed: everything
 // before a "#" that starts a word outside quotes. Any other "#", as in "$#",
-// "${#list[@]}" or a quoted string, is part of the command.
-//
-// quote is the one that is open where the line starts, or 0, and open is the one
-// that is open where it ends. inWord tells that the line carries on an unquoted word
-// of the line before it, and goesOn that the next line does so with this one.
-// documents has the ends of the here-documents that the line starts.
-func stripShellComment(line string, quote byte, inWord bool) (code string, open byte, goesOn bool, documents []string) {
-	wordStart := !inWord
+// "${#list[@]}" or a quoted string, is part of the command. state is what is open where
+// the line starts, and is changed to what is open where it ends.
+func stripShellComment(line string, state *shellState) string {
+	wordStart := !state.inWord
+	state.inWord = false
 	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if c == '<' && startsDocument(line[:i], quote) {
+		if state.losesTrack(line, i, wordStart) {
+			state.isLost = true
+			return line
+		}
+		c, top := line[i], state.top()
+		if c == '<' && state.startsDocument(line[:i]) {
 			if word := hereDocument.FindStringSubmatch(line[i:]); word != nil {
-				documents = append(documents, word[1]+word[2]+word[3])
+				state.documents = append(state.documents, word[1]+word[2]+word[3])
 			}
 		}
 		switch {
-		case c == '\\' && quote != '\'':
+		case c == '\\' && top != '\'':
 			if i == len(line)-1 { // it joins the next line to this one
-				return line, quote, quote == 0 && !wordStart, documents
+				state.inWord = state.isCode() && !wordStart
+				return line
 			}
 			i++ // the next character is literal
-		case quote != 0:
-			if c == quote {
-				quote = 0
+			if state.isMake && strings.HasPrefix(line[i:], "$$") {
+				i++
 			}
-		case c == '\'' || c == '"':
-			quote = c
-		case c == '#' && wordStart:
-			return line[:i], 0, false, documents
+			wordStart = false
+			continue
+		case c == '#' && wordStart && state.isCode():
+			return line[:i]
+		case c == '$':
+			if end := state.readDollar(line, i); end > i {
+				i = end - 1
+				wordStart = line[i] == '('
+				continue
+			}
+		default:
+			state.readMark(c)
 		}
-		wordStart = quote == 0 && strings.IndexByte(" \t;&|()<>", c) >= 0
+		if top == arithmetic && c == ')' {
+			i++ // the second one of "))"
+		}
+		// "$(a)#b" is one word.
+		wordStart = state.isCode() && strings.IndexByte(" \t;&|()<>", c) >= 0 &&
+			(c != ')' || top != substitution && top != arithmetic)
 	}
-	return line, quote, false, documents
+	return line
 }
+
+// readMark opens or closes what the quote or bracket c stands for.
+func (s *shellState) readMark(c byte) {
+	top := s.top()
+	switch {
+	case (c == '\'' || c == '"') && c == top:
+		s.pop()
+	case c == '\'' && top != '"', c == '"' && top != '\'':
+		s.push(c)
+	case !s.inSubstitution() || top == '\'' || top == '"':
+	case top == expansion:
+		if c == '}' {
+			s.pop()
+		}
+	case c == ')':
+		s.pop()
+	case c == '(' && (top == arithmetic || top == group):
+		s.push(group)
+	case c == '(':
+		s.push(subshell)
+	}
+}
+
+// readDollar reads what the "$" at start begins within double quotes, and returns where
+// the text goes on. It returns start for a "$" that is like any other character.
+func (s *shellState) readDollar(line string, start int) int {
+	if s.isPlain || len(s.open) == 0 || s.open[0] != '"' {
+		return start
+	}
+	dollar, rest := "$", line[start:]
+	if s.isMake {
+		dollar = "$$"
+	}
+	next := start + len(dollar)
+	switch {
+	case !strings.HasPrefix(rest, dollar):
+		if s.inSubstitution() { // the shell does not see the text of a reference
+			return referenceEnd(line, start)
+		}
+		return start
+	case s.top() == '\'':
+	case strings.HasPrefix(rest, dollar+dollar): // the number of the process
+		return next + len(dollar)
+	case strings.HasPrefix(rest, dollar+"(("):
+		s.push(arithmetic)
+		return next + 2
+	case strings.HasPrefix(rest, dollar+"("):
+		s.push(substitution)
+		return next + 1
+	case strings.HasPrefix(rest, dollar+"{") && s.inSubstitution():
+		s.push(expansion)
+		return next + 1
+	}
+	return next
+}
+
+// losesTrack reports whether the text from at on, inside a substitution, is something
+// that can move its end in a way that is not followed here.
+func (s *shellState) losesTrack(line string, at int, wordStart bool) bool {
+	if !s.inSubstitution() {
+		return false
+	}
+	top, before, rest := s.top(), line[:at], line[at:]
+	inQuote := top == '\'' || top == '"'
+	switch line[at] {
+	case '`':
+		return top != '\''
+	case '\'':
+		if top == '\'' { // in $' ' the backslash escapes the quote
+			start := strings.LastIndexByte(before, '\'')
+			return strings.HasSuffix(before, `\`) && (start < 0 || strings.HasSuffix(before[:start], "$"))
+		}
+		return top == expansion && s.open[len(s.open)-2] == '"' // a character, as in "${a:-it's}"
+	case '\\': // "\$(x)" in a recipe escapes the text that Make puts there
+		return s.isMake && strings.HasPrefix(rest, `\$`) && !strings.HasPrefix(rest, `\$$`)
+	case 'c': // the word may be no keyword, which is not looked at
+		return wordStart && !inQuote && top != expansion && caseWord.MatchString(rest)
+	case '#': // "$((" that starts a subshell, or a pattern as in "!(a)#b"
+		return wordStart && (top == arithmetic || top == group || s.isCode() && strings.HasSuffix(before, ")"))
+	case ')': // "$((" that starts a subshell
+		return top == arithmetic && !strings.HasPrefix(rest, "))")
+	case '<':
+		return s.isCode() && strings.HasPrefix(rest, "<<") && !strings.HasPrefix(rest, "<<<") &&
+			!strings.HasSuffix(before, "<") && (!s.startsDocument(before) || !hereDocument.MatchString(rest))
+	}
+	return false
+}
+
+// caseWord is the keyword that starts a "case".
+var caseWord = regexp.MustCompile(`^case(?:[\s\\]|$)`)
 
 // startsDocument reports whether "<<" after before can start a here-document: it
 // is no here-string and no shift, and a command stands there.
-func startsDocument(before string, quote byte) bool {
+func (s *shellState) startsDocument(before string) bool {
 	if strings.HasSuffix(before, "<") || strings.Contains(before, "((") {
 		return false
 	}
-	return quote == 0 || quote == '"' && (strings.Contains(before, "$(") || strings.Contains(before, "`"))
+	return s.isCode() || s.top() == '"' && !s.inSubstitution() && strings.Contains(before, "`")
 }
