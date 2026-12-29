@@ -630,3 +630,54 @@ func requireReportedLines(t *testing.T, name, text string, above int, want []int
 		t.Errorf("reported lines = %v, want %v in %q", got, want, text)
 	}
 }
+
+// TestFailOpenReadsAQuotedScalar gives the same script in each style of quotes that YAML
+// has.
+func TestFailOpenReadsAQuotedScalar(t *testing.T) {
+	inDouble := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+	for name, tc := range map[string]struct {
+		script string
+		want   []int
+	}{
+		"a swallow":                          {`check || true`, []int{1}},
+		"a swallow behind a quote":           {`check "a # b" || true`, []int{1}},
+		"a swallow behind a single quote":    {`check 'a # b' || true`, []int{1}},
+		"a swallow behind a word":            {`check a#b || true`, []int{1}},
+		"a swallow behind a count":           {`check $# || true`, []int{1}},
+		"a swallow behind an escape":         {`check \# || true`, []int{1}},
+		"a swallow behind a substitution":    {`check $(name)#b || true`, []int{1}},
+		"a swallow behind a list":            {`a=(b)#c || true`, []int{1}},
+		"a swallow behind a $' '":            {`check $'a\'b' 'c # d' || true`, []int{1}},
+		"a swallow behind backquotes":        {"check \"`name \"a # b\"`\" || true", []int{1}},
+		"a swallow in front of a comment":    {`check || true # why`, []int{1}},
+		"a comment that mentions one":        {`check # not || true`, nil},
+		"no swallow":                         {`check "it's"`, nil},
+		"a swallow with a reason in a quote": {`check || true # guard:fail-open it is a probe`, nil},
+	} {
+		for style, scalar := range map[string]string{
+			"single quotes": "'" + strings.ReplaceAll(tc.script, "'", "''") + "'",
+			"double quotes": `"` + inDouble.Replace(tc.script) + `"`,
+		} {
+			for place, line := range map[string]string{
+				"with a key":               "run: " + scalar,
+				"as a list item":           "  - run: " + scalar,
+				"with a comment behind it": "  - run: " + scalar + " # it's not || true",
+			} {
+				t.Run(name+" in "+style+" "+place, func(t *testing.T) { requireReportedLines(t, "a.yml", line+"\n", 0, tc.want) })
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"a swallow behind a comment and a line end": {`run: "true # why\ncheck || true"`, []int{1}},
+		"a comment behind a line end":               {`run: "check\n# not || true"`, nil},
+		"an escape that is not known":               {`run: "check \x41 # b || true"`, []int{1}},
+		"a quote that does not end":                 {`run: "check # b || true`, []int{1}},
+		"text behind the quote":                     {`run: "check" || true`, []int{1}},
+		"a script on the next lines":                {"run: \"check\"\nnext: |\n  a 'b\n  # c' || true", []int{4}},
+	} {
+		t.Run(name, func(t *testing.T) { requireReportedLines(t, "a.yml", tc.text+"\n", 0, tc.want) })
+	}
+}
