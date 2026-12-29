@@ -5,7 +5,9 @@
 # fetched from github.com. Divergence outside the CUSTOMIZE blocks below is a
 # defect.
 #
-# ONE DELIBERATE DIVERGENCE, AHEAD OF THE TEMPLATE (#30): the four tool-install
+# THREE DELIBERATE DIVERGENCES FROM THE TEMPLATE.
+#
+# 1. AHEAD OF THE TEMPLATE (#30): the four tool-install
 # steps (golangci-lint, actionlint, gosec, govulncheck) no longer install over
 # the binaries the ci-runner image bakes. Template v1.12 still installs all four
 # unconditionally, so a straight re-copy of the template WOULD REVERT THIS and
@@ -13,12 +15,25 @@
 # forward on the next template sync, or take it from the template once the
 # template adopts it.
 #
-# v1.14/v1.15 (automatethethings#207, #209, #211): every job starts at once, so
-# a run takes as long as its slowest job. lint, build, security and test have
-# no `needs`; CI Gate, the one required check, needs every job and fails closed
-# on any result but success. This supersedes v1.9's staged ordering. push runs
-# on main only: automerge.yml v7's merge trains are PRs from merge-train/* and
-# get their CI from pull_request like any PR.
+# 2. BEHIND THE TEMPLATE (#107): `merge_group` and the docs-only path are the
+# template's idea in this file's own small form, the `changes` job. The template
+# does it in `preflight`. Drop this one at the template port, but keep its one
+# rule the template lacks: a file under a testdata/ directory, or a *.go file,
+# is never documentation. internal/guards/testdata/*/DEPLOY.md are fixtures.
+#
+# 3. NO actions/checkout (#107): it prints the names of files as git does, and the
+# host can take a command in one for its own. Lint, build, security and test begin
+# with the steps `Fetch the commit` and `Check out the commit` instead, and `changes` fetches commits only.
+# A re-copy of the template would bring the action back, and the guards would fail.
+#
+# v1.14/v1.15 (automatethethings#207, #209, #211): lint and changes start at
+# once. build, security and test need only `changes`, which takes seconds, and
+# skip when a pull request changes nothing but documentation. CI Gate, the one
+# required check, needs every job and fails closed on any result but success,
+# except that skip. This supersedes v1.9's staged ordering. push runs on main
+# only: automerge.yml v7's merge trains are PRs from merge-train/* and get their
+# CI from pull_request like any PR, and a merge queue entry gets its CI from
+# merge_group.
 #
 # `fips` and `trivy` live in nightly.yml, not here (owner ruling 2026-08-20):
 # both verify slow-moving properties, and neither gates a merge. They are
@@ -37,13 +52,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue waits for CI Gate on the queue entry's own commit (#107).
+  # Every job runs there: the docs-only path is for pull_request alone.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:                    # re-fire a whole workflow; also the
                                         # only retry when a run was never
                                         # created
 
+# Lint, Build and Test run the code of a pull request, and in the merge queue
+# they do so before the merge. Only Security, which uploads findings, has more.
 permissions:
   contents: read
-  security-events: write
 
 env:
   # CUSTOMIZE (go-blockstore, #68): equal to the `go` directive in go.mod.
@@ -55,7 +75,7 @@ env:
   # go1.27.1 into the toolcache and bakes golangci-lint v2.14.0 built with
   # go1.27.1 (see the lint job below). The Makefile reads the same number from
   # go.mod for `make test-container`.
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
   COVERAGE_THRESHOLD: 90      # CUSTOMIZE: per testing-guidelines.md. The tree is at 100% today
 
   # CUSTOMIZE (go-blockstore): the build tags every go invocation below
@@ -78,26 +98,366 @@ env:
   BUILD_TAGS: 'drbd'
 
 jobs:
-  # No job has `needs` (v1.14): all of them start at once.
+  # Is every changed file documentation? If so, build, security and test skip
+  # and CI Gate accepts the skip (#107). Not `paths-ignore`: the workflow would
+  # not run at all, and the required CI Gate would never report.
+  #
+  # Two lists of files must both hold documentation only: what the branch
+  # changed since it left the base, and what its merge changes on the base.
+  # They differ when the base renamed a file the branch edits: a page there can
+  # be a fixture here. The merge is the commit that GitHub starts the run for; Gitea
+  # starts it for the head, and the job computes the merge.
+  #
+  # Any doubt is `false`, which runs everything: another event, the label
+  # `ci:full`, labels that are missing or that jq cannot read as a list in which
+  # each has a name, a fetch that failed, a commit that is neither this head nor its
+  # merge into the event's base, a merge with a conflict or that git cannot compute, a
+  # branch with no merge base or more than one, a diff that fails or is empty, a
+  # list of files that cannot be written or read to its end. The label is read from
+  # the event, so put it on before the push that should run in full; a re-run reads
+  # the old event.
+  # internal/guards/ci_workflow_run_test.go runs all of this, and
+  # ci_workflow_test.go beside it checks the structure.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    # The backstop, for what the deadline of the fetch does not cover.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      # Only a pull request without `ci:full` has a diff to read. That takes commits
+      # and no files, so this is not actions/checkout, which prints what git prints:
+      # the names of files that it removes or cannot write, and the title of the
+      # commit. The host would take a command in one of them for its own.
+      #
+      # guard:fail-open a fetch that fails leads to more CI, not less: the
+      # step below reads its outcome and answers `false`. A job that failed here
+      # would run build, security and test too, but turn CI Gate red.
+      - name: Fetch the commits
+        id: fetch
+        continue-on-error: true
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+        env:
+          LC_ALL: C                   # see the step below
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          COMMIT: ${{ github.sha }}   # the merge on GitHub, the head on Gitea
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+          GIT_NO_LAZY_FETCH: 1        # see the step below
+          FETCH_SECONDS: 60
+        run: |
+          set -euo pipefail
+          # The same as in the step below, which says why.
+          show() {
+            local text
+            printf -v text '%q' "$2"
+            printf '%s: %s\n' "$1" "${text//'##['/'##\['}"
+          }
+          # limited runs a command for FETCH_SECONDS at most, and then answers 124. A
+          # server that stalls would hold back every job that waits for this one. With
+          # `set -m` the command has a process group of its own, so what it started ends
+          # with it, also what ignores the first signal. The second group watches the
+          # time. Until that is over a signal ends it, and it must have no trap for that:
+          # bash would wait for a `sleep` that began after the signal.
+          limited() {
+            local pid watch status=0
+            set -m
+            "$@" &
+            pid=$!
+            {
+              sleep "$FETCH_SECONDS"
+              trap '' TERM
+              kill -TERM -- "-$pid"
+              sleep 2
+              kill -KILL -- "-$pid" || exit 0
+            } > /dev/null 2>&1 &
+            watch=$!
+            set +m
+            wait "$pid" 2> /dev/null || status=$?
+            kill -TERM -- "-$watch" 2> /dev/null || status=$?
+            if wait "$watch" 2> /dev/null; then
+              status=124
+            fi
+            # A `sleep` that was just starting can miss the signal, and the command can
+            # end before what it started. Mostly there is nothing left to end.
+            kill -KILL -- "-$watch" "-$pid" 2> /dev/null || return "$status"
+            return "$status"
+          }
+          # git runs this when the server wants to know who asks. The token is in no
+          # argument and in no file. The empty helper comes first and drops those of
+          # the host, which could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # From here on, every git command of the job works in this repository. The
+          # runner empties RUNNER_TEMP for each job.
+          GIT_DIR=$(mktemp -d "${RUNNER_TEMP:?}/commits.XXXXXX")
+          export GIT_DIR
+          printf 'git_dir=%s\n' "$GIT_DIR" >> "$GITHUB_OUTPUT"
+          # No hook of the host runs, which would have the token. A setting on the command
+          # line wins over a file and over the environment.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          # Of the merge and its parents the step below reads the names of files, and no file:
+          # a server that can leave the contents out does so. To compute a merge git reads
+          # them, so for the head everything comes.
+          filter=
+          if [ "$COMMIT" != "$HEAD" ]; then
+            filter=--filter=blob:none
+          fi
+          # HEAD becomes the commit of the event, as a checkout would leave it.
+          # The output goes to a file: a process that git started in a session of its own
+          # is out of reach of the deadline, and could hold a pipe open after it.
+          status=0
+          (
+            hookless init --quiet --bare &&
+            limited hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+              fetch --quiet --no-tags ${filter:+"$filter"} "${SERVER%/}/$REPOSITORY" "$BASE" "$HEAD" "$COMMIT" &&
+            hookless update-ref --no-deref HEAD "$COMMIT"
+          ) > "$GIT_DIR/said" 2>&1 < /dev/null || status=$?
+          said=$(< "$GIT_DIR/said")
+          if [ -n "$said" ]; then
+            show "git said" "$said"
+          fi
+          if [ "$status" = 124 ]; then
+            echo "::warning::the fetch did not end in $FETCH_SECONDS seconds and was stopped"
+          fi
+          exit "$status"
+
+      - name: Is every changed file documentation?
+        id: classify
+        env:
+          # File names are bytes. In UTF-8, bash takes the NUL after a broken
+          # character for a part of it, and loses the next name.
+          LC_ALL: C
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          # `false` for an event without labels too, so the step checks LABELS.
+          CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels) }}
+          FETCH: ${{ steps.fetch.outcome }}   # not `conclusion`, which hides a failure
+          GIT_DIR: ${{ steps.fetch.outputs.git_dir }}
+          # git would fetch a file that is not there when it wants to read one, without
+          # the token and without a deadline. It must fail instead, which leads to full
+          # CI. A git before 2.45 may not know the first variable; the second one lets
+          # it use no protocol.
+          GIT_NO_LAZY_FETCH: 1
+          GIT_ALLOW_PROTOCOL: none
+        run: |
+          set -euo pipefail
+          # The host can set this option of bash, and then DOCS/tool.sh is under docs/.
+          shopt -u nocasematch
+          docs_only=false
+          dir=
+          # The host takes a line that starts with `::`, or holds `##[`, as a
+          # command, and a file name can hold a newline. %q leaves one line, but
+          # not every `[` escaped. Then printf and not echo, which reads the escapes
+          # again where the host sets the option xpg_echo of bash.
+          show() {
+            local text
+            printf -v text '%q' "$2"
+            printf '%s: %s\n' "$1" "${text//'##['/'##\['}"
+          }
+          # No hook, as in the step before.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          if [ "$EVENT" != pull_request ]; then
+            echo "event $EVENT: full CI"
+          elif [ "$CI_FULL_LABEL" != false ]; then
+            echo "label ci:full: full CI"
+          # Only an array in which every entry has a name can be without the label.
+          # What jq complains about can be text of a label: see `show`.
+          elif ! named=$(jq -n 'env.LABELS | fromjson | type == "array" and all(.[].name; type == "string" and . != "")' 2>&1) || [ "$named" != true ]; then
+            echo "::warning::could not read the labels of the event: full CI"
+            show "jq said" "$named"
+          elif [ "$FETCH" != success ]; then
+            echo "::warning::the fetch ended in $FETCH: full CI"
+          # The bare HEAD is git's, the commit of the event.
+          elif ! merge=$(hookless rev-parse HEAD) || ! parents=$(hookless show --no-patch --format=%P HEAD); then
+            echo "::warning::could not read the commit of the event: full CI"
+          elif [ "$merge" != "$HEAD" ] && [ "$parents" != "$BASE $HEAD" ]; then
+            echo "::warning::the commit of the event is neither $HEAD nor its merge into $BASE: full CI"
+          # The runner empties RUNNER_TEMP for each job. If it is not set or empty,
+          # `:?` fails, so nothing is made in the root directory.
+          elif ! dir=$(mktemp -d "${RUNNER_TEMP:?}/classify.XXXXXX"); then
+            echo "::warning::could not make a temporary directory: full CI"
+          # The head is no merge: compute it. Fails on a conflict, and before git 2.38.
+          # What git complains about can be text of the pull request: see `show`.
+          elif [ "$merge" = "$HEAD" ] && ! merge=$(hookless merge-tree --write-tree "$BASE" "$HEAD" 2>> "$dir/stderr"); then
+            echo "::warning::could not merge $HEAD into $BASE: full CI"
+          # Of two merge bases git would take one, and only the other may show a Go file.
+          elif ! fork=$(hookless merge-base --all "$BASE" "$HEAD" 2>> "$dir/stderr") || [[ ! "$fork" =~ ^[0-9a-f]+$ ]]; then
+            echo "::warning::$BASE and $HEAD do not have exactly one merge base: full CI"
+          # --no-renames: a Go file renamed to .md also lists the Go file.
+          # --ignore-submodules=none: a setting of git can hide a submodule that moved.
+          # -z: the real names, each ended by a NUL. No variable can hold that.
+          elif ! hookless diff --name-only -z --no-renames --ignore-submodules=none "$fork" "$HEAD" > "$dir/branch" 2>> "$dir/stderr"; then
+            echo "::warning::could not diff $fork with $HEAD: full CI"
+          elif ! hookless diff --name-only -z --no-renames --ignore-submodules=none "$BASE" "$merge" > "$dir/merge" 2>> "$dir/stderr"; then
+            echo "::warning::could not diff $BASE with the merge: full CI"
+          elif [ ! -s "$dir/branch" ] || [ ! -s "$dir/merge" ]; then
+            echo "empty diff: full CI"
+          # The last NUL makes an empty name, which git never lists: the end.
+          elif ! { cat "$dir/branch" "$dir/merge" && printf '\0'; } > "$dir/all"; then
+            echo "::warning::could not write the list of files: full CI"
+          else
+            while IFS= read -r -d '' f; do
+              if [ -z "$f" ]; then
+                docs_only=true
+                break
+              fi
+              # The first pattern that matches wins, so the exceptions lead.
+              case "$f" in
+                *.go|testdata/*|*/testdata/*) doc=false ;;
+                *.md|docs/*)                  doc=true ;;
+                *)                            doc=false ;;
+              esac
+              if [ "$doc" != true ]; then
+                show "not documentation" "$f"
+                break
+              fi
+            done < "$dir/all" || echo "::warning::could not read the list of files: full CI"
+          fi
+          # Without a directory this would be /stderr, a file of the host.
+          if [ -n "$dir" ] && [ -s "$dir/stderr" ]; then
+            show "git said" "$(cat "$dir/stderr")"
+          fi
+          echo "docs_only=$docs_only"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+  # No `needs` and no condition: a docs-only pull request runs this job too,
+  # because the guards below scan Markdown.
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      # In place of actions/checkout, which prints what git prints: see the first
+      # step of `changes`. Four jobs begin with these two steps, with the same text;
+      # internal/guards/ci_workflow_test.go compares them. A fetch or a checkout that
+      # fails is an error here, and not a reason for more CI.
+      #
+      # They leave what the steps below need: the files and a .git directory, with a
+      # detached HEAD at the commit of the event and no branch or tag. The remote
+      # `origin` has the address of the repository and no credential: the host reads
+      # it to link a problem that a step reports to its line in the source.
+      - name: Fetch the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          workspace=$here
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot. The path can hold a newline, so it goes to the later
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
+          delimiter=$(od -An -N16 -tx1 /dev/urandom)
+          delimiter=${delimiter//[[:space:]]/}
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
+            printf '%s\n' "$workspace"
+            echo "$delimiter"
+          } >> "${GITHUB_ENV:?}"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
-
-      - name: Check formatting
-        run: |
-          UNFORMATTED=$(gofmt -l .)
-          if [ -n "${UNFORMATTED}" ]; then
-            echo "Files not formatted:"; echo "${UNFORMATTED}"; exit 1
-          fi
-
-      - name: Vet
-        run: go vet -tags="${BUILD_TAGS}" ./...
 
       # The whole-tree scanners (#47). This job is the gate `make lint` mirrors,
       # and `lint` depends on `guards`, so without this step the scanners would
@@ -112,14 +472,44 @@ jobs:
       # It prints the EXAMINED counts on a passing run, so the log carries the
       # evidence that the sweep read something. A sweep that printed nothing is
       # what opened #47, and it read as clean.
+      #
+      # FIRST, so that no step before it can change what it runs or where: this
+      # is what a docs-only pull request still needs from this job. The commands
+      # and their place are checked by internal/guards/ci_workflow_test.go.
       - name: Guards
         run: |
+          # The commands of this step print names from the tree, and a name can
+          # hold a command for the host: `::error::` after a newline, or
+          # `##[error]`. From here to the end of the step the host obeys none, but
+          # for the token, which nobody can guess. Into one stream, because the
+          # host can read stderr ahead of stdout. Every step of every job that runs
+          # a tool over the tree starts with the same three lines.
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           go run ./internal/guards/cmd/guards
           # …and prove the scanners can still fire, against fixtures that hold
           # each violation. The line above only asks whether the tree is clean;
           # a clean answer from a scanner nobody has watched fail is the defect
           # itself. No -run filter on purpose: one matching nothing prints ok.
           go test -count=1 ./internal/guards/
+
+      - name: Check formatting
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          # Both streams: gofmt names a file it cannot parse on stderr.
+          if ! UNFORMATTED=$(gofmt -l . 2>&1) || [ -n "${UNFORMATTED}" ]; then
+            echo "Files not formatted, or gofmt failed: ${UNFORMATTED}"; exit 1
+          fi
+
+      - name: Vet
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          go vet -tags="${BUILD_TAGS}" ./...
 
       # PREFER THE BAKED BINARY; NEVER INSTALL OVER IT (#30).
       #
@@ -201,7 +591,11 @@ jobs:
       # tags from `run.build-tags` in that file, not from BUILD_TAGS: the two
       # must be kept in step by hand when a provider tag is added.
       - name: golangci-lint
-        run: golangci-lint run --timeout=5m ./...
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          golangci-lint run --timeout=5m ./...
 
       # devops.md §4 puts actionlint in `make lint`, and this job is the gate
       # that `make lint` mirrors — without it the workflows themselves are the
@@ -267,20 +661,144 @@ jobs:
         run: ./scripts/install-shellcheck.sh "$(go env GOPATH)/bin"
 
       - name: actionlint
-        run: actionlint
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          actionlint
 
   build:
     name: Build
+    needs: changes
+    # Skipped when the run is canceled, or when `changes` succeeded and said
+    # `true`. One that failed has decided nothing, whatever it said before, and
+    # without a status function here its failure would skip this job. Security
+    # and Test have the same condition.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      # The same step as in lint, which says why.
+      - name: Fetch the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          workspace=$here
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot. The path can hold a newline, so it goes to the later
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
+          delimiter=$(od -An -N16 -tx1 /dev/urandom)
+          delimiter=${delimiter//[[:space:]]/}
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
+            printf '%s\n' "$workspace"
+            echo "$delimiter"
+          } >> "${GITHUB_ENV:?}"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Build all packages
-        run: go build -tags="${BUILD_TAGS}" ./...
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          go build -tags="${BUILD_TAGS}" ./...
 
       # The tag convention's core claim: a binary built WITHOUT the provider
       # tags still compiles, and a package whose files are all excluded is an
@@ -289,6 +807,9 @@ jobs:
       # claim is tested.
       - name: Build with no build tags
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           go build ./...
           go vet ./...
 
@@ -297,8 +818,13 @@ jobs:
 
   security:
     name: Security
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
-    # No `needs` (v1.14): starts with lint and build, not after them.
+    permissions:                # replaces the workflow's, so it names both
+      contents: read
+      security-events: write    # upload the gosec findings
+    # Needs only `changes`: starts with build and test, not after lint or them.
     # THE GO TOOLCHAIN IS CGROUP-UNAWARE. Inside a job container capped at
     # 16 GB, `nproc` still reports the HOST's cores and /proc/meminfo the
     # HOST's memory, so gosec defaults to a worker per host core and the GC has
@@ -312,7 +838,117 @@ jobs:
       GOMEMLIMIT: 10GiB
       GOMAXPROCS: 8
     steps:
-      - uses: actions/checkout@v6
+      # The same step as in lint, which says why. This token can write findings.
+      - name: Fetch the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          workspace=$here
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot. The path can hold a newline, so it goes to the later
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
+          delimiter=$(od -An -N16 -tx1 /dev/urandom)
+          delimiter=${delimiter//[[:space:]]/}
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
+            printf '%s\n' "$workspace"
+            echo "$delimiter"
+          } >> "${GITHUB_ENV:?}"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -381,6 +1017,9 @@ jobs:
         # job summary, which is all the Gitea API exposes. Fail-closed either
         # way; this only says which.
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           set +e
           gosec -concurrency 4 -fmt=sarif -out=gosec.sarif -stdout -verbose=text \
             ${BUILD_TAGS:+-tags=${BUILD_TAGS}} \
@@ -389,6 +1028,10 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -gt 128 ]; then
+            # gosec has ended, so the host may obey again: the next lines are this
+            # step's own. The empty line ends one that gosec left half written.
+            echo
+            echo "::${token//[[:space:]]/}::"
             echo "::error::gosec was KILLED by signal $((rc - 128)) — this is NOT a security finding."
             echo "Memory pressure in the job container. Re-run when the host is quieter."
           fi
@@ -398,8 +1041,8 @@ jobs:
         # Gitea has no code-scanning API; the upload 404s and fails the job.
         #
         # The fork guard is separate from that: GitHub downgrades the token to
-        # read-only for a pull_request from a fork REGARDLESS of the
-        # `permissions:` block above, so this step would fail with a
+        # read-only for a pull_request from a fork REGARDLESS of this job's
+        # `permissions:` block, so this step would fail with a
         # permissions error on an external contributor's PR even when gosec
         # itself passed — failing the PR for something the contributor cannot
         # fix. Defensive today (version-control.md §3 makes github.com a
@@ -456,6 +1099,9 @@ jobs:
       # exist (measured on go-quicbaas).
       - name: Run govulncheck
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           # govulncheck has no -tags flag of its own; it reads GOFLAGS. Set in
           # the shell rather than in an `env:` expression so the empty case is
           # a plain empty string and not a workflow-expression edge case.
@@ -465,6 +1111,9 @@ jobs:
           rc=$?
           set -e
           if [ "$rc" -gt 128 ]; then
+            # As for gosec: the tool has ended, and these lines are the step's own.
+            echo
+            echo "::${token//[[:space:]]/}::"
             echo "::error::govulncheck was KILLED by signal $((rc - 128)) — this is NOT a vulnerability finding."
             echo "Memory pressure in the job container, not a CVE. Re-run when the host is quieter."
             echo "Confirm locally with an uncapped 'govulncheck ./...' before treating it as a finding."
@@ -472,17 +1121,133 @@ jobs:
           exit "$rc"
 
       - name: Verify module integrity
-        run: go mod verify
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          go mod verify
 
   test:
     name: Test
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
-    # No `needs` (v1.14): every job starts at once; CI Gate fails closed on
-    # any of them.
+    # Needs only `changes`: it does not wait for lint, build or security, and
+    # CI Gate fails closed on any of them.
     timeout-minutes: 15       # CUSTOMIZE: two packages of unit tests; the
                               # 900s go-test bound below fires first on a hang
     steps:
-      - uses: actions/checkout@v6
+      # The same step as in lint, which says why. The tests could read a token.
+      - name: Fetch the commit
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}  # for a private repository
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          # A runner can use a workspace again. What is left there goes first, before
+          # git could read a setting in it. Not through a symbolic link: what it points
+          # to can be anything. A slash at the end would hide the link.
+          if [ -L "${GITHUB_WORKSPACE%/}" ]; then
+            echo "error: the workspace is a symbolic link, and its files are not ours to delete: $GITHUB_WORKSPACE"
+            exit 1
+          fi
+          cd "${GITHUB_WORKSPACE:?}"
+          # Nor through a mount below the workspace: the deletion would empty what is
+          # mounted there before it fails on the mount point. The workspace itself can be
+          # one. The table has paths without symbolic links, with these four characters
+          # as octal escapes. The dot keeps a newline at the end of the path.
+          here=$(pwd -P && echo .)
+          here=${here%$'\n'.}
+          workspace=$here
+          here=${here//\\/\\134}
+          here=${here// /\\040}
+          here=${here//$'\t'/\\011}
+          here=${here//$'\n'/\\012}
+          if ! mounts=$(cut -d ' ' -f 5 /proc/self/mountinfo) || [ -z "$mounts" ]; then
+            echo "error: cannot read the mount table, and a mount below the workspace would lose its files"
+            exit 1
+          fi
+          mounts=$'\n'$mounts
+          below=$'\n'${here%/}/
+          if [[ $mounts == *"$below"* ]]; then
+            mounts=${mounts#*"$below"}
+            echo "error: a mount is below the workspace, and its files are not ours to delete: ${below#?}${mounts%%$'\n'*}"
+            exit 1
+          fi
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          # In a container the workspace can belong to another user, and git would refuse
+          # to work in it: here, and in a later step where `go build` asks for the
+          # version. Both trust this one path, by the environment, which writes nothing
+          # to the host. The path has no symbolic links, as git sees it. The host can give
+          # settings in the same way, such as a CA file or a mirror: they stay, and this one
+          # takes the next free slot. The path can hold a newline, so it goes to the later
+          # steps between two lines with a word that nobody can guess. Then printf and not
+          # echo, which reads the escapes in it where the host sets xpg_echo.
+          count=${GIT_CONFIG_COUNT:-0}
+          if [[ ! $count =~ ^[0-9]{1,9}$ ]]; then
+            echo "error: GIT_CONFIG_COUNT is not a number of settings for git: $count"
+            exit 1
+          fi
+          slot=$((10#$count))  # 08 is no octal number
+          export GIT_CONFIG_COUNT=$((slot + 1))
+          export "GIT_CONFIG_KEY_$slot=safe.directory" "GIT_CONFIG_VALUE_$slot=$workspace"
+          delimiter=$(od -An -N16 -tx1 /dev/urandom)
+          delimiter=${delimiter//[[:space:]]/}
+          {
+            echo "GIT_CONFIG_COUNT=$GIT_CONFIG_COUNT"
+            echo "GIT_CONFIG_KEY_$slot=safe.directory"
+            echo "GIT_CONFIG_VALUE_$slot<<${delimiter:?}"
+            printf '%s\n' "$workspace"
+            echo "$delimiter"
+          } >> "${GITHUB_ENV:?}"
+          # git runs no hook in this step, wherever the host keeps them: a hook would have the
+          # token. A setting on the command line wins over a file and over the environment. It
+          # is for these commands only: git in a later step has the settings of the host.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless init --quiet
+          hookless remote add origin "${SERVER%/}/$REPOSITORY"
+          # The steps after this one run the code of a pull request, so the token
+          # stays in the environment of this one: git asks the helper for it, and
+          # neither is written down. The empty helper drops those of the host, which
+          # could store it.
+          # shellcheck disable=SC2016
+          helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          # A connection can break, and that says nothing of the commit: three tries, as
+          # actions/checkout makes. Nothing but the fetch gets another one.
+          try=1
+          until hookless -c credential.helper= -c "credential.$SERVER.helper=$helper" \
+            fetch --quiet --no-tags --depth=1 "${SERVER%/}/$REPOSITORY" "${COMMIT:?}" < /dev/null; do
+            echo "error: could not fetch the commit, try $try of 3"
+            if [ "$try" -ge 3 ]; then
+              exit 1
+            fi
+            try=$((try + 1))
+            sleep 10
+          done
+
+      - name: Check out the commit
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_LFS_SKIP_SMUDGE: 1
+        run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE:?}"
+          # The files are written in a step of their own, which is not given the token of
+          # the job: what git starts here, such as a filter of the host, can read the
+          # environment of each process above it. No hook runs, as in the step before: the
+          # host can name a directory of the workspace for them, and then a hook would be
+          # a file of the commit.
+          hookless() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          hookless checkout --quiet --detach "${COMMIT:?}" < /dev/null
 
       - uses: actions/setup-go@v6
         with:
@@ -494,6 +1259,9 @@ jobs:
 
       - name: Run tests with coverage
         run: |
+          exec 2>&1
+          token=$(od -An -N16 -tx1 /dev/urandom)
+          echo "::stop-commands::${token//[[:space:]]/}"
           go test -race -count=1 -timeout=900s -tags="${BUILD_TAGS}" \
             -covermode=atomic -coverprofile=coverage.out ./...
           COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | sed 's/%//')
@@ -511,10 +1279,13 @@ jobs:
     name: CI Gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [lint, security, build, test]
+    needs: [changes, lint, security, build, test]
+    permissions: {}             # it reads results, not the repository
     steps:
       - name: Fail closed on any non-success
         env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          RESULT_CHANGES: ${{ needs.changes.result }}
           RESULT_LINT: ${{ needs.lint.result }}
           RESULT_SECURITY: ${{ needs.security.result }}
           RESULT_BUILD: ${{ needs.build.result }}
@@ -525,17 +1296,29 @@ jobs:
           # red gate read as a test failure while the tests never ran
           # (go-qrdb#42). An unreadable (empty)
           # result fails closed rather than passing.
+          #
+          # The one exception (#107): build, security and test may be skipped
+          # when `changes` said docs_only, exactly `true`. `changes` and lint
+          # must succeed always: after a `changes` that failed the three run,
+          # and the gate is red whatever they say.
           BAD=0
           check() {
             case "$2" in
               success) echo "OK   $1" ;;
-              skipped) echo "SKIP $1 (did not run — see its job)";              BAD=1 ;;
+              skipped)
+                if [ "$3" = may-skip ] && [ "$DOCS_ONLY" = true ]; then
+                  echo "OK   $1 (skipped: every changed file is documentation)"
+                else
+                  echo "SKIP $1 (did not run — see its job)"
+                  BAD=1
+                fi ;;
               "")      echo "FAIL $1 result is unreadable — failing closed";    BAD=1 ;;
               *)       echo "FAIL $1 ($2)";                                     BAD=1 ;;
             esac
           }
-          check lint     "$RESULT_LINT"
-          check security "$RESULT_SECURITY"
-          check build    "$RESULT_BUILD"
-          check test     "$RESULT_TEST"
+          check changes  "$RESULT_CHANGES"  must-run
+          check lint     "$RESULT_LINT"     must-run
+          check security "$RESULT_SECURITY" may-skip
+          check build    "$RESULT_BUILD"    may-skip
+          check test     "$RESULT_TEST"     may-skip
           exit $BAD

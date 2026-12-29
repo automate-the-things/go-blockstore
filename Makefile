@@ -376,15 +376,44 @@ GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
 # ran untagged and never compiled pkg/drbd at all, while printing ok for
 # everything it did compile.
 #
-# The module cache is mounted read-only; nothing is fetched.
+# Two steps. The first builds the image: golang:$(GO_VERSION) and a pinned jq,
+# which the tests in internal/guards need. It fetches the base image and jq,
+# once; after that docker answers from its cache. The second runs the tests, and
+# there nothing is fetched: GOPROXY is off, and the module cache and the source
+# are mounted read-only. The build reads its Dockerfile from stdin, so nothing
+# of the checkout is sent to it.
+#
+# The tests run with CI=true, whatever the caller has: `docker run` passes no
+# variable of its caller by itself. Some tests in internal/guards need a tool, or
+# a newer one, for the full check. In CI they fail without it. Anywhere else they
+# only log that and check less, so this target would pass with checks left out.
+#
+# The tests run in the image that this very build made: it writes the ID of the
+# image to a file, and `docker run` takes that ID. The image has no tag, because
+# another checkout with the same Go version would build to the same one, and could
+# move it between the two steps. --load puts the image where `docker run` looks: a
+# builder of buildx can keep its result to itself, and the ID would then name an
+# image that this host does not have. A docker without buildx has no such option,
+# and needs none, so the help of the command says which one this is. One shell runs
+# it all, so that its trap removes the file whether the build and the tests pass,
+# fail or are interrupted.
 test-container:
-	@echo "$(CYAN)$(BOLD)→ Running the unit suite inside a container...$(RESET)"
+	@set -eu; \
+	dir=$$(mktemp -d); \
+	trap 'rm -rf -- "$${dir:?}"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	echo "$(CYAN)$(BOLD)→ Building the image of the container suite...$(RESET)"; \
+	help=$$(docker build --help < /dev/null); \
+	case "$$help" in *" --load "*) load=--load ;; *) load= ;; esac; \
+	docker build $$load --build-arg GO_VERSION=$(GO_VERSION) --iidfile "$$dir/image" - < scripts/test-container.Dockerfile; \
+	image=$$(cat "$$dir/image"); \
+	echo "$(CYAN)$(BOLD)→ Running the unit suite in $${image:?}...$(RESET)"; \
 	docker run --rm \
 		-v "$(CURDIR):/src:ro" -v "$$(go env GOMODCACHE):/gomod:ro" \
-		-w /src --user 0 \
+		-w /src --user 0 -e CI=true \
 		-e GOFLAGS=-mod=mod -e GOPATH=/tmp/gopath -e GOMODCACHE=/gomod \
 		-e GOPROXY=off -e GOCACHE=/tmp/gocache \
-		golang:$(GO_VERSION) go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
+		"$$image" go test $(TAG_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) ./...
 	@echo "$(GREEN)✓ Container suite complete$(RESET)"
 
 .PHONY: integration-test-cryptsetup
@@ -436,9 +465,10 @@ guards:
 # Behind the kernel_mountinfo tag because these three tests re-exec themselves
 # in a user + mount namespace, and a host that will not create one cannot run
 # them. They used to SKIP there instead — measured 2026-09-04: inside
-# golang:$(GO_VERSION), the image `make test-container` uses, all three skipped
-# and the package printed ok in 0.002s, so the only tests checking this package
-# against a real kernel had silently stopped running in the shape CI runs in.
+# golang:$(GO_VERSION), the base of the `make test-container` image, all three
+# skipped and the package printed ok in 0.002s, so the only tests checking this
+# package against a real kernel had silently stopped running in the shape CI
+# runs in.
 #
 # Selecting the tag is a statement that this host provides the capability, so a
 # refusal is now a hard failure (conventions/testing-guidelines.md
