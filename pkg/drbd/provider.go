@@ -1119,7 +1119,7 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 // payDeferredGrow grows the just-mounted filesystem and clears the debt; on error it unmounts on its own context and leaves the debt.
 func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, target string) error {
-	grown, err := p.growFilesystem(ctx, meta)
+	grown, err := p.growFilesystemAt(ctx, meta, target)
 	if err == nil && grown {
 		meta.FSGrowPending = false
 		err = p.writeMeta(meta)
@@ -1137,10 +1137,22 @@ func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, targ
 	}
 	cleanupCtx, cancel := cleanupContext(ctx)
 	defer cancel()
-	if unmountErr := p.mounter.Unmount(cleanupCtx, target); unmountErr != nil {
+	if unmountErr := p.unmountOwn(cleanupCtx, p.fsDevice(meta), target); unmountErr != nil {
 		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: unmountErr})
 	}
 	return err
+}
+
+// unmountOwn unmounts target only while dev is what is visible there; umount(2) would detach another mount on top of it.
+func (p *Provider) unmountOwn(ctx context.Context, dev, target string) error {
+	visible, err := p.mountedAt(ctx, dev, target)
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return mountguard.ErrTargetTakenOver
+	}
+	return p.mounter.Unmount(ctx, target)
 }
 
 // probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all; only blkid's nothing-found exit counts as empty.
@@ -1276,22 +1288,45 @@ func (p *Provider) mountedAt(ctx context.Context, dev, target string) (bool, err
 	return slices.Contains(targets, target), nil
 }
 
-// mountTarget returns the first path the device is mounted at, if any.
-func (p *Provider) mountTarget(ctx context.Context, dev string) (string, bool, error) {
-	targets, err := p.mountTable.MountPointsFor(ctx, dev)
-	if err != nil {
-		return "", false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
-	}
-	if len(targets) == 0 {
-		return "", false, nil
-	}
-	return targets[0], true, nil
-}
-
 // isMounted reports whether the device is mounted anywhere.
 func (p *Provider) isMounted(ctx context.Context, dev string) (bool, error) {
-	_, mounted, err := p.mountTarget(ctx, dev)
-	return mounted, err
+	targets, err := p.mountTable.MountPointsFor(ctx, dev)
+	if err != nil {
+		return false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
+	}
+	return len(targets) > 0, nil
+}
+
+// growPath returns a path to grow dev's filesystem at, or "" when dev is not mounted; a non-empty at allows only that path.
+// The path must show dev: xfs_growfs on a covered path grows the filesystem on top of it.
+func (p *Provider) growPath(ctx context.Context, meta *resourceMeta, dev, at string) (string, error) {
+	visible, err := p.mountTable.VisibleMountPointsFor(ctx, dev)
+	if err != nil {
+		return "", &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
+	}
+	if at != "" {
+		if slices.Contains(visible, at) {
+			return at, nil
+		}
+		return "", &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because the volume is not what is visible at %q", meta.Name, at),
+		}
+	}
+	if len(visible) > 0 {
+		return visible[0], nil
+	}
+
+	mounted, err := p.isMounted(ctx, dev)
+	if err != nil || !mounted {
+		return "", err
+	}
+	return "", &VolumeError{
+		Op:     opGrow,
+		Volume: meta.Name,
+		Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because another mount covers every path it is mounted at", meta.Name),
+	}
 }
 
 // Resize grows the volume.
@@ -1309,7 +1344,9 @@ func (p *Provider) isMounted(ctx context.Context, dev string) (bool, error) {
 // will not open) the device still grows and the call still succeeds, the record
 // notes the grow it owes (FSGrowPending), and the next Mount from a Primary
 // pays it online; repeating the same request from the Primary finishes the job
-// as well. See growFilesystem.
+// as well. See growFilesystem. A volume that is mounted, but covered by another
+// mount at every path, is refused after the device half: a grow at such a path
+// would reach the filesystem on top. The repeat converges once a path is clear.
 //
 // AN ENCRYPTED VOLUME follows the same rule with one more state in it. Its
 // filesystem lives on a dm-crypt mapping that Promote sized when it opened the
@@ -1442,6 +1479,11 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 
 // growFilesystem grows the filesystem after the device grew and reports whether it did; false with nil means deferred (Secondary, unmounted XFS, closed container), and a stale mapping is ErrMappingStale.
 func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool, error) {
+	return p.growFilesystemAt(ctx, meta, "")
+}
+
+// growFilesystemAt is growFilesystem for a volume mounted at target; with an empty target it finds a path itself.
+func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, target string) (bool, error) {
 	if p.cfg.Encrypted {
 		open, err := p.containerIsOpen(ctx, meta)
 		if err != nil {
@@ -1463,10 +1505,11 @@ func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool
 	}
 
 	dev := p.fsDevice(meta)
-	target, mounted, err := p.mountTarget(ctx, dev)
+	path, err := p.growPath(ctx, meta, dev, target)
 	if err != nil {
 		return false, err
 	}
+	mounted := path != ""
 
 	switch meta.FSType {
 	case "ext4":
@@ -1493,8 +1536,8 @@ func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool
 			return false, nil
 		}
 		// xfs_growfs takes the mount point; there is no offline form.
-		if _, err := p.runner.Run(ctx, binXFSGrowfs, target); err != nil {
-			return false, &DeviceError{Op: opGrowXFS, Target: target, Err: err}
+		if _, err := p.runner.Run(ctx, binXFSGrowfs, path); err != nil {
+			return false, &DeviceError{Op: opGrowXFS, Target: path, Err: err}
 		}
 	default:
 		// Unreachable: FSType passed validateFSType at provision time, and the
