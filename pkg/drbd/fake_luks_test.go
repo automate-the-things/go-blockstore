@@ -17,6 +17,7 @@ package drbd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -263,6 +264,24 @@ func assertNotRun(t *testing.T, r *fakeRunner, unwanted string) {
 // which is blkid's exit status 2.
 func (f *fakeRunner) blkidEmpty(dev string) {
 	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+}
+
+// blkidCannotOpen scripts the device probe as failing to open the device: the exit status of an empty one, with a reason.
+func (f *fakeRunner) blkidCannotOpen(dev string) {
+	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "blkid: error: "+dev+": Permission denied")
+}
+
+// assertFailedOpen requires the failed probe of the first device, with what blkid said about it.
+func assertFailedOpen(t *testing.T, err error) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Op != opProbe || failed.Device != devicePath(0) {
+		t.Fatalf("err = %v, want a DeviceError for the probe of %s", err, devicePath(0))
+	}
+	var said *CommandError
+	if !errors.As(err, &said) || said.ExitCode != blkidNoSig || said.Stderr == "" {
+		t.Errorf("err = %v, want the CommandError with blkid's text", err)
+	}
 }
 
 // blkidReports scripts the device probe as finding a filesystem type.

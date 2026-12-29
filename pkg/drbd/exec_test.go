@@ -115,6 +115,32 @@ func TestExecRunnerCapturesStderrAndStdoutOnFailure(t *testing.T) {
 	}
 }
 
+// shellRunner runs a script through the production runner in place of whatever the provider asked for.
+type shellRunner struct{ script string }
+
+func (r shellRunner) Run(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+	return testRunner().Run(ctx, testShell, "-c", r.script)
+}
+
+// TestProbeDeviceTellsAFailedOpenFromAnEmptyDevice: both exit 2, so the runner has to carry the text to the probe.
+func TestProbeDeviceTellsAFailedOpenFromAnEmptyDevice(t *testing.T) {
+	probe := func(script string) (bool, error) {
+		p := &Provider{runner: shellRunner{script}}
+		_, empty, err := p.probeDevice(context.Background(), devicePath(0))
+		return empty, err
+	}
+
+	if empty, err := probe("exit 2"); !empty || err != nil {
+		t.Errorf("probeDevice of a silent exit 2 = %v, %v, want an empty device", empty, err)
+	}
+
+	empty, err := probe("echo 'blkid: error: /dev/drbd0: Permission denied' >&2; exit 2")
+	if empty {
+		t.Error("a device that could not be opened counts as empty")
+	}
+	assertFailedOpen(t, err)
+}
+
 // TestExecRunnerCommandThatCannotStart covers the other failure shape: not a
 // process that exited badly, but one that never ran.
 func TestExecRunnerCommandThatCannotStart(t *testing.T) {
