@@ -397,6 +397,11 @@ func (o outsideTable) VisibleMountPointsFor(ctx context.Context, device string) 
 	return o.MountPointsFor(ctx, device)
 }
 
+// PropagationOf gives an ID, without which Mount refuses a key file before it looks anything up.
+func (o outsideTable) PropagationOf(context.Context, string, string) (uint32, bool, string, error) {
+	return 1, false, "", nil
+}
+
 // TestATableFromOutsideReportsAMissingDevice: a path error that names the device is an answer; any other
 // missing file leaves open where the volumes are mounted.
 func TestATableFromOutsideReportsAMissingDevice(t *testing.T) {
