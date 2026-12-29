@@ -230,6 +230,45 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 	}
 }
 
+// onceUnreadableTable fails its first propagation read only.
+type onceUnreadableTable struct {
+	*fakeRunner
+	err error
+}
+
+func (o *onceUnreadableTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	if err := o.err; err != nil {
+		o.err = nil
+		return 0, false, "", err
+	}
+	return o.fakeRunner.PropagationOf(ctx, device, target)
+}
+
+// TestAnUnidentifiedRefusedMountStaysUntilUnmount: nothing is unmounted without the mount's identity, and Unmount clears it.
+func TestAnUnidentifiedRefusedMountStaysUntilUnmount(t *testing.T) {
+	p, r, m := newTestProviderWith(t, requirePropagation)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
+	r.scriptMount(devicePath(0), testMountPoint)
+	unreadable := errors.New("reading the mount table failed once")
+	p.mountTable = &onceUnreadableTable{fakeRunner: r, err: unreadable}
+
+	err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+	if !errors.Is(err, unreadable) || !errors.Is(err, mountguard.ErrMountUnidentified) {
+		t.Fatalf("Mount = %v, want the failed read and ErrMountUnidentified", err)
+	}
+	assertNoUnmount(t, m)
+
+	if err := p.Unmount(context.Background(), testVolume, testMountPoint); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if got := m.UnmountCalls(); len(got) != 1 || got[0] != testMountPoint {
+		t.Errorf("unmount calls = %v, want the volume unmounted from its target", got)
+	}
+}
+
 // TestUnwindRunsOnItsOwnContext: the rollback works with ctx already dead.
 func TestUnwindRunsOnItsOwnContext(t *testing.T) {
 	p, r, m := newTestProviderWith(t, requirePropagation)
