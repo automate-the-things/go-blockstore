@@ -1409,14 +1409,14 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 		return nil
 	}
 
-	mounts, err := p.mountpointsFor(ctx, device)
+	path, err := p.growPath(ctx, volID, device)
 	if err != nil {
 		return err
 	}
 
 	switch fsType {
 	case "ext2", "ext3", "ext4":
-		if len(mounts) == 0 {
+		if path == "" {
 			if err := p.checkExtFilesystem(ctx, device); err != nil {
 				return err
 			}
@@ -1430,19 +1430,41 @@ func (p *Provider) growFilesystem(ctx context.Context, volID, device string) err
 			}
 		}
 	case "xfs":
-		if len(mounts) == 0 {
+		if path == "" {
 			return nil
 		}
-		if _, err := p.runner.Run(ctx, nil, "xfs_growfs", mounts[0]); err != nil {
+		if _, err := p.runner.Run(ctx, nil, "xfs_growfs", path); err != nil {
 			return &VolumeError{
 				Op:     opGrowFS,
 				ID:     volID,
-				Reason: "growing xfs filesystem at " + mounts[0],
+				Reason: "growing xfs filesystem at " + path,
 				Err:    err,
 			}
 		}
 	}
 	return nil
+}
+
+// growPath returns a path to grow the filesystem on device at, or "" when the device is not mounted.
+// The path must show the device: xfs_growfs on a covered path grows the filesystem on top of it.
+func (p *Provider) growPath(ctx context.Context, volID, device string) (string, error) {
+	visible, err := p.visibleMountpointsFor(ctx, device)
+	if err != nil {
+		return "", err
+	}
+	if len(visible) > 0 {
+		return visible[0], nil
+	}
+
+	mounts, err := p.mountpointsFor(ctx, device)
+	if err != nil || len(mounts) == 0 {
+		return "", err
+	}
+	return "", &VolumeError{
+		Op:     opGrowFS,
+		ID:     volID,
+		Reason: "the filesystem on " + strconv.Quote(volID) + " was not grown, because another mount covers every path it is mounted at",
+	}
 }
 
 // e2fsckCorrected is e2fsck's "errors found and fixed" status; with 0 the filesystem may be resized.

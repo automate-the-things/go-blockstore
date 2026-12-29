@@ -621,6 +621,48 @@ func TestXFSGrowFailurePropagates(t *testing.T) {
 	}
 }
 
+// TestResizeGrowsOnlyWhereTheVolumeIsVisible: a covered path belongs to the
+// filesystem on top of it, so Resize takes a visible path or refuses.
+func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {
+	const device = "/dev/vg0/data"
+	for name, tc := range map[string]struct {
+		fsType  string
+		mounts  []string
+		wantRan string
+	}{
+		"xfs with a visible path":   {fsType: "xfs", mounts: []string{"/mnt/covered", "/mnt/data"}, wantRan: "xfs_growfs /mnt/data"},
+		"ext4 with a visible path":  {fsType: "ext4", mounts: []string{"/mnt/covered", "/mnt/data"}, wantRan: "resize2fs " + device},
+		"xfs with no visible path":  {fsType: "xfs", mounts: []string{"/mnt/covered"}},
+		"ext4 with no visible path": {fsType: "ext4", mounts: []string{"/mnt/covered"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{device: tc.fsType}).
+				withMounts(map[string][]string{device: tc.mounts}).
+				overMount("/mnt/covered", "/dev/other")
+			p := newTestProvider(t, runner)
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			if tc.wantRan != "" {
+				if err != nil {
+					t.Fatalf("Resize: %v", err)
+				}
+				assertLine(t, runner, tc.wantRan)
+				return
+			}
+
+			var refused *VolumeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("Resize = %v, want a *VolumeError refusing the grow", err)
+			}
+			runner.mustNotRun(t, "xfs_growfs")
+			runner.mustNotRun(t, "resize2fs")
+			runner.mustNotRun(t, "e2fsck")
+		})
+	}
+}
+
 // TestMountFailurePropagates keeps a failed mount from reading as success.
 func TestMountFailurePropagates(t *testing.T) {
 	runner := newFakeRunner().
