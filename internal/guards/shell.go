@@ -104,6 +104,8 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 //     the block, ends.
 //   - a quote that spans lines of a here-document, or lines of YAML outside a
 //     block scalar.
+//   - what an escape of YAML stands for that yamlEscapes does not have, nor that quotes
+//     are those of YAML behind a key in quotes, a tag or an anchor.
 //   - a here-document whose operator and "`" are on two lines of one quote.
 //   - in a define that is no recipe, that a tab before the end of a "<<" document
 //     keeps it open. In a recipe the shell does not get that tab.
@@ -159,7 +161,12 @@ func (r *shellReader) read(line string) []reading {
 	if !hasExt(r.rel, ".sh", ".yml", ".yaml") {
 		return r.readMake(line)
 	}
-	return []reading{r.readText(r.shellText(line))}
+	text, isShell := r.shellText(line)
+	whole := r.readText(text, isShell)
+	if isShell {
+		return []reading{whole}
+	}
+	return readScalar(text, whole)
 }
 
 // readEachWay is read for a guard that a comment must not mislead. Where it is not sure
@@ -234,6 +241,76 @@ func (r *shellReader) readLine(text string) reading {
 		line.passages = passages
 	}
 	return line
+}
+
+// yamlEscapes has what a backslash and the next character stand for in a scalar in double
+// quotes. Any other escape is not known here.
+var yamlEscapes = map[byte]byte{'"': '"', '\\': '\\', '/': '/', 'n': '\n', 't': '\t'}
+
+// decodeScalar returns the text of a scalar in quotes, which value starts with, and the
+// comment behind it. isClear is false when it does not end on the line, has an escape that
+// is not known, or has anything but a comment behind it.
+func decodeScalar(value string) (script, comment string, isClear bool) {
+	quote := value[0]
+	var text strings.Builder
+	for i := 1; i < len(value); i++ {
+		switch c := value[i]; {
+		case c == '\'' && quote == c && strings.HasPrefix(value[i+1:], "'"):
+			text.WriteByte(c)
+			i++
+		case c == quote:
+			behind := value[i+1:]
+			comment = strings.TrimLeft(behind, " \t")
+			return text.String(), comment, comment == "" || comment[0] == '#' && comment != behind
+		case c == '\\' && quote == '"':
+			i++
+			if i == len(value) {
+				return "", "", false
+			}
+			decoded, isKnown := yamlEscapes[value[i]]
+			if !isKnown {
+				return "", "", false
+			}
+			text.WriteByte(decoded)
+		default:
+			text.WriteByte(c)
+		}
+	}
+	return "", "", false
+}
+
+// readScalar returns the readings of a line of YAML. Where quotes stand around the whole
+// value, the shell gets the text in them, which can have more than one line. line is the
+// reading of the line as it is written, which stays when that text is not clear. Without a
+// key or the mark of an item the line can carry on another one, so it stays there too.
+func readScalar(text string, line reading) []reading {
+	key := yamlKey.FindString(text)
+	value := text[len(key):]
+	if strings.TrimSpace(key) == "" || !strings.HasPrefix(value, `"`) && !strings.HasPrefix(value, "'") {
+		return []reading{line}
+	}
+	script, comment, isClear := decodeScalar(value)
+	if !isClear {
+		line.passages = nil
+		return []reading{line}
+	}
+	var parts []reading
+	shell := shellReader{rel: ".sh"}
+	for _, scriptLine := range strings.Split(script, "\n") {
+		for _, part := range shell.read(scriptLine) {
+			// The "#" may be no comment where the two readers differ, or in "a=(b)#c".
+			if part.comment != "" && (shell.commands.isLost || strings.HasSuffix(part.command, ")")) {
+				part = reading{command: part.command + part.comment}
+			}
+			parts = append(parts, part)
+		}
+	}
+	if shell.shell.isLost || shell.commands.isOpen() || shell.commands.isContinued {
+		for i := range parts {
+			parts[i].passages = nil
+		}
+	}
+	return append(parts, reading{comment: comment})
 }
 
 // readCommands returns the passages of the next line of a script, or none when it is not

@@ -328,3 +328,82 @@ func requireOffers(t *testing.T, name, text string, above int, want []int) {
 		t.Errorf("reported lines %v, want %v for %q", got, want, text)
 	}
 }
+
+// TestPrivilegedReadsAQuotedScalar gives the same script in each style of quotes that YAML
+// has, and in each place where a value can stand.
+func TestPrivilegedReadsAQuotedScalar(t *testing.T) {
+	inDouble := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\t", `\t`)
+	for _, tc := range []struct {
+		name, script string
+		want         []int
+	}{
+		{"a printed warning", `echo "Do not use --privileged"`, nil},
+		{"a printed warning in single quotes", `echo 'Do not use --privileged'`, nil},
+		{"a printed warning without quotes", `echo Do not use --privileged`, nil},
+		{"a printed warning with an apostrophe", `echo "it's wrong: never use --privileged"`, nil},
+		{"a printed warning with a backslash", `printf '%s: never use --privileged\n' "$0"`, nil},
+		{"a printed warning behind a command", `docker run image && echo "never use --privileged"`, nil},
+		{"a printed warning with a number sign", `echo "issue #1: never use --privileged"`, nil},
+		{"a printed warning in front of a comment", `echo "never use --privileged" # it's a hint`, nil},
+		{"a warning in a comment", `docker run image # never use --privileged`, nil},
+
+		{"a command", `docker run --privileged image`, []int{1}},
+		{"a warning in the next command", `docker run --privileged image && echo "never use it"`, []int{1}},
+		{"a warning in the comment", `docker run --privileged image # never use it`, []int{1}},
+		{"a flag by itself", `--privileged`, []int{1}},
+		{"a printed offer", `echo "Use --privileged"`, []int{1}},
+		{"an offer in a comment", `docker run image # use --privileged`, []int{1}},
+		{"a warning that goes to a shell", `echo "never use --privileged" | sh`, []int{1}},
+		{"a warning in a quote that stays open", `echo "never use --privileged`, []int{1}},
+		{"a warning that a backslash carries on", `echo never use --privileged \`, []int{1}},
+		{"a comment that is not sure", `a=(b)#never use --privileged`, []int{1}},
+	} {
+		for style, scalar := range map[string]string{
+			"single quotes": "'" + strings.ReplaceAll(tc.script, "'", "''") + "'",
+			"double quotes": `"` + inDouble.Replace(tc.script) + `"`,
+		} {
+			for place, line := range map[string]string{
+				"with a key":                   "run: " + scalar,
+				"as a list item":               "  - run: " + scalar,
+				"as a list item without a key": "  - " + scalar,
+				"with a comment behind it":     "  - run: " + scalar + " # it's a step",
+			} {
+				t.Run(tc.name+" in "+style+" "+place, func(t *testing.T) { requireOffers(t, "a.yml", line+"\n", 0, tc.want) })
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name, text string
+		want       []int
+	}{
+		{"line end in front of a warning", `run: "docker run image\necho \"never use --privileged\""`, nil},
+		{"line end in front of a command", `run: "echo \"never use it\"\ndocker run --privileged image"`, []int{1}},
+		{"line end behind a comment", `run: "true # never use it\ndocker run --privileged image"`, []int{1}},
+		{"line end in a quote", `run: "echo '\nnever use --privileged\n' >&2"`, nil},
+		{"line end in a quote that goes to a shell", `run: "echo '\nnever use --privileged\n' | sh"`, []int{1}},
+		{"line end in a document", `run: "cat >&2 <<EOF\nnever use --privileged\nEOF"`, nil},
+		{"line end in a document for a shell", `run: "sh <<EOF\nnever use --privileged\nEOF"`, []int{1}},
+		{"line end that is no escape", `run: 'echo never\ndocker run --privileged image'`, []int{1}},
+		{"tab and a slash", `run: "echo\t\"never use --privileged, see docs\/run\""`, nil},
+
+		{"escape that is not known", `run: "echo \x41: never use --privileged"`, []int{1}},
+		{"backslash at the end of the line", `run: "echo never use --privileged \`, []int{1}},
+		{"double quote that does not end", `run: "echo never use --privileged`, []int{1}},
+		{"single quote that does not end", `run: 'echo never use --privileged''`, []int{1}},
+		{"text behind double quotes", `run: "echo" never use --privileged`, []int{1}},
+		{"text behind single quotes", `run: 'echo' never use --privileged`, []int{1}},
+		{"number sign close behind the quote", `run: "echo"#never use --privileged`, []int{1}},
+
+		{"warning in the comment of YAML", `run: "docker run image" # never use --privileged`, nil},
+		{"offer in the comment of YAML", `run: "docker run image" # use --privileged`, []int{1}},
+		{"warning in the comment of YAML only", `run: "docker run --privileged image" # never use it`, []int{1}},
+		{"offer between two comments", `run: "true # use --privileged" # never use it`, []int{1}},
+
+		{"quote within the value", `run: echo "never use --privileged"`, nil},
+		{"quote that opens the first word", `- run: "docker" run --privileged image`, []int{1}},
+		{"line that carries on another one", "run: docker run image\n  'echo \"never use --privileged\"'", []int{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { requireOffers(t, "a.yml", tc.text+"\n", 0, tc.want) })
+	}
+}
