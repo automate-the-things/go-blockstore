@@ -511,6 +511,28 @@ func netAdminProbe(steps netAdminSteps) Probe {
 	}
 }
 
+// netAdminWitnessCauses maps the unprivileged read's errno to a cause. Only a refusal shows a filter:
+// any other errno, such as a full descriptor table, means the ioctl was never judged.
+var netAdminWitnessCauses = map[unix.Errno]Cause{
+	unix.EPERM:  CauseSyscallBlocked,
+	unix.EACCES: CauseSyscallBlocked,
+	unix.ENOSYS: CauseSyscallBlocked,
+}
+
+// netAdminReadsError keeps the errors of both ethtool reads, on one line.
+type netAdminReadsError struct {
+	privileged error
+	witness    error
+}
+
+// Error names which read gave which answer.
+func (e *netAdminReadsError) Error() string {
+	return e.privileged.Error() + "; the unprivileged read: " + e.witness.Error()
+}
+
+// Unwrap makes both errors matchable, the privileged read's first.
+func (e *netAdminReadsError) Unwrap() []error { return []error{e.privileged, e.witness} }
+
 // classifyNetAdmin turns the privileged read's answer into a typed finding, or
 // nil when CAP_NET_ADMIN is held.
 func classifyNetAdmin(err error, witness func() error) *CapabilityError {
@@ -523,13 +545,18 @@ func classifyNetAdmin(err error, witness func() error) *CapabilityError {
 	}
 
 	if errors.Is(err, unix.EPERM) {
-		if !isEthtoolReachable(witness()) {
+		if witnessErr := witness(); !isEthtoolReachable(witnessErr) {
+			cause := causeForErrno(witnessErr, netAdminWitnessCauses)
+			reading := "for a reason that shows neither a filter nor an absent capability"
+			if cause == CauseSyscallBlocked {
+				reading = "which points to a filter on the ioctl path rather than to an absent capability"
+			}
 			return &CapabilityError{
 				Capability: CapabilityNetAdmin,
-				Cause:      CauseSyscallBlocked,
+				Cause:      cause,
 				Probe: probe + ", and an UNPRIVILEGED ethtool read through the same ioctl did not reach the driver either, " +
-					"which points to a filter on the ioctl path rather than to an absent capability",
-				Err: err,
+					reading,
+				Err: &netAdminReadsError{privileged: err, witness: witnessErr},
 			}
 		}
 		return &CapabilityError{
