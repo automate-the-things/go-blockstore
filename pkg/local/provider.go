@@ -1186,7 +1186,7 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	fsType := opts.FSType
 	if fsType == "" {
-		if fsType, err = p.probeFSType(ctx, device); err != nil {
+		if fsType, err = p.settledFSType(ctx, device); err != nil {
 			return err
 		}
 	}
