@@ -1103,14 +1103,14 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	dev := p.fsDevice(&meta)
-	// The returned type is the one on the device.
-	onDisk, err := p.ensureFilesystem(ctx, &meta, fsType, opts.ReadOnly)
+	fsType, onDisk, err := p.ensureFilesystem(ctx, &meta, fsType, opts.ReadOnly)
 	if err != nil {
 		return err
 	}
-	fsType = onDisk
 	// ensureFilesystem updates the stored record only; the deferred grow below reads this one.
-	meta.FSType = onDisk
+	if onDisk != "" {
+		meta.FSType = onDisk
+	}
 
 	flags, data := mount.Arguments(opts.ReadOnly, opts.Flags)
 	if err := p.mounter.Mount(ctx, dev, target, fsType, flags, data); err != nil {
@@ -1125,7 +1125,8 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	// Pay a deferred grow after mounting, where ext4 and XFS both grow online; see FSGrowPending.
 	// A read-only mount cannot be grown, so the grow stays owed to the next writable one.
-	if meta.FSGrowPending && !opts.ReadOnly {
+	// Without an established type there is no telling which tool grows it, so it stays owed too.
+	if meta.FSGrowPending && !opts.ReadOnly && onDisk != "" {
 		if id == mountguard.UnknownID {
 			// Read before the grow: afterwards another mount may be at the target.
 			if id, finding = p.identifyOwnMount(ctx, &meta, target); finding != nil {
@@ -1209,13 +1210,15 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 	return "", false, nil
 }
 
-// ensureFilesystem probes, formats an empty device and records the type in one critical section, and returns the type actually on the device.
-func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsType string, readOnly bool) (string, error) {
+// ensureFilesystem probes, formats an empty device and records the type in one critical section.
+// It returns the type to mount with, and the supported type found or just made; the second is empty
+// when the device carries something else, and the first is then only what the caller asked for.
+func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsType string, readOnly bool) (mountType, onDisk string, err error) {
 	// The caller holds p.mu.
 	dev := p.fsDevice(meta)
 	found, empty, err := p.probeDevice(ctx, dev)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !empty {
 		// Reconcile the record with a supported filesystem already on the device, e.g. from an attempt that failed before recording.
@@ -1223,29 +1226,29 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 			// What is on the device wins over what the caller asked for and
 			// over what the record said, because it is the only one of the
 			// three that is a fact.
-			return found, p.reconcileFSType(meta.Name, found)
+			return found, found, p.reconcileFSType(meta.Name, found)
 		}
 		// Something this provider does not manage. The record is left alone —
 		// it drives mkfs and grow decisions that only make sense for the two
 		// filesystems supported — and so is the caller's type.
-		return fsType, nil
+		return fsType, "", nil
 	}
 
 	// A read-only mount does not get to write, and creating a filesystem is the
 	// largest write there is. Refusing says so plainly; going ahead would
 	// format a volume for a caller who asked not to change it.
 	if readOnly {
-		return "", &common.ArgumentError{
+		return "", "", &common.ArgumentError{
 			Name:   "read-only mount",
 			Reason: fmt.Sprintf("volume %q carries no filesystem and a read-only mount cannot create one: mount it read-write once first", meta.Name),
 		}
 	}
 	if mkfsErr := p.mkfs(ctx, fsType, dev); mkfsErr != nil {
-		return "", mkfsErr
+		return "", "", mkfsErr
 	}
 
 	// MountOptions.FSType may override the recorded type.
-	return fsType, p.reconcileFSType(meta.Name, fsType)
+	return fsType, fsType, p.reconcileFSType(meta.Name, fsType)
 }
 
 // reconcileFSType re-reads the record and stores the filesystem now on the volume; callers hold the provider lock.
