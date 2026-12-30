@@ -5395,6 +5395,84 @@ func TestResizeRefusesADetachedResource(t *testing.T) {
 	}
 }
 
+// TestResizeRefusesAnUnprovableRole: only a Secondary defers the grow. A role that is not known, or a resource that
+// went down, may be a Primary that owes it, at the read before the extension and at the one after it.
+func TestResizeRefusesAnUnprovableRole(t *testing.T) {
+	newSize := testSize * 2
+	status := func(role string) string {
+		return statusJSON(testVolume, 0, role, "Connected", "Established", "UpToDate")
+	}
+	for name, tc := range map[string]struct {
+		status string
+		role   string // as reported
+		down   bool
+	}{
+		"no role":            {status: strings.Replace(status(""), `"role": "",`, "", 1)},
+		"Unknown":            {status: status("Unknown"), role: "Unknown"},
+		"a role of no DRBD":  {status: status("Tertiary"), role: "Tertiary"},
+		"a resource is down": {status: emptyStatus, down: true},
+	} {
+		for _, second := range []bool{false, true} {
+			for _, owed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/second read %v/owed %v", name, second, owed), func(t *testing.T) {
+					p, r := newTestProvider(t)
+					provision(t, p, r, defaultSpec())
+					before, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					before.FSGrowPending = owed
+					if err = p.writeMeta(&before); err != nil {
+						t.Fatalf("writeMeta: %v", err)
+					}
+					r.reset()
+
+					// Everything the resize would run is scripted, so that only the refusal stops it.
+					r.scriptLVS(lvsJSON(lvEntry{
+						Name: testVolume, VG: testVG,
+						Size: strconv.FormatInt(roundUpTo(backingBytes(testSize, false), testExtentSize), 10),
+					}))
+					r.on(binLVExtend, "--size", strconv.FormatInt(backingBytes(newSize, false), 10)+"b", "vg0/vol1").returns("")
+					resized := r.on(binDRBDAdm, "resize", testVolume).returns("")
+					r.scriptStatus(tc.status)
+					if second {
+						r.scriptStatus(primaryStatus(testVolume, 0))
+						resized.then(func() { r.scriptStatus(tc.status) })
+					}
+
+					err = p.Resize(context.Background(), testVolume, newSize)
+					var refused *RoleError
+					var down *VolumeError
+					switch {
+					case tc.down:
+						if !errors.As(err, &down) || down.Volume != testVolume || !errors.Is(err, common.ErrNotAttached) {
+							t.Errorf("Resize = %v, want a VolumeError for %s with ErrNotAttached", err, testVolume)
+						}
+					case !errors.As(err, &refused) || refused.Volume != testVolume || refused.Role != tc.role || !errors.Is(err, ErrRoleUnknown):
+						t.Errorf("Resize = %v, want a RoleError for %s with the role %q and ErrRoleUnknown", err, testVolume, tc.role)
+					}
+
+					if second {
+						r.assertRan(t, "drbdadm resize vol1")
+					} else {
+						r.assertNotRan(t, "lvextend")
+						r.assertNotRan(t, "drbdadm resize")
+					}
+					r.assertNotRan(t, "blkid")
+					after, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					if after.SizeBytes != testSize || after.FSGrowPending != owed || after.FSType != before.FSType {
+						t.Errorf("record after the refusal: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+							after.SizeBytes, after.FSGrowPending, after.FSType, testSize, owed, before.FSType)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestRestoreIntoALargerVolume: the copy goes at the source's size, then lvextend and drbdadm resize grow it.
 func TestRestoreIntoALargerVolume(t *testing.T) {
 	p, r := newTestProvider(t)
