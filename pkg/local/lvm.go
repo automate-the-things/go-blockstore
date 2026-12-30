@@ -510,21 +510,27 @@ func (p *Provider) requireNoSignature(ctx context.Context, device string) error 
 	return nil
 }
 
-// requireDevice reports a path that the mount table finds missing or no usable device, such as a regular file, for
-// settledFSType, and a lookup that was canceled or ran out of time. Any other failure of the table is left out, although
-// it does not show that the device is there. For a device that blkid is silent about, requireNoSignature shows that,
-// because wipefs fails on a missing one; a type that blkid names is then taken as it is, also from a regular file.
+// requireDevice reports a path that is missing or no usable device, such as a regular file, for settledFSType, and a
+// lookup that was canceled or ran out of time. The mount table answers for the path when it can. A table that fails for
+// another reason says nothing about the path, and blkid and wipefs read a regular file as readily as a device, so the
+// path itself then has to be a block device.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
 	_, err := p.mountpointsFor(ctx, device)
-	if isUnidentified(err, device) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return &LVMError{Op: opProbe, Ref: device, Err: err}
+	if err == nil {
+		return nil
 	}
-	return nil
+	if !isUnidentified(err, device) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if _, _, err = p.deviceNumber(device); err == nil {
+			return nil
+		}
+	}
+	return &LVMError{Op: opProbe, Ref: device, Err: err}
 }
 
 // settledFSType is probeFSType for a caller that acts on the answer. Each answer counts only when requireDevice passes
-// after it: blkid is silent about a missing device, and it names the type of an image in a regular file. "" also needs
-// a second probe that gives it, for a node that was late for the first, and nothing listed on the device.
+// after it, also when the mount table cannot be read: blkid is silent about a missing device, and it names the type of
+// an image in a regular file. "" also needs a second probe that gives it, for a node that was late for the first, and
+// nothing listed on the device.
 func (p *Provider) settledFSType(ctx context.Context, device string) (string, error) {
 	for range 2 {
 		fsType, err := p.probeFSType(ctx, device)
