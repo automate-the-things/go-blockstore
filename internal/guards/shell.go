@@ -97,6 +97,12 @@ func scanShellForFailOpen(root, rel string) ([]Finding, error) {
 // comment that mentions one. That is the case behind a "case", whose patterns have a
 // lone ")", behind a backquote, and behind the rest of what losesTrack names.
 //
+// In the body of a here-document a "#" starts no comment. What stands behind it is left out
+// all the same, because it is a comment in the script that the document makes. Only a
+// substitution there counts, which the shell runs unless the end of the document is quoted.
+// Where the end of it is not sure, or it has a here-document of its own, all that follows
+// counts until the document ends.
+//
 // It does not see:
 //
 //   - a quote inside "` `" within double quotes, nor \' within $' ' outside a
@@ -162,11 +168,11 @@ func (r *shellReader) read(line string) []reading {
 		return r.readMake(line)
 	}
 	text, isShell := r.shellText(line)
-	whole := r.readText(text, isShell)
+	parts := r.readText(text, isShell)
 	if isShell {
-		return []reading{whole}
+		return parts
 	}
-	return readScalar(text, whole)
+	return readScalar(text, parts[0])
 }
 
 // readEachWay is read for a guard that a comment must not mislead. Where it is not sure
@@ -188,31 +194,36 @@ func (r *shellReader) readEachWay(line string) []reading {
 
 // readText reads a line of shell, or of text that can hold some. Reading what is left
 // without the comment once more with no quote open could only take more away, so it is
-// not done.
-func (r *shellReader) readText(text string, isShell bool) reading {
+// not done. The first reading is the line. In a here-document another one can have what the
+// shell runs behind a "#", which starts no comment there.
+func (r *shellReader) readText(text string, isShell bool) []reading {
 	switch {
 	case !isShell:
 		r.closeShell()
 		r.commands.isLost = r.inBlock && foldedScalar.MatchString(stripLineComment(text))
-		return r.readLine(text)
+		return []reading{r.readLine(text)}
 	case r.shell.isLost:
-		return reading{command: text}
+		return []reading{{command: text}}
 	case len(r.shell.documents) > 0:
 		r.shell.inWord = false
 		// The body has no quotes. Text that a line only prints counts, because another
 		// file can run it.
-		document := r.shell.documents[0]
+		document := &r.shell.documents[0]
 		if document.isEndedBy(text) {
 			r.shell.documents = r.shell.documents[1:]
 		}
 		line := behindCommand(text, stripLineComment(text))
 		line.passages = document.passages(line.command)
-		return line
+		parts := []reading{line}
+		if command := document.runsBehind(len(line.command), text, r.shell.isMake); command != "" {
+			parts = append(parts, reading{command: command})
+		}
+		return parts
 	}
 	r.shell.isMake = !hasExt(r.rel, ".sh", ".yml", ".yaml")
 	line := behindCommand(text, stripShellComment(text, &r.shell))
 	line.passages = r.readCommands(line.command)
-	return line
+	return []reading{line}
 }
 
 // closeShell forgets what the shell text so far leaves open.
@@ -398,7 +409,7 @@ func (r *shellReader) readMake(line string) []reading {
 	} else {
 		line = withoutRecipePrefixes(line)
 	}
-	parts := []reading{r.readText(line, true)}
+	parts := r.readText(line, true)
 	// The lines of a define can be one script or a recipe, where no quote goes over a
 	// line end. Which one is not known here, so both are read.
 	if r.defines > 0 && !continues {
@@ -437,7 +448,7 @@ func (r *shellReader) readOutsideRecipe(line string, continues bool) []reading {
 	// Behind the ";" of a rule is a recipe, which the next lines can carry on.
 	r.inBlock = true
 	recipe := strings.TrimLeft(whole[end+1:], "\t @-+")
-	return []reading{{command: code}, r.readText(recipe, true)}
+	return append([]reading{{command: code}}, r.readText(recipe, true)...)
 }
 
 // makeCodeEnd returns where the comment of a line starts, or, in a line that can be a
@@ -560,6 +571,73 @@ type openDocument struct {
 	isLiteral bool
 	// command is what reads the document, or nil when that is not known.
 	command *shellCommand
+	// inner is what the substitution that is open in the body leaves open, or nil.
+	inner *shellState
+}
+
+// backquoted matches the text in front of the "`" that ends a substitution.
+var backquoted = regexp.MustCompile("(?s)^(?:[^`\\\\]|\\\\.?)*")
+
+// runsBehind returns the text of the substitutions on a line of the body that go on behind
+// from. Outside them the body has no quotes and no comments. A substitution that cannot be
+// followed counts up to its "`", or as "$( )" up to the end of the document.
+func (d *openDocument) runsBehind(from int, line string, isMake bool) string {
+	if d.isLiteral {
+		return ""
+	}
+	var command strings.Builder
+	for at := 0; at < len(line); {
+		inner := d.inner
+		if inner == nil {
+			at = d.readBody(line, at, isMake)
+			continue
+		}
+		rest := line[at:]
+		if !inner.endsWithFirst {
+			rest = backquoted.FindString(rest)
+		}
+		part := rest
+		if !inner.isLost {
+			part = stripShellComment(rest, inner)
+			inner.isLost = inner.isLost || len(inner.documents) > 0
+		}
+		if at+len(part) > from {
+			command.WriteString(part + "\n")
+		}
+		switch {
+		case !inner.endsWithFirst:
+			at += len(rest) + 1
+			if at <= len(line) {
+				d.inner = nil
+			}
+		case len(inner.open) == 0:
+			at += len(part)
+			d.inner = nil
+		default:
+			at = len(line)
+		}
+	}
+	return command.String()
+}
+
+// readBody reads what stands at a place in the body outside a substitution, and returns
+// where the text goes on.
+func (d *openDocument) readBody(line string, at int, isMake bool) int {
+	state := &shellState{isMake: isMake}
+	switch line[at] {
+	case '\\':
+		return state.escapedEnd(line, at)
+	case '`':
+		d.inner = state
+	case '$':
+		end := state.readDollar(line, at)
+		if len(state.open) > 0 {
+			state.endsWithFirst = true
+			d.inner = state
+		}
+		return end
+	}
+	return at + 1
 }
 
 // flagInSubstitution is the flag in a command that the shell runs for a document.
@@ -610,6 +688,8 @@ type shellState struct {
 	// double quote is no quote of the shell. A substitution in it is followed only to see
 	// where it ends.
 	isPlain bool
+	// endsWithFirst: the text starts in a substitution and ends where that one does.
+	endsWithFirst bool
 }
 
 // top returns what was opened last, or 0.
@@ -641,7 +721,8 @@ func stripLineComment(line string) string {
 }
 
 // stripShellComment returns the part of a line that is executed: everything
-// before a "#" that starts a word outside quotes. Any other "#", as in "$#",
+// before a "#" that starts a word outside quotes, or before the text behind the end that
+// endsWithFirst sets. Any other "#", as in "$#",
 // "${#list[@]}" or a quoted string, is part of the command. state is what is open where
 // the line starts, and is changed to what is open where it ends.
 func stripShellComment(line string, state *shellState) string {
@@ -686,6 +767,9 @@ func stripShellComment(line string, state *shellState) string {
 		}
 		if top == arithmetic && c == ')' {
 			i++ // the second one of "))"
+		}
+		if state.endsWithFirst && len(state.open) == 0 {
+			return line[:i+1]
 		}
 		wordStart = state.isCode() && strings.IndexByte(" \t;&|()<>", c) >= 0 &&
 			(c != ')' || !state.carriesOn(line[:i], top))
