@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
@@ -42,10 +43,17 @@ import (
 // primary result rather than as a failure signal (findmnt reports "not found"
 // with 1, blkid with 2).
 //
+// Its Stderr MUST carry what the command wrote to standard error. blkid exits
+// with 2 for an empty device and for one it could not open, and only the text
+// tells them apart: without it, a device that holds data can be formatted.
+//
+// The output of wipefs --no-act --noheadings MUST be returned as it is: blkid
+// is as silent about conflicting signatures as about an empty device, and a
+// device is formatted only when wipefs succeeds and prints nothing.
+//
 // NOTE: this seam is duplicated. pkg/local defines an equivalent one for the
 // same reason, and neither can import the other without pkg/common growing a
-// dependency this package is not free to add. Unifying them in pkg/common is
-// left to the HA wave; see the report on issue #3.
+// dependency this package is not free to add.
 type CommandRunner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
@@ -114,6 +122,7 @@ var allowedBinaries = map[string]struct{}{
 	binLVS:       {},
 	binLVChange:  {},
 	binBlkid:     {},
+	binWipefs:    {},
 	binResize2fs: {},
 	binXFSGrowfs: {},
 	binE2fsck:    {},
@@ -148,7 +157,10 @@ func (r execRunner) Run(ctx context.Context, name string, args ...string) ([]byt
 	if _, ok := allow[name]; !ok {
 		return nil, &CommandError{
 			Cmd: name, Args: args, ExitCode: -1,
-			Err: fmt.Errorf("%w: %q is not a program this provider runs", common.ErrInvalidArgument, name),
+			Err: &common.ArgumentError{
+				Name:   "command",
+				Reason: strconv.Quote(name) + " is not a program this provider runs",
+			},
 		}
 	}
 

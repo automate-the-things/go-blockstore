@@ -15,66 +15,32 @@ package local
 
 import (
 	"context"
-	"sort"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // PreflightMode selects which privilege checks New runs before it hands back a
-// Provider.
+// Provider. See preflight.Mode; requiredCapabilities derives what each mode
+// checks here.
 //
-// The checks exist because the privileges this provider needs are granted by
-// three independent mechanisms — capabilities, seccomp and an LSM profile — and
-// a deployment can satisfy two of them and fail the third silently until the
-// first volume is attached. See package preflight.
-type PreflightMode int
+// It is a type of its own, not an alias, so a caller can tell the modes of two
+// providers apart by type.
+type PreflightMode preflight.Mode
 
 const (
 	// PreflightConfigured checks the capabilities this provider's configuration
-	// will actually exercise, for each seam left at its real implementation. It
-	// is the zero value, so a provider built for production is checked without
-	// anybody having to opt in.
-	//
-	// A seam replaced by the caller is NOT checked, and that is a derivation
-	// rather than a guess: a Provider given its own Mounter does not call
-	// mount(2), so mount(2) being unavailable would not affect it. Injecting a
-	// seam is an explicit act that replaces the real operation.
-	PreflightConfigured PreflightMode = iota
+	// will exercise, for each seam left at its real implementation. It is the
+	// zero value; see preflight.ModeConfigured for why.
+	PreflightConfigured = PreflightMode(preflight.ModeConfigured)
 
 	// PreflightAll checks every capability the provider could need, whatever
-	// seams were injected. Use it in a component that means to prove the
-	// deployment is correct rather than merely that this provider will work.
-	PreflightAll
+	// seams were injected.
+	PreflightAll = PreflightMode(preflight.ModeAll)
 
-	// PreflightOff runs no checks.
-	//
-	// It exists for callers that construct a Provider they will not perform
-	// privileged operations with — enumerating configuration, validating
-	// settings in a CLI, a test harness driving fakes through the factory. It
-	// is an explicit, recorded choice in configuration, never a default and
-	// never something this package infers, because the failure it re-enables is
-	// exactly the one the checks were added to remove.
-	PreflightOff
+	// PreflightOff runs no checks. It is an explicit choice, never a default;
+	// see preflight.ModeOff.
+	PreflightOff = PreflightMode(preflight.ModeOff)
 )
-
-// preflightModeNames maps the mode onto the settings spelling, so the settings
-// parser and the documentation cannot drift.
-var preflightModeNames = map[string]PreflightMode{
-	"configured": PreflightConfigured,
-	"all":        PreflightAll,
-	"off":        PreflightOff,
-}
-
-// preflightModeSpellings returns the accepted settings values in a stable
-// order, for the error a misspelling produces.
-func preflightModeSpellings() []string {
-	spellings := make([]string, 0, len(preflightModeNames))
-	for spelling := range preflightModeNames {
-		spellings = append(spellings, spelling)
-	}
-	sort.Strings(spellings)
-	return spellings
-}
 
 // requiredCapabilities derives the needed capabilities from the Options before defaults are applied.
 func requiredCapabilities(opts Options, mode PreflightMode) []preflight.Capability {
@@ -95,7 +61,7 @@ func requiredCapabilities(opts Options, mode PreflightMode) []preflight.Capabili
 	}
 
 	// Encryption needs the kernel keyring and implies device-mapper.
-	if all || (opts.luks == nil && (opts.Encrypted || opts.KeyProvider != nil)) {
+	if all || (opts.luks == nil && (opts.Encrypted || opts.KeyProvider != nil || opts.LUKSKeyFile != "")) {
 		capabilities = append(capabilities, preflight.CapabilityKernelKeyring)
 		usesDeviceMapper = true
 	}

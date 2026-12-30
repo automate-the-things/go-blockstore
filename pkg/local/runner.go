@@ -24,7 +24,7 @@ import (
 )
 
 // CommandRunner executes an external command. Every system tool this provider
-// drives — lvm, mkfs, findmnt, blkid, dd — goes through this one interface, so
+// drives — lvm, mkfs, blkid — goes through this one interface, so
 // tests exercise the whole provider against a fake and never need root, LVM or
 // a block device.
 //
@@ -52,9 +52,13 @@ import (
 //
 // Run returns the command's standard output. When the command starts and exits
 // non-zero it returns *ExitError, which the provider distinguishes from a
-// failure to start at all — several tools (blkid, findmnt) report "no such
-// thing" as a non-zero exit, and treating a missing binary the same way would
+// failure to start at all — blkid reports "no such thing" as a non-zero exit,
+// and treating a missing binary the same way would
 // silently turn a broken host into an empty answer.
+//
+// Its Stderr MUST carry what the command wrote to standard error. blkid exits
+// with 2 for a device without a signature, and can do so for one it could not
+// open; only the text tells them apart.
 type CommandRunner interface {
 	Run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error)
 }
@@ -108,7 +112,7 @@ type execRunner struct{}
 // Run executes name with args, feeding it stdin when non-nil.
 //
 // The command inherits the process environment with LC_ALL and LANG forced to
-// C. lvs, blkid and findmnt output is parsed here, and a localized build
+// C. lvs and blkid output is parsed here, and a localized build
 // otherwise translates the very field names and numeric formats the parser
 // depends on.
 func (execRunner) Run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
@@ -131,7 +135,7 @@ func (execRunner) Run(ctx context.Context, stdin []byte, name string, args ...st
 				Stdout: strings.TrimSpace(stdout.String()),
 			}
 		}
-		return stdout.Bytes(), fmt.Errorf("go-blockstore/local: running %s: %w", name, err)
+		return stdout.Bytes(), &RunError{Op: opRun, Program: name, Err: err}
 	}
 	return stdout.Bytes(), nil
 }
@@ -144,7 +148,7 @@ func runCommand(cmd *exec.Cmd, stdin []byte) error {
 
 	pipe, err := cmd.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("go-blockstore/local: opening stdin for %s: %w", cmd.Path, err)
+		return &RunError{Op: opOpenStdin, Program: cmd.Path, Err: err}
 	}
 	if err := cmd.Start(); err != nil {
 		_ = pipe.Close()

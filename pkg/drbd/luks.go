@@ -18,7 +18,7 @@ package drbd
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strconv"
 
 	"github.com/jeremyhahn/go-enclave"
 
@@ -74,8 +74,10 @@ var ErrMappingStale = errors.New("the volume's plaintext mapping is smaller than
 type KeyProvider = luks.KeyProvider
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
-// re-reading it on each call so a rotated key file takes effect without
-// restarting the process. It is what luks_key_file installs.
+// re-reading it on each call, so a changed key file is presented from the next
+// operation on, without restarting the process. Changing the file does not
+// re-key a container that already exists: it still opens only with the
+// passphrase its keyslot holds. It is what luks_key_file installs.
 func FileKeyProvider(path string) KeyProvider { return luks.FileKeyProvider(errScope, path) }
 
 // StaticKeyProvider returns a KeyProvider backed by a fixed passphrase, held in
@@ -150,7 +152,13 @@ func (p *Provider) requireContainerOpen(ctx context.Context, meta *resourceMeta)
 		return err
 	}
 	if !open {
-		return fmt.Errorf("volume %q: promote it on this node to unlock it: %w", meta.Name, ErrNotUnlocked)
+		return &UnlockError{
+			Volume:  meta.Name,
+			Mapping: p.fsDevice(meta),
+			Device:  devicePath(meta.Minor),
+			Remedy:  remedyNotUnlocked,
+			Err:     ErrNotUnlocked,
+		}
 	}
 	return nil
 }
@@ -165,14 +173,18 @@ func (p *Provider) requireFreshMapping(ctx context.Context, meta *resourceMeta) 
 	if !size.Stale() {
 		return nil
 	}
-	return fmt.Errorf("volume %q: its plaintext mapping %s is %d bytes but the container on %s now holds %d — "+
-		"the mapping was sized when Promote opened it and cannot be grown in place. "+
-		"Unmount it, Demote, and Promote to reopen it over the device as it is now, then repeat the Resize "+
-		"(from a mounted volume it grows online): %w",
-		meta.Name, p.fsDevice(meta), size.MappingBytes, dev, size.DataBytes, ErrMappingStale)
+	return &UnlockError{
+		Volume:       meta.Name,
+		Mapping:      p.fsDevice(meta),
+		Device:       dev,
+		MappingBytes: size.MappingBytes,
+		DeviceBytes:  size.DataBytes,
+		Remedy:       remedyMappingStale,
+		Err:          ErrMappingStale,
+	}
 }
 
-// openContainer unlocks the LUKS container over the DRBD device from Promote, formatting only a device blkid reports empty.
+// openContainer unlocks the LUKS container over the DRBD device from Promote, formatting only a device confirmEmpty reports empty, so never a mounted one.
 func (p *Provider) openContainer(ctx context.Context, meta *resourceMeta) error {
 	if !p.cfg.Encrypted {
 		return nil
@@ -191,6 +203,9 @@ func (p *Provider) openContainer(ctx context.Context, meta *resourceMeta) error 
 	}
 
 	found, empty, err := p.probeDevice(ctx, dev)
+	if err == nil && empty {
+		found, empty, err = p.confirmEmpty(ctx, dev)
+	}
 	if err != nil {
 		return err
 	}
@@ -203,9 +218,11 @@ func (p *Provider) openContainer(ctx context.Context, meta *resourceMeta) error 
 		// The container is there: this node is taking over a volume its peer
 		// formatted, or its own after a demote.
 	default:
-		return fmt.Errorf("%w: volume %q is configured encrypted but %s carries %s; "+
-			"this provider will not format a container over it",
-			common.ErrInvalidArgument, meta.Name, dev, describeSignature(found))
+		return &common.ArgumentError{
+			Name: "volume",
+			Reason: "volume " + strconv.Quote(meta.Name) + " is configured encrypted but " + dev + " carries " +
+				describeSignature(found) + "; this provider will not format a container over it",
+		}
 	}
 
 	return p.crypt.Open(ctx, meta.Name, dev)

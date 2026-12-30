@@ -73,10 +73,10 @@ func TestRenderResource(t *testing.T) {
 		"protocol C;",
 		`on "node-a" {`,
 		"node-id 0;",
-		"address ipv4 10.10.0.1:7792;",
+		"address ipv4 192.0.2.1:7792;",
 		`on "node-b" {`,
 		"node-id 1;",
-		"address ipv4 10.10.0.2:7792;",
+		"address ipv4 192.0.2.2:7792;",
 		"# Generated: 2026-08-26T12:00:00Z",
 	} {
 		if !strings.Contains(got, want) {
@@ -297,9 +297,9 @@ func TestListMetaFailsClosedOnAnUnreadableRecord(t *testing.T) {
 		SettingConfigDir:   p.Config().ConfigDir,
 		SettingStateDir:    p.Config().StateDir,
 		SettingNodeName:    testNode,
-		SettingNodeAddress: "10.10.0.1",
+		SettingNodeAddress: "192.0.2.1",
 		SettingPeerNode:    testPeer,
-		SettingPeerAddress: "10.10.0.2",
+		SettingPeerAddress: "192.0.2.2",
 
 		// Same reason as testSettings: this test is about record handling, not
 		// about whether this host has a drbd module and CAP_NET_ADMIN.
@@ -313,6 +313,40 @@ func TestListMetaFailsClosedOnAnUnreadableRecord(t *testing.T) {
 	}
 	if got := r.commands(); len(got) != 0 {
 		t.Errorf("Provision ran commands before it could see what was allocated: %v", got)
+	}
+}
+
+// TestListMetaWithoutAStateDirectory: a missing state directory holds no records, and is not an error.
+func TestListMetaWithoutAStateDirectory(t *testing.T) {
+	p, _ := newTestProvider(t)
+	p.cfg.StateDir = filepath.Join(t.TempDir(), "absent")
+
+	metas, err := p.listMeta()
+	if err != nil {
+		t.Fatalf("listMeta: %v", err)
+	}
+	if metas == nil {
+		t.Fatal("listMeta = nil, want an empty slice")
+	}
+	if len(metas) != 0 {
+		t.Fatalf("listMeta = %v, want none", metas)
+	}
+}
+
+// TestListMetaWithAnEmptyStateDirectory: a state directory that holds no records gives an empty slice, not nil.
+func TestListMetaWithAnEmptyStateDirectory(t *testing.T) {
+	p, _ := newTestProvider(t)
+	p.cfg.StateDir = t.TempDir()
+
+	metas, err := p.listMeta()
+	if err != nil {
+		t.Fatalf("listMeta: %v", err)
+	}
+	if metas == nil {
+		t.Fatal("listMeta = nil, want an empty slice")
+	}
+	if len(metas) != 0 {
+		t.Fatalf("listMeta = %v, want none", metas)
 	}
 }
 
@@ -342,9 +376,9 @@ func TestRecordsFromAnotherVolumeGroupAreRefused(t *testing.T) {
 		SettingConfigDir:   p.Config().ConfigDir,
 		SettingStateDir:    p.Config().StateDir,
 		SettingNodeName:    testNode,
-		SettingNodeAddress: "10.10.0.1",
+		SettingNodeAddress: "192.0.2.1",
 		SettingPeerNode:    testPeer,
-		SettingPeerAddress: "10.10.0.2",
+		SettingPeerAddress: "192.0.2.2",
 
 		// Same reason as testSettings: this test is about record handling, not
 		// about whether this host has a drbd module and CAP_NET_ADMIN.
@@ -633,12 +667,12 @@ func TestBackingBytesCheckedDetectsOverflow(t *testing.T) {
 }
 
 // TestBackingBytesAllocatesTheLUKSHeaderOnTop pins the other half of the
-// sizing contract, the half #13 first got wrong. common.VolumeSpec.SizeBytes is
-// USABLE capacity, so on an encrypted provider the LUKS2 header is allocated
-// on top of the request exactly as DRBD's metadata is — the data area DRBD
-// exports is usable plus header, and the metadata reservation is computed
-// from THAT, since the bitmap covers the header's blocks too. pkg/local has
-// always done this; the two backends now agree.
+// sizing contract. common.VolumeSpec.SizeBytes is USABLE capacity, so on an
+// encrypted provider the LUKS2 header is allocated on top of the request
+// exactly as DRBD's metadata is — the data area DRBD exports is usable plus
+// header, and the metadata reservation is computed from THAT, since
+// the bitmap covers the header's blocks too. pkg/local does the same, so the two
+// backends agree.
 //
 // The expectations are literals worked out by hand from DRBD's formula, not a
 // restatement of the function under test, so the table fails if the header is

@@ -29,20 +29,20 @@ var (
 	// One goroutine per volume is not a convenience, it is the serialization:
 	// the controller's check-then-act sequences — read the replication state,
 	// then promote; check the remaining lease, then act — are safe because
-	// exactly one goroutine per volume performs them. A second manager would
-	// interleave two of those sequences against one device, and the lease
-	// cannot prevent it, because both would be running under the same node's
-	// single lease.
-	ErrAlreadyManaged = errors.New("volume already managed by this controller")
+	// exactly one goroutine per volume performs them. A second manager could
+	// interleave two of those sequences against one device, and the lease does
+	// not prevent it: once the first manager loses the lease, the second can
+	// acquire it and promote while the first is still demoting.
+	ErrAlreadyManaged = errors.New("ha: volume already managed by this controller")
 
 	// ErrNotManaged is returned by Status for a volume with no manager.
-	ErrNotManaged = errors.New("volume not managed by this controller")
+	ErrNotManaged = errors.New("ha: volume not managed by this controller")
 
 	// ErrNotPromotable reports that the local replication state is not one the
 	// controller will promote. It is wrapped with the state and the reason.
 	// It is a refusal, not a failure: the volume is intact and the controller
 	// retries on the next reconcile.
-	ErrNotPromotable = errors.New("replication state is not safe to promote")
+	ErrNotPromotable = errors.New("ha: replication state is not safe to promote")
 
 	// ErrNotServiceable reports that the local copy ALREADY holds the primary
 	// role, and is in a state this controller will not announce as serving.
@@ -51,11 +51,11 @@ var (
 	// see [adoptEligibility]. The controller does not demote in this case: the
 	// copy is already in service, and pulling it out from under a running
 	// workload is not a decision a refusal to announce should make.
-	ErrNotServiceable = errors.New("the local copy is primary but not in a state safe to serve")
+	ErrNotServiceable = errors.New("ha: the local copy is primary but not in a state safe to serve")
 
 	// ErrLeaseTooShort reports that too little of the acknowledged lease
 	// remained for the controller to initiate a promotion under it.
-	ErrLeaseTooShort = errors.New("insufficient acknowledged lease remaining to promote")
+	ErrLeaseTooShort = errors.New("ha: insufficient acknowledged lease remaining to promote")
 
 	// ErrRenewFailed reports a renewal the backend did not acknowledge. The
 	// lease is NOT lost — Done decides that, not this — but the deadline did
@@ -65,47 +65,53 @@ var (
 	// allowed to clear exactly this and nothing else: a refusal standing from
 	// the last reconcile is a fact about the VOLUME, and no amount of talking
 	// to the Coordinator resolves it.
-	ErrRenewFailed = errors.New("lease renewal was not acknowledged")
+	ErrRenewFailed = errors.New("ha: lease renewal was not acknowledged")
 
 	// ErrFenced reports that the lease was lost. Once it is set the controller
 	// initiates no promotion for that volume until it is elected again.
-	ErrFenced = errors.New("fenced: primary lease lost")
+	ErrFenced = errors.New("ha: fenced: primary lease lost")
 
-	// ErrRoleNotYielded reports that the best-effort demote after a fence did
-	// not take, so the local copy may still be writable with no lease behind
-	// it. It is always wrapped alongside [ErrFenced].
+	// ErrRoleNotYielded reports that the best-effort demote after a fence, or
+	// a shutdown demote during which the lease ended, did not take, so the local
+	// copy may still be writable with no lease behind it. It is always wrapped
+	// alongside [ErrFenced].
 	//
 	// It is a separate sentinel because it marks an UNRESOLVED hazard, and that
-	// is a different thing from the fence itself. A fence is an event and stays
-	// in the record; this is a condition that persists until somebody acts on
-	// it, so it survives the controller moving on — a retry loop that replaced
-	// it with a contender's error would stop reporting the unsafe state exactly
-	// when nobody is watching.
-	ErrRoleNotYielded = errors.New("the local copy could not be demoted after the lease was lost")
+	// is a different thing from the fence itself. A campaigning controller
+	// replaces a plain fence with the error of its next refused acquisition, but
+	// keeps this one — a retry loop that replaced it with a contender's error
+	// would stop reporting the unsafe state exactly when nobody is watching. It
+	// is cleared when this controller acquires the lease again.
+	ErrRoleNotYielded = errors.New("ha: the local copy could not be demoted after the lease was lost")
 )
 
 // Phase is the controller's relationship to one volume's primary lease.
 type Phase string
 
 const (
-	// PhaseIdle is the phase before the first acquisition attempt.
+	// PhaseIdle is the phase until the first acquisition attempt is answered.
 	PhaseIdle Phase = "idle"
 
 	// PhaseCampaigning means this controller does not hold the volume's lease.
 	// It covers both reasons — another node holds it, or the Coordinator could
 	// not answer — because the controller's behavior is identical in each: it
-	// promotes nothing and retries. Status.Err says which.
+	// promotes nothing and retries. Status.Err says which, unless it still
+	// carries an earlier [ErrRoleNotYielded].
 	PhaseCampaigning Phase = "campaigning"
 
 	// PhaseLeading means this controller holds the volume's lease.
 	PhaseLeading Phase = "leading"
 
-	// PhaseFenced means the lease was lost. The controller initiates no
-	// promotion in this phase; it moves back to PhaseCampaigning only by
-	// starting a new acquisition.
+	// PhaseFenced means the lease was lost, or that the manager was stopped
+	// with a promotion in flight, which is void; only the first wraps
+	// [ErrFenced]. The controller initiates no promotion in this phase. Unless
+	// it is stopped, it leaves on the answer to its next acquisition: to
+	// PhaseLeading if it gets the lease, to PhaseCampaigning if not.
 	PhaseFenced Phase = "fenced"
 
-	// PhaseStopped means the manager returned; the volume is no longer managed.
+	// PhaseStopped means the manager has finished. It is the last phase
+	// Config.Observer is given; once Manage has returned, Controller.Status
+	// reports [ErrNotManaged] instead.
 	PhaseStopped Phase = "stopped"
 )
 
@@ -123,7 +129,8 @@ type Status struct {
 	// LeaseKey is the Coordinator key the volume's primary lease binds to.
 	LeaseKey string
 
-	// Epoch counts acquisitions of the lease by this manager, starting at one.
+	// Epoch counts acquisitions of the lease by this manager; it is zero until
+	// the first.
 	// It is what distinguishes "still leading" from "led, was fenced, and was
 	// elected again": a promotion belongs to the epoch it was issued under.
 	Epoch uint64
@@ -144,11 +151,17 @@ type Status struct {
 	//
 	// It is dropped on fencing, before any demote is attempted, because the
 	// authorization expires with the lease whether or not the device could be
-	// demoted.
+	// demoted. A graceful stop still holds the lease, and drops it only once the
+	// demote has returned or the lease has ended.
+	//
+	// Between reconciles it is the last answer: a failed renewal or a failed
+	// replication-state read is reported in Err and leaves it as it was.
 	Primary bool
 
-	// Repl is the replication state observed at the last reconcile. The zero
-	// value means none has been observed yet.
+	// Repl is the replication state last read, with Role updated after a
+	// promotion or demote that succeeded. It is read only while leading, so on
+	// a node that is campaigning it is old, or has an empty Conn if this
+	// manager has never read it.
 	Repl common.ReplState
 
 	// LeaseDeadline is when the last ACKNOWLEDGED acquire or renew expires. It

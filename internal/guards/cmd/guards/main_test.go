@@ -14,6 +14,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,16 +90,65 @@ func TestRunExitsNonZeroOnADirtyTree(t *testing.T) {
 	}
 }
 
-// TestRunRefusesAnEmptyScannerSet is #47's other stated requirement at the
-// command line: an empty guard set exits non-zero rather than reading as a
-// clean sweep.
+// TestRunRefusesAnEmptyScannerSet: at the command line, an empty guard set
+// is a problem with the run, not a clean sweep and not a finding.
 func TestRunRefusesAnEmptyScannerSet(t *testing.T) {
 	var out, errOut strings.Builder
-	if code := run(&out, &errOut, ".", nil); code != exitFindings {
-		t.Fatalf("run with no scanners = %d, want a non-zero %d", code, exitFindings)
+	if code := run(&out, &errOut, ".", nil); code != 2 {
+		t.Fatalf("run with no scanners = %d, want 2", code)
 	}
 	if !strings.Contains(out.String(), "no scanners") {
 		t.Errorf("the output does not say the sweep had nothing to run: %q", out.String())
+	}
+}
+
+// TestRunReportsAFailedScan: a scan that failed, or that read no files, exits 2
+// even when another scanner has findings.
+func TestRunReportsAFailedScan(t *testing.T) {
+	dirty := guards.Scanner{Name: "dirty", Scan: func(string) (guards.Result, error) {
+		return guards.Result{
+			Examined: []string{"planted.go"},
+			Findings: []guards.Finding{{File: "planted.go", Line: 1, Message: "a planted violation"}},
+		}, nil
+	}}
+	for name, scan := range map[string]func(string) (guards.Result, error){
+		"scan error":       func(string) (guards.Result, error) { return guards.Result{}, errors.New("unreadable") },
+		"nothing examined": func(string) (guards.Result, error) { return guards.Result{}, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errOut strings.Builder
+			scanners := []guards.Scanner{dirty, {Name: "broken", Scan: scan}}
+			if code := run(&out, &errOut, ".", scanners); code != 2 {
+				t.Fatalf("run with a failed scan = %d, want 2\n%s", code, out.String())
+			}
+			if !strings.Contains(out.String(), "broken") {
+				t.Errorf("the output does not name the scanner that failed: %q", out.String())
+			}
+		})
+	}
+}
+
+// TestRunShowsTheFindingsBesideAScanError: a file that cannot be read hides no finding
+// of the files before it, and the run still counts as one that could not scan.
+func TestRunShowsTheFindingsBesideAScanError(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{"go.mod": "module example.org/tree\n", "a.sh": "cmd || true\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "nothing-is-here"), filepath.Join(dir, "b.sh")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	var out, errOut strings.Builder
+	if code := run(&out, &errOut, dir, []guards.Scanner{guards.FailOpenShell()}); code != exitCannotScan {
+		t.Errorf("run = %d, want %d\n%s", code, exitCannotScan, out.String())
+	}
+	for _, want := range []string{"FAIL", "b.sh", "a.sh:1: "} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the output does not have %q: %q", want, out.String())
+		}
 	}
 }
 

@@ -18,6 +18,10 @@ package luktest_test
 import (
 	"context"
 	"crypto"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -113,5 +117,76 @@ func TestJSONAreaRefusesWhatIsNotAHeader(t *testing.T) {
 	raw[8] = 0x7f // hdr_size becomes a huge number, far past the end of the buffer
 	if _, err := luktest.JSONArea(raw, 0); err == nil {
 		t.Error("JSONArea accepted a header that declares more bytes than the container has")
+	}
+}
+
+// TestHeaderSizeErrorMatchesTheTextItReplaces drives JSONArea into each refusal
+// and compares the error with the fmt.Errorf form it replaces.
+func TestHeaderSizeErrorMatchesTheTextItReplaces(t *testing.T) {
+	declaring := func(size uint64) []byte {
+		raw := make([]byte, 4096)
+		binary.BigEndian.PutUint64(raw[8:16], size)
+		return raw
+	}
+
+	tests := []struct {
+		name   string
+		raw    []byte
+		fields luktest.HeaderSizeError
+		want   error
+	}{
+		{
+			name:   "an empty container",
+			raw:    nil,
+			fields: luktest.HeaderSizeError{Reason: luktest.ReasonTooSmall},
+			want:   fmt.Errorf("the container is %d bytes, too small to hold a header", 0),
+		},
+		{
+			name:   "a container shorter than the binary header",
+			raw:    make([]byte, 4095),
+			fields: luktest.HeaderSizeError{Container: 4095, Reason: luktest.ReasonTooSmall},
+			want:   fmt.Errorf("the container is %d bytes, too small to hold a header", 4095),
+		},
+		{
+			name:   "a declared size of zero",
+			raw:    declaring(0),
+			fields: luktest.HeaderSizeError{Reason: luktest.ReasonNotHeaderSize},
+			want:   fmt.Errorf("the header declares %d bytes, not a LUKS2 header size", 0),
+		},
+		{
+			name:   "a declared size that does not fit an int",
+			raw:    declaring(math.MaxUint64),
+			fields: luktest.HeaderSizeError{Declared: math.MaxUint64, Reason: luktest.ReasonNotHeaderSize},
+			want:   fmt.Errorf("the header declares %d bytes, not a LUKS2 header size", uint64(math.MaxUint64)),
+		},
+		{
+			name:   "a declared size past the end",
+			raw:    declaring(16384),
+			fields: luktest.HeaderSizeError{Declared: 16384, Container: 4096, Reason: luktest.ReasonPastEnd},
+			want:   fmt.Errorf("the header declares %d bytes, past the end of a %d-byte container", 16384, 4096),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			area, err := luktest.JSONArea(tc.raw, 0)
+			if err == nil {
+				t.Fatalf("JSONArea returned %d bytes and no error", len(area))
+			}
+			if got, want := err.Error(), tc.want.Error(); got != want {
+				t.Errorf("Error() = %q, want %q", got, want)
+			}
+
+			var sizeErr *luktest.HeaderSizeError
+			if !errors.As(fmt.Errorf("reading: %w", err), &sizeErr) {
+				t.Fatal("errors.As(*HeaderSizeError) = false")
+			}
+			if *sizeErr != tc.fields {
+				t.Errorf("fields = %+v, want %+v", *sizeErr, tc.fields)
+			}
+			if cause := errors.Unwrap(err); cause != nil {
+				t.Errorf("errors.Unwrap(err) = %v, want nil", cause)
+			}
+		})
 	}
 }

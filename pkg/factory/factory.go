@@ -34,7 +34,7 @@ var (
 // convention of database/sql.Register. Registration happens at init time from
 // build-tag-gated files, so either is a build-configuration mistake — two files
 // claiming one name, or a provider wired up without a constructor — and it is
-// discovered on the first line of main rather than as a nil-call panic inside
+// discovered before main runs rather than as a nil-call panic inside
 // NewProvider, or a silently mis-wired backend, much later. Overwriting a
 // duplicate instead would make which provider wins depend on package
 // initialization order.

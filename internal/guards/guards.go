@@ -47,10 +47,11 @@
 //
 // The skip scanner in particular parses Go rather than matching text, because a
 // textual one fires on its own documentation: this very package names t.Skip in
-// prose several times.
+// prose.
 package guards
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -103,7 +104,8 @@ type Scanner struct {
 	// Scan reads the tree rooted at root and reports what it examined and what
 	// it found. It returns an error only when the SCAN ITSELF failed —
 	// unreadable directory, unparseable file — never for a violation. A scan
-	// that could not run is not a scan that passed.
+	// that could not run is not a scan that passed. A Result beside the error
+	// has what was read and found all the same.
 	Scan func(root string) (Result, error)
 }
 
@@ -141,6 +143,10 @@ func Run(root string, scanners []Scanner) (map[string]Result, error) {
 		result, err := scanner.Scan(root)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", scanner.Name, err))
+			// Findings cannot be read as a pass, so they stay beside the error.
+			if len(result.Findings) > 0 {
+				results[scanner.Name] = result
+			}
 			continue
 		}
 		if len(result.Examined) == 0 {
@@ -230,4 +236,53 @@ func hasExt(rel string, exts ...string) bool {
 		}
 	}
 	return false
+}
+
+// isShellBearing reports whether rel is a file that holds shell: a script, a
+// YAML workflow or a Makefile.
+func isShellBearing(rel string) bool {
+	return hasExt(rel, ".sh", ".yml", ".yaml") ||
+		rel == "Makefile" || strings.HasSuffix(rel, "/Makefile")
+}
+
+// scanFiles runs scan over every file under root that matches keep, and
+// collects what it examined and what it found. It stops at the first file that
+// fails, and returns with the error what it has until then.
+func scanFiles(root string, keep func(rel string) bool, scan func(root, rel string) ([]Finding, error)) (Result, error) {
+	files, err := walk(root, keep)
+	if err != nil {
+		return Result{}, err
+	}
+
+	var result Result
+	for _, rel := range files {
+		findings, err := scan(root, rel)
+		result.Findings = append(result.Findings, findings...)
+		if err != nil {
+			return result, err
+		}
+		result.Examined = append(result.Examined, rel)
+	}
+	return result, nil
+}
+
+// scanLines calls visit for each line of a file, with its 1-based number and
+// the line before it, which is empty for the first.
+func scanLines(root, rel string, visit func(number int, previous, line string)) error {
+	// #nosec G304 -- rel comes from walk over the repository tree.
+	handle, err := os.Open(filepathJoin(root, rel))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = handle.Close() }()
+
+	scanner := bufio.NewScanner(handle)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	previous := ""
+	for number := 1; scanner.Scan(); number++ {
+		line := scanner.Text()
+		visit(number, previous, line)
+		previous = line
+	}
+	return scanner.Err()
 }

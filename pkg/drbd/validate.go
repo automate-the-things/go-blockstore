@@ -55,30 +55,49 @@ var reservedLVMSubstrings = []string{
 // names the thing being validated so the error says which argument was wrong.
 func validateName(kind, name string) error {
 	if name == "" {
-		return fmt.Errorf("%w: %s is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s is empty", kind),
+		}
 	}
 	if !nameRe.MatchString(name) {
-		return fmt.Errorf("%w: %s %q must match %s", common.ErrInvalidArgument, kind, name, nameRe)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q must match %s", kind, name, nameRe),
+		}
 	}
 	if _, bad := reservedNames[name]; bad {
-		return fmt.Errorf("%w: %s %q is reserved by drbdadm", common.ErrInvalidArgument, kind, name)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is reserved by drbdadm", kind, name),
+		}
 	}
 	if digitsRe.MatchString(name) {
-		return fmt.Errorf("%w: %s %q must not be all digits: drbdsetup would read it as a minor number", common.ErrInvalidArgument, kind, name)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q must not be all digits: drbdsetup would read it as a minor number", kind, name),
+		}
 	}
 	if strings.HasPrefix(name, "minor-") {
-		return fmt.Errorf("%w: %s %q must not start with %q: drbdsetup reserves that spelling", common.ErrInvalidArgument, kind, name, "minor-")
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q must not start with %q: drbdsetup reserves that spelling", kind, name, "minor-"),
+		}
 	}
 	for _, prefix := range reservedLVMPrefixes {
 		if strings.HasPrefix(name, prefix) {
-			return fmt.Errorf("%w: %s %q starts with %q, which LVM reserves; lvcreate would refuse it",
-				common.ErrInvalidArgument, kind, name, prefix)
+			return &common.ArgumentError{
+				Name:   kind,
+				Reason: fmt.Sprintf("%s %q starts with %q, which LVM reserves; lvcreate would refuse it", kind, name, prefix),
+			}
 		}
 	}
 	for _, sub := range reservedLVMSubstrings {
 		if strings.Contains(name, sub) {
-			return fmt.Errorf("%w: %s %q contains %q, which LVM reserves; lvcreate would refuse it",
-				common.ErrInvalidArgument, kind, name, sub)
+			return &common.ArgumentError{
+				Name:   kind,
+				Reason: fmt.Sprintf("%s %q contains %q, which LVM reserves; lvcreate would refuse it", kind, name, sub),
+			}
 		}
 	}
 	return nil
@@ -87,13 +106,22 @@ func validateName(kind, name string) error {
 // validateHostname checks a node name destined for an "on" section.
 func validateHostname(kind, host string) error {
 	if host == "" {
-		return fmt.Errorf("%w: %s is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s is empty", kind),
+		}
 	}
 	if len(host) > 253 {
-		return fmt.Errorf("%w: %s %q exceeds 253 bytes", common.ErrInvalidArgument, kind, host)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q exceeds 253 bytes", kind, host),
+		}
 	}
 	if !hostnameRe.MatchString(host) {
-		return fmt.Errorf("%w: %s %q is not a valid hostname", common.ErrInvalidArgument, kind, host)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is not a valid hostname", kind, host),
+		}
 	}
 	return nil
 }
@@ -113,7 +141,10 @@ func validateFSType(fsType string) error {
 		return nil
 	}
 	if _, ok := supportedFilesystems[fsType]; !ok {
-		return fmt.Errorf("%w: filesystem type %q is not supported (want one of %s)", common.ErrInvalidArgument, fsType, sortedKeys(supportedFilesystems))
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: fmt.Sprintf("filesystem type %q is not supported (want one of %s)", fsType, sortedKeys(supportedFilesystems)),
+		}
 	}
 	return nil
 }
@@ -155,7 +186,10 @@ var allowedMountFlags = map[string]struct{}{
 func validateMountFlags(flags []string) error {
 	for _, f := range flags {
 		if _, ok := allowedMountFlags[f]; !ok {
-			return fmt.Errorf("%w: mount flag %q is not allowed", common.ErrInvalidArgument, f)
+			return &common.ArgumentError{
+				Name:   "mount flag",
+				Reason: fmt.Sprintf("mount flag %q is not allowed", f),
+			}
 		}
 	}
 	return nil
@@ -174,25 +208,43 @@ func mountFlagsAreClassified() (string, bool) {
 // validateMountTarget requires an absolute, clean path with no control characters and no whitespace at a component edge.
 func validateMountTarget(target string) error {
 	if target == "" {
-		return fmt.Errorf("%w: mount target is empty", common.ErrInvalidArgument)
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: "mount target is empty",
+		}
 	}
 	for _, r := range target {
 		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: mount target %q contains a control character (%#U)", common.ErrInvalidArgument, target, r)
+			return &common.ArgumentError{
+				Name:   "mount target",
+				Reason: fmt.Sprintf("mount target %q contains a control character (%#U)", target, r),
+			}
 		}
 	}
 	if !filepath.IsAbs(target) {
-		return fmt.Errorf("%w: mount target %q must be an absolute path", common.ErrInvalidArgument, target)
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: fmt.Sprintf("mount target %q must be an absolute path", target),
+		}
 	}
 	if filepath.Clean(target) != target {
-		return fmt.Errorf("%w: mount target %q must be in cleaned form (%q)", common.ErrInvalidArgument, target, filepath.Clean(target))
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: fmt.Sprintf("mount target %q must be in cleaned form (%q)", target, filepath.Clean(target)),
+		}
 	}
 	if target == "/" {
-		return fmt.Errorf("%w: mount target must not be the root filesystem", common.ErrInvalidArgument)
+		return &common.ArgumentError{
+			Name:   "mount target",
+			Reason: "mount target must not be the root filesystem",
+		}
 	}
 	for _, component := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
 		if component != strings.TrimSpace(component) {
-			return fmt.Errorf("%w: mount target %q has leading or trailing whitespace in component %q", common.ErrInvalidArgument, target, component)
+			return &common.ArgumentError{
+				Name:   "mount target",
+				Reason: fmt.Sprintf("mount target %q has leading or trailing whitespace in component %q", target, component),
+			}
 		}
 	}
 	return nil

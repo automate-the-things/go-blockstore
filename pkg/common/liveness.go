@@ -16,7 +16,7 @@ package common
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strconv"
 )
 
 // Liveness is an oracle's answer about one attachment: whether the thing that
@@ -65,7 +65,7 @@ func (l Liveness) Valid() bool { return l == LivenessHeld || l == LivenessReleas
 // therefore never folded into LivenessReleased — the answer that permits
 // reclaiming an attachment — and never quietly into LivenessHeld either, which
 // would make an outage of the oracle look like a fleet with no orphans.
-var ErrLivenessIndeterminate = errors.New("go-blockstore: whether an attachment's owner is still alive could not be determined")
+var ErrLivenessIndeterminate = errors.New("common: whether an attachment's owner is still alive could not be determined")
 
 // LivenessOracle answers whether the attachment of a volume still has a live
 // owner.
@@ -110,7 +110,7 @@ type LivenessOracle interface {
 //   - a value outside the two this package defines, the zero value included.
 func LivenessOf(ctx context.Context, oracle LivenessOracle, volID string) (Liveness, error) {
 	if oracle == nil {
-		return "", fmt.Errorf("%w: no liveness oracle is configured", ErrLivenessIndeterminate)
+		return "", &LivenessError{Reason: "no liveness oracle is configured"}
 	}
 
 	state, err := oracle.AttachmentLiveness(ctx, volID)
@@ -119,11 +119,14 @@ func LivenessOf(ctx context.Context, oracle LivenessOracle, volID string) (Liven
 		if errors.Is(err, ErrLivenessIndeterminate) {
 			return "", err
 		}
-		return "", fmt.Errorf("%w: %w", ErrLivenessIndeterminate, err)
+		return "", &LivenessError{Err: err}
 	}
 	if !state.Valid() {
-		return "", fmt.Errorf("%w: the oracle answered %q, which is neither %q nor %q",
-			ErrLivenessIndeterminate, string(state), string(LivenessHeld), string(LivenessReleased))
+		return "", &LivenessError{
+			Reason: "the oracle answered " + strconv.Quote(string(state)) + ", which is neither " +
+				strconv.Quote(string(LivenessHeld)) + " nor " + strconv.Quote(string(LivenessReleased)),
+			State: state,
+		}
 	}
 	return state, nil
 }

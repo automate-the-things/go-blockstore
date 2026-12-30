@@ -20,9 +20,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/jeremyhahn/go-luks2/pkg/dmcrypt"
 	"golang.org/x/sys/unix"
@@ -350,6 +352,46 @@ func TestDeviceMapperWitness(t *testing.T) {
 			}
 			if tc.openErr != nil && closed != 0 {
 				t.Error("the witness closed a descriptor it never opened")
+			}
+		})
+	}
+}
+
+// TestMountProbeDetailHoldsForEveryInconclusiveWitness covers each way the
+// device-mapper witness ends without an answer. The control node opens in most
+// of them, so the finding must not state that it was unreachable.
+func TestMountProbeDetailHoldsForEveryInconclusiveWitness(t *testing.T) {
+	cases := map[string]struct {
+		openErr    error
+		versionErr error
+		closeErr   error
+	}{
+		"the control node does not open":      {openErr: unix.ENOENT},
+		"the ioctl is filtered":               {versionErr: unix.EPERM},
+		"the ioctl fails for another reason":  {versionErr: unix.ENOTTY},
+		"the descriptor does not close clean": {closeErr: unix.EBADF},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyMount(unix.EPERM, func() capabilityWitness {
+				return deviceMapperWitness(deviceMapperSteps{
+					open:    func(string) (int, error) { return 7, tc.openErr },
+					version: func(int) error { return tc.versionErr },
+					close:   func(int) error { return tc.closeErr },
+				})
+			})
+			if got == nil {
+				t.Fatal("classifyMount(EPERM) reported a pass")
+			}
+			if got.Cause != CausePrivilegeOrPolicy {
+				t.Fatalf("Cause = %q, want %q", got.Cause, CausePrivilegeOrPolicy)
+			}
+			if !strings.Contains(got.Probe, "was inconclusive") {
+				t.Errorf("the finding does not say the check was inconclusive: %q", got.Probe)
+			}
+			if strings.Contains(got.Probe, "is not reachable") {
+				t.Errorf("the finding states the control node is unreachable, which the witness did not establish: %q", got.Probe)
 			}
 		})
 	}
@@ -996,6 +1038,38 @@ func requireClassified(t *testing.T, err error) {
 // CAP_NET_ADMIN and the DRBD control interface
 // -----------------------------------------------------------------------------
 
+// TestACanceledProbeNamesItself: every probe refuses a canceled context with its own capability and wording.
+func TestACanceledProbeNamesItself(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := map[Capability]struct {
+		probe Probe
+		want  string
+	}{
+		CapabilityDeviceMapper:  {deviceMapperProbe(deviceMapperSteps{}), "starting the device-mapper probe"},
+		CapabilityMount:         {mountProbe(mountSteps{}), "starting the mount probe"},
+		CapabilityKernelKeyring: {keyringProbe(nil), "starting the kernel-keyring probe"},
+		CapabilityNetAdmin:      {netAdminProbe(netAdminSteps{}), "starting the CAP_NET_ADMIN probe"},
+		CapabilityDRBDControl:   {drbdControlProbe(drbdControlSteps{}), "starting the DRBD control-interface probe"},
+	}
+	for capability, tc := range cases {
+		t.Run(string(capability), func(t *testing.T) {
+			var got *CapabilityError
+			if err := tc.probe(ctx); !errors.As(err, &got) {
+				t.Fatalf("probe = %v, want a *CapabilityError", err)
+			}
+			if got.Capability != capability || got.Cause != CauseIndeterminate || got.Probe != tc.want {
+				t.Errorf("probe = %q, %q, %q; want %q, %q, %q",
+					got.Capability, got.Cause, got.Probe, capability, CauseIndeterminate, tc.want)
+			}
+			if !errors.Is(got, context.Canceled) {
+				t.Errorf("probe = %v, want it to carry context.Canceled", got)
+			}
+		})
+	}
+}
+
 // TestTheNewProbesReturnATrueNilOnSuccess is a regression test for a trap this
 // package has now hit twice: a probe that returns a *CapabilityError directly
 // hands back a non-nil error holding a nil pointer on the success path, which
@@ -1051,10 +1125,7 @@ func TestClassifyNetAdmin(t *testing.T) {
 			unix.EPERM, answering(unix.EPERM), false, CauseSyscallBlocked,
 		},
 		"refused, and the socket could not even be created": {
-			unix.EPERM, answering(errors.New("socket: operation not permitted")), false, CauseSyscallBlocked,
-		},
-		"refused, with no witness to attribute it": {
-			unix.EPERM, nil, false, CausePrivilegeOrPolicy,
+			unix.EPERM, answering(os.NewSyscallError("socket", unix.EPERM)), false, CauseSyscallBlocked,
 		},
 		"an errno neither case explains": {
 			unix.EIO, answering(unix.EOPNOTSUPP), false, CauseIndeterminate,
@@ -1083,6 +1154,44 @@ func TestClassifyNetAdmin(t *testing.T) {
 	}
 }
 
+// TestNetAdminWitnessTellsAFilterFromAnInconclusiveRead: only the errnos a
+// filter answers with name a filter, and the witness's error is kept either way.
+func TestNetAdminWitnessTellsAFilterFromAnInconclusiveRead(t *testing.T) {
+	for witness, want := range map[unix.Errno]Cause{
+		unix.EPERM:   CauseSyscallBlocked,
+		unix.EACCES:  CauseSyscallBlocked,
+		unix.ENOSYS:  CauseSyscallBlocked,
+		unix.EMFILE:  CauseIndeterminate,
+		unix.ENFILE:  CauseIndeterminate,
+		unix.ENOMEM:  CauseIndeterminate,
+		unix.ENOBUFS: CauseIndeterminate,
+		unix.EIO:     CauseIndeterminate,
+		unix.ENODEV:  CauseIndeterminate,
+	} {
+		t.Run(unix.ErrnoName(witness), func(t *testing.T) {
+			got := classifyNetAdmin(unix.EPERM, func() error { return witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin(EPERM) reported a pass")
+			}
+			if got.Cause != want {
+				t.Errorf("Cause = %q, want %q", got.Cause, want)
+			}
+			if !errors.Is(got, unix.EPERM) {
+				t.Errorf("the finding lost the refusal of the privileged read: %v", got)
+			}
+			if !errors.Is(got, witness) {
+				t.Errorf("the finding lost the error of the unprivileged read: %v", got)
+			}
+			if blames := strings.Contains(got.Probe, "points to a filter"); blames != (want == CauseSyscallBlocked) {
+				t.Errorf("the finding blames a filter = %v for cause %q: %q", blames, want, got.Probe)
+			}
+			if strings.Contains(got.Error(), "\n") {
+				t.Errorf("the finding is not one line: %q", got.Error())
+			}
+		})
+	}
+}
+
 // TestNetAdminRemedyMatchesTheWitness is the point of the witness: an operator
 // must be told to fix the mechanism that is actually broken.
 func TestNetAdminRemedyMatchesTheWitness(t *testing.T) {
@@ -1100,6 +1209,48 @@ func TestNetAdminRemedyMatchesTheWitness(t *testing.T) {
 	}
 	if !strings.Contains(filtered.Remedy(), "seccomp") {
 		t.Errorf("a filtered syscall was not answered with a profile change:\n%s", filtered.Remedy())
+	}
+}
+
+// TestNetAdminProbeDetailMatchesTheReads keeps the finding to what the two
+// reads show: each opens a socket of its own, EOPNOTSUPP counts as reaching the
+// driver without the read succeeding, and a witness can fail without a refusal.
+func TestNetAdminProbeDetailMatchesTheReads(t *testing.T) {
+	cases := map[string]struct {
+		witness error
+		want    string
+		cause   Cause
+		kept    error
+	}{
+		"the driver has no answer to give": {unix.EOPNOTSUPP, "reached the driver", CausePrivilegeMissing, unix.EPERM},
+		"the read succeeds":                {nil, "reached the driver", CausePrivilegeMissing, unix.EPERM},
+		"the read is refused":              {unix.EPERM, "did not reach the driver either", CauseSyscallBlocked, unix.EPERM},
+		"no socket could be made":          {unix.EMFILE, "failed as well", CauseIndeterminate, unix.EMFILE},
+		"the read fails with an I/O error": {unix.EIO, "failed as well", CauseIndeterminate, unix.EIO},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyNetAdmin(unix.EPERM, func() error { return tc.witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin(EPERM) reported a pass")
+			}
+			if !strings.Contains(got.Probe, tc.want) {
+				t.Errorf("the finding does not say the unprivileged read %q: %q", tc.want, got.Probe)
+			}
+			if got.Cause != tc.cause {
+				t.Errorf("Cause = %q, want %q", got.Cause, tc.cause)
+			}
+			if !errors.Is(got, tc.kept) {
+				t.Errorf("the finding does not keep %v: %v", tc.kept, got)
+			}
+			if tc.cause != CauseSyscallBlocked && strings.Contains(got.Probe, "did not reach the driver") {
+				t.Errorf("the finding names a stage that %v does not show: %q", tc.witness, got.Probe)
+			}
+			if strings.Contains(got.Probe, "same socket") {
+				t.Errorf("the finding says the two reads share a socket: %q", got.Probe)
+			}
+		})
 	}
 }
 
@@ -1173,8 +1324,13 @@ func TestClassifyDRBDControl(t *testing.T) {
 		"the module is not loaded":          {unix.ENOENT, false, CauseKernelUnsupported},
 		"netlink itself is filtered":        {unix.EPERM, false, CauseSyscallBlocked},
 		"netlink is denied":                 {unix.EACCES, false, CauseSyscallBlocked},
-		"the address family is unsupported": {unix.EAFNOSUPPORT, false, CauseKernelUnsupported},
-		"the protocol is unsupported":       {unix.EPROTONOSUPPORT, false, CauseKernelUnsupported},
+		"the address family is unsupported": {newGenlSocketError(unix.EAFNOSUPPORT), false, CauseIndeterminate},
+		"the protocol is unsupported":       {newGenlSocketError(unix.EPROTONOSUPPORT), false, CauseIndeterminate},
+		"the socket is filtered":            {newGenlSocketError(unix.EPERM), false, CauseSyscallBlocked},
+		"the socket is denied":              {newGenlSocketError(unix.EACCES), false, CauseSyscallBlocked},
+		"no descriptor for the socket":      {newGenlSocketError(unix.EMFILE), false, CauseIndeterminate},
+		"EAFNOSUPPORT from a later step":    {unix.EAFNOSUPPORT, false, CauseIndeterminate},
+		"EPROTONOSUPPORT from a later step": {unix.EPROTONOSUPPORT, false, CauseIndeterminate},
 		"an errno with no row":              {unix.EIO, false, CauseIndeterminate},
 		"a reply too short to interpret":    {errShortNetlinkReply, false, CauseIndeterminate},
 	}
@@ -1212,6 +1368,194 @@ func TestDRBDControlRemedyDoesNotSendAnOperatorAfterPrivileges(t *testing.T) {
 	}
 	if strings.Contains(remedy, "--cap-add NET_ADMIN") {
 		t.Errorf("an unloaded module was answered with a capability grant:\n%s", remedy)
+	}
+}
+
+// TestDRBDRemedyCoversAKernelWithoutGenericNetlink: a refused socket never gets the module's remedy.
+func TestDRBDRemedyCoversAKernelWithoutGenericNetlink(t *testing.T) {
+	notModule := append([]string{"modprobe"}, drbdRemedyModule...)
+	checkDRBDRemedies(t, map[string]drbdRemedyCase{
+		"the address family is missing": {newGenlSocketError(unix.EAFNOSUPPORT), CauseIndeterminate, drbdRemedySocket, notModule},
+		"the protocol is missing":       {newGenlSocketError(unix.EPROTONOSUPPORT), CauseIndeterminate, drbdRemedySocket, notModule},
+		"a wrapped errno of the socket": {newGenlSocketError(os.NewSyscallError("socket", unix.EAFNOSUPPORT)), CauseIndeterminate, drbdRemedySocket, notModule},
+		"a wrapped error of the socket": {errors.Join(errors.New("the lookup failed"), newGenlSocketError(unix.EAFNOSUPPORT)), CauseIndeterminate, drbdRemedySocket, notModule},
+	})
+}
+
+// TestALaterStepIsNoRefusedSocket: the errnos of a refused socket, answered by the send, the receive or
+// the kernel's reply, say nothing about the socket and nothing about the drbd module.
+func TestALaterStepIsNoRefusedSocket(t *testing.T) {
+	for name, err := range map[string]error{
+		"the address family":  unix.EAFNOSUPPORT,
+		"the protocol":        unix.EPROTONOSUPPORT,
+		"a wrapped send step": os.NewSyscallError("sendto", unix.EAFNOSUPPORT),
+	} {
+		t.Run(name, func(t *testing.T) {
+			remedy := classifyDRBDControl(err).Remedy()
+			for _, not := range append(append([]string{"modprobe"}, drbdRemedyModule...), drbdRemedySocket...) {
+				if strings.Contains(remedy, not) {
+					t.Errorf("the remedy says %q, which this step does not establish:\n%s", not, remedy)
+				}
+			}
+			if remedy != causeRemedies[CauseIndeterminate] {
+				t.Errorf("the remedy is not the one for an undetermined answer:\n%s", remedy)
+			}
+		})
+	}
+}
+
+// TestTheSocketErrorKeepsItsErrno: a caller matches the errno through every layer of the finding.
+func TestTheSocketErrorKeepsItsErrno(t *testing.T) {
+	refused := newGenlSocketError(unix.EPROTONOSUPPORT)
+	for name, err := range map[string]error{
+		"bare":       refused,
+		"wrapped":    errors.Join(errors.New("the lookup failed"), refused),
+		"classified": classifyDRBDControl(refused),
+	} {
+		if !errors.Is(err, unix.EPROTONOSUPPORT) {
+			t.Errorf("%s: errors.Is does not find the errno in %v", name, err)
+		}
+		if errors.Is(err, unix.EAFNOSUPPORT) {
+			t.Errorf("%s: errors.Is finds an errno that is not in %v", name, err)
+		}
+	}
+}
+
+// TestAnAmbiguousSocketErrnoEstablishesNoCause: a policy gives the same errnos as a kernel without generic
+// netlink, so a caller must not be told that no configuration can help.
+func TestAnAmbiguousSocketErrnoEstablishesNoCause(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			checkAmbiguousSocket(t, classifyDRBDControl(newGenlSocketError(errno)), errno)
+		})
+	}
+}
+
+// checkAmbiguousSocket: the finding claims no cause, and keeps the errno and the remedy of a refused socket.
+func checkAmbiguousSocket(t *testing.T, err error, errno unix.Errno) {
+	t.Helper()
+	if errors.Is(err, ErrKernelUnsupported) {
+		t.Errorf("the finding matches ErrKernelUnsupported, which the errno does not establish: %v", err)
+	}
+	for _, want := range []error{ErrUnavailable, ErrIndeterminate, errno} {
+		if !errors.Is(err, want) {
+			t.Errorf("the finding does not match %q: %v", want, err)
+		}
+	}
+	var finding *CapabilityError
+	if !errors.As(err, &finding) {
+		t.Fatalf("the lookup = %v, want a *CapabilityError", err)
+	}
+	if remedy := finding.Remedy(); remedy != genericNetlinkRemedy {
+		t.Errorf("the finding got another remedy than that of a refused socket:\n%s", remedy)
+	}
+}
+
+// TestAnyOtherSocketErrnoKeepsTheRemedyOfItsCause: only the ambiguous errnos get the text about both.
+func TestAnyOtherSocketErrnoKeepsTheRemedyOfItsCause(t *testing.T) {
+	blocked := remedies[remedyKey{CapabilityDRBDControl, CauseSyscallBlocked}]
+	for errno, want := range map[unix.Errno]string{
+		unix.EPERM:  blocked,
+		unix.EACCES: blocked,
+		unix.EMFILE: causeRemedies[CauseIndeterminate],
+		unix.ENOMEM: causeRemedies[CauseIndeterminate],
+	} {
+		if remedy := classifyDRBDControl(newGenlSocketError(errno)).Remedy(); remedy != want {
+			t.Errorf("%v from the socket got another remedy than that of its cause:\n%s", errno, remedy)
+		}
+	}
+}
+
+// TestALookupUnderAnAddressFamilyPolicy drives the live lookup while a seccomp filter refuses the socket
+// call, as an address-family policy does. The kernel here supports generic netlink.
+func TestALookupUnderAnAddressFamilyPolicy(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			var filterErr, err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				// Never unlocked: the filter cannot be removed, so its thread ends with the goroutine.
+				runtime.LockOSThread()
+				if filterErr = refuseSockets(errno); filterErr == nil {
+					err = drbdControlProbe(liveDRBDControlSteps())(context.Background())
+				}
+			}()
+			<-done
+			if filterErr != nil {
+				t.Fatalf("installing the filter: %v", filterErr)
+			}
+			checkAmbiguousSocket(t, err, errno)
+		})
+	}
+}
+
+// refuseSockets makes every later socket call of this thread fail with errno.
+func refuseSockets(errno unix.Errno) error {
+	filter := []unix.SockFilter{
+		// The syscall number is the first word of struct seccomp_data.
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: 1, K: unix.SYS_SOCKET},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(errno)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+	}
+	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return err
+	}
+	return unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&program)), 0, 0)
+}
+
+// TestOnlyAFailedSocketIsASocketError drives the live lookup. With no descriptor left the socket
+// cannot be opened; an over-long name fails after it.
+func TestOnlyAFailedSocketIsASocketError(t *testing.T) {
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatalf("reading the descriptor limit: %v", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		t.Fatalf("lowering the descriptor limit: %v", err)
+	}
+	refused := resolveGenlFamily("nlctrl")
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatalf("restoring the descriptor limit: %v", err)
+	}
+	var socketErr *genlSocketError
+	var errno unix.Errno
+	if !errors.As(refused, &socketErr) || !errors.As(refused, &errno) {
+		t.Errorf("a lookup without a socket = %v, want a *genlSocketError with the errno", refused)
+	}
+
+	later := resolveGenlFamily(strings.Repeat("x", genlNameSize))
+	if later == nil {
+		t.Fatal("resolving an over-long name passed")
+	}
+	// Where a policy refuses the socket itself, the lookup never gets to the name.
+	if errors.Is(later, unix.EINVAL) && errors.As(later, &socketErr) {
+		t.Errorf("a failure after the socket = %v, which is reported as the socket's", later)
+	}
+}
+
+// TestASocketErrnoChangesOnlyTheDRBDRemedy: a refused socket picks the text for the family lookup alone.
+func TestASocketErrnoChangesOnlyTheDRBDRemedy(t *testing.T) {
+	for key, want := range map[remedyKey]string{
+		{CapabilityDeviceMapper, CauseKernelUnsupported}: remedies[remedyKey{CapabilityDeviceMapper, CauseKernelUnsupported}],
+		{CapabilityDeviceMapper, CauseIndeterminate}:     causeRemedies[CauseIndeterminate],
+		{CapabilityDRBDControl, CauseSyscallBlocked}:     remedies[remedyKey{CapabilityDRBDControl, CauseSyscallBlocked}],
+	} {
+		remedy := (&CapabilityError{Capability: key.capability, Cause: key.cause, Err: newGenlSocketError(unix.EAFNOSUPPORT)}).Remedy()
+		if remedy != want {
+			t.Errorf("%s/%s with a socket error got another remedy:\n%s", key.capability, key.cause, remedy)
+		}
+	}
+}
+
+// TestTheSocketRemedyDoesNotRecommendPrivileged: the remedy a refused socket selects is in no table.
+func TestTheSocketRemedyDoesNotRecommendPrivileged(t *testing.T) {
+	for _, errno := range []error{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT} {
+		t.Run("drbd without generic netlink/"+errno.Error(), func(t *testing.T) {
+			checkPrivilegedAdvice(t, "the remedy", (&CapabilityError{Capability: CapabilityDRBDControl, Cause: CauseIndeterminate, Err: newGenlSocketError(errno)}).Remedy())
+		})
 	}
 }
 
@@ -1257,6 +1601,11 @@ func TestDRBDControlProbeWithInjectedSteps(t *testing.T) {
 // a resolver that returned ENOENT for everything would look exactly like a
 // correct one on a host with no DRBD.
 func TestLiveGenlFamilyResolutionCanSayYes(t *testing.T) {
+	checkGenlFamilyResolution(t)
+}
+
+// checkGenlFamilyResolution holds the live lookup to what this thread's environment allows.
+func checkGenlFamilyResolution(t *testing.T) {
 	// Short enough to be a legal family name: the kernel's GENL_NAMSIZ is 16,
 	// and an over-long name answers EINVAL, which would prove nothing about
 	// whether the family exists. Measured while writing this.
@@ -1274,14 +1623,23 @@ func TestLiveGenlFamilyResolutionCanSayYes(t *testing.T) {
 	// reported as a blocked syscall, or misreported as an absent module? The
 	// second would send an operator to modprobe something already loaded, so it
 	// is worth more than the positive control here.
-	if errors.Is(control, unix.EPERM) || errors.Is(control, unix.EACCES) {
+	//
+	// An unsupported address family or protocol comes from a policy as well as
+	// from the kernel, so there the probe must name neither.
+	if want, refused := refusedLookupCause(control); refused {
 		got := resolveGenlFamily(absent)
 		if errors.Is(got, unix.ENOENT) {
-			t.Fatalf("netlink is blocked (%v) and an absent family still reported ENOENT; a blocked path must never look like an unloaded module", control)
+			t.Fatalf("netlink is refused (%v) and an absent family still reported ENOENT; a refused path must never look like an unloaded module", control)
 		}
-		if cause := classifyDRBDControl(got).Cause; cause != CauseSyscallBlocked {
-			t.Errorf("netlink is blocked and the cause is %q, want %q — an operator must not be sent to modprobe a module that is already there",
-				cause, CauseSyscallBlocked)
+		for name, err := range map[string]error{"nlctrl": control, absent: got} {
+			finding := classifyDRBDControl(err)
+			if finding == nil {
+				t.Fatalf("netlink is refused (%v) and looking up %s passed", control, name)
+			}
+			if finding.Cause != want {
+				t.Errorf("netlink is refused (%v) and the cause for %s is %q, want %q — an operator must not be sent to modprobe a module that is already there",
+					control, name, finding.Cause, want)
+			}
 		}
 		return
 	}
@@ -1301,10 +1659,65 @@ func TestLiveGenlFamilyResolutionCanSayYes(t *testing.T) {
 	}
 }
 
+// refusedLookupCause returns the cause the probe owes a lookup that a healthy host can refuse. The two ambiguous
+// errnos count from the socket call alone: a later step has no reason to give them.
+func refusedLookupCause(err error) (Cause, bool) {
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		return CauseSyscallBlocked, true
+	}
+	var refused *genlSocketError
+	if errors.As(err, &refused) && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)) {
+		return CauseIndeterminate, true
+	}
+	return "", false
+}
+
+// TestOnlyAKnownRefusalExcusesTheLookup: any other failure of the live lookup still fails its test.
+func TestOnlyAKnownRefusalExcusesTheLookup(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want Cause
+	}{
+		"the socket is filtered":              {newGenlSocketError(unix.EPERM), CauseSyscallBlocked},
+		"the socket is denied":                {newGenlSocketError(unix.EACCES), CauseSyscallBlocked},
+		"the send is denied":                  {unix.EACCES, CauseSyscallBlocked},
+		"the address family is unsupported":   {newGenlSocketError(unix.EAFNOSUPPORT), CauseIndeterminate},
+		"the protocol is unsupported":         {newGenlSocketError(unix.EPROTONOSUPPORT), CauseIndeterminate},
+		"no failure":                          {nil, ""},
+		"no such family":                      {unix.ENOENT, ""},
+		"no descriptor left":                  {newGenlSocketError(unix.EMFILE), ""},
+		"EAFNOSUPPORT from a later step":      {unix.EAFNOSUPPORT, ""},
+		"EPROTONOSUPPORT from a later step":   {unix.EPROTONOSUPPORT, ""},
+		"a reply that is too short to be one": {errShortNetlinkReply, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, refused := refusedLookupCause(tc.err); got != tc.want || refused != (tc.want != "") {
+				t.Errorf("refusedLookupCause(%v) = %q, %v; want %q", tc.err, got, refused, tc.want)
+			}
+		})
+	}
+}
+
 // TestLiveNetAdminProbeAgreesWithTheEnvironment is the two-sided check on a real
 // kernel, against an independent reading of the capability bit.
 func TestLiveNetAdminProbeAgreesWithTheEnvironment(t *testing.T) {
+	checkNetAdminProbe(t)
+}
+
+// checkNetAdminProbe holds the live probe to what this thread's environment allows.
+func checkNetAdminProbe(t *testing.T) {
 	err := netAdminProbe(liveNetAdminSteps())(context.Background())
+
+	// Without a socket the ioctl is never issued, so the capability decides nothing.
+	if socketErr := openInetSocket(); socketErr != nil {
+		if want, refused := refusedInetSocketFinding(socketErr); refused {
+			requireClassified(t, err)
+			if !errors.Is(err, want) {
+				t.Errorf("the socket is refused (%v) and the probe said %v, want %v", socketErr, err, want)
+			}
+			return
+		}
+	}
 
 	if hasCapability(t, capNetAdmin) {
 		if err != nil {
@@ -1318,6 +1731,43 @@ func TestLiveNetAdminProbeAgreesWithTheEnvironment(t *testing.T) {
 	requireClassified(t, err)
 	if !errors.Is(err, ErrPrivilegeMissing) && !errors.Is(err, ErrSyscallBlocked) && !errors.Is(err, ErrPrivilegeOrPolicy) {
 		t.Errorf("the probe said %v; with the capability absent the refusal must name the capability or the filter", err)
+	}
+}
+
+// openInetSocket opens the kind of socket the ethtool ioctl needs, and closes it.
+func openInetSocket() error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
+}
+
+// refusedInetSocketFinding returns what the net-admin probe owes a refused socket. EPERM and EACCES are the refusals
+// of a policy; the others name no mechanism.
+func refusedInetSocketFinding(err error) (error, bool) {
+	switch {
+	case errors.Is(err, unix.EPERM), errors.Is(err, unix.EACCES):
+		return ErrSyscallBlocked, true
+	case errors.Is(err, unix.EAFNOSUPPORT), errors.Is(err, unix.EPROTONOSUPPORT):
+		return ErrIndeterminate, true
+	}
+	return nil, false
+}
+
+// TestOnlyAKnownRefusalExcusesTheNetAdminProbe: any other failure of the socket still fails the live test.
+func TestOnlyAKnownRefusalExcusesTheNetAdminProbe(t *testing.T) {
+	for errno, want := range map[unix.Errno]error{
+		unix.EPERM:           ErrSyscallBlocked,
+		unix.EACCES:          ErrSyscallBlocked,
+		unix.EAFNOSUPPORT:    ErrIndeterminate,
+		unix.EPROTONOSUPPORT: ErrIndeterminate,
+		unix.EMFILE:          nil,
+		unix.ENOMEM:          nil,
+	} {
+		if got, refused := refusedInetSocketFinding(errno); !errors.Is(got, want) || refused != (want != nil) {
+			t.Errorf("refusedInetSocketFinding(%v) = %v, %v; want %v", errno, got, refused, want)
+		}
 	}
 }
 
@@ -1346,4 +1796,142 @@ func hasCapability(t *testing.T, bit uint) bool {
 	}
 	t.Fatal("/proc/self/status carried no CapEff line")
 	return false
+}
+
+// TestTheLiveChecksAcceptARefusedSocket runs the live checks where a policy refuses every socket call.
+func TestTheLiveChecksAcceptARefusedSocket(t *testing.T) {
+	for name, check := range map[string]func(*testing.T){
+		"the generic-netlink lookup": checkGenlFamilyResolution,
+		"the net-admin probe":        checkNetAdminProbe,
+	} {
+		for _, errno := range []unix.Errno{unix.EPERM, unix.EACCES, unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT} {
+			t.Run(name+"/"+unix.ErrnoName(errno), func(t *testing.T) {
+				// Never unlocked: the filter cannot be removed, so its thread ends with the subtest.
+				runtime.LockOSThread()
+				if err := refuseSockets(errno); err != nil {
+					t.Fatalf("installing the filter: %v", err)
+				}
+				check(t)
+			})
+		}
+	}
+}
+
+// TestAnEthtoolSocketThatCannotBeOpenedIsReportedAsSuch drives the live steps while a filter answers the
+// socket call. No ioctl is issued then, so neither the driver nor the capability has said anything.
+func TestAnEthtoolSocketThatCannotBeOpenedIsReportedAsSuch(t *testing.T) {
+	live := liveNetAdminSteps()
+	for read, steps := range map[string]netAdminSteps{
+		"the first read":  live,
+		"the second read": {privileged: func(string) error { return unix.EPERM }, witness: live.witness},
+	} {
+		for errno, want := range map[unix.Errno]struct {
+			cause  Cause
+			remedy []string
+		}{
+			unix.EPERM:           {CauseSyscallBlocked, []string{"Allow socket (AF_INET)", "seccomp"}},
+			unix.EACCES:          {CauseSyscallBlocked, []string{"Allow socket (AF_INET)", "seccomp"}},
+			unix.EAFNOSUPPORT:    {CauseIndeterminate, []string{"AF_INET in RestrictAddressFamilies=", "on a kernel with"}},
+			unix.EPROTONOSUPPORT: {CauseIndeterminate, []string{"AF_INET in RestrictAddressFamilies=", "on a kernel with"}},
+			unix.EMFILE:          {CauseIndeterminate, []string{causeRemedies[CauseIndeterminate]}},
+			// From the ioctl this one means that the driver was reached.
+			unix.EOPNOTSUPP: {CauseIndeterminate, []string{causeRemedies[CauseIndeterminate]}},
+		} {
+			t.Run(read+"/"+unix.ErrnoName(errno), func(t *testing.T) {
+				// Never unlocked: the filter cannot be removed, so its thread ends with the subtest.
+				runtime.LockOSThread()
+				if err := refuseSockets(errno); err != nil {
+					t.Fatalf("installing the filter: %v", err)
+				}
+				err := netAdminProbe(steps)(context.Background())
+
+				var finding *CapabilityError
+				if !errors.As(err, &finding) {
+					t.Fatalf("the probe = %v, want a *CapabilityError", err)
+				}
+				if finding.Cause != want.cause {
+					t.Errorf("Cause = %q, want %q", finding.Cause, want.cause)
+				}
+				if !errors.Is(err, errno) {
+					t.Errorf("the finding lost the errno of the socket: %v", err)
+				}
+				if !strings.Contains(err.Error(), "opening the ethtool socket: "+errno.Error()) {
+					t.Errorf("the finding does not say that the socket failed: %v", err)
+				}
+				if strings.Contains(err.Error(), "\n") {
+					t.Errorf("the finding is not one line: %q", err)
+				}
+				for _, wrong := range []string{"points to a filter on the ioctl", "reached the driver", "did not reach the driver"} {
+					if strings.Contains(finding.Probe, wrong) {
+						t.Errorf("the finding says %q, which no ioctl has shown: %q", wrong, finding.Probe)
+					}
+				}
+				remedy := finding.Remedy()
+				if strings.Contains(remedy, "NET_ADMIN") {
+					t.Errorf("the remedy names the capability:\n%s", remedy)
+				}
+				for _, text := range want.remedy {
+					if !strings.Contains(remedy, text) {
+						t.Errorf("the remedy does not say %q:\n%s", text, remedy)
+					}
+				}
+				checkPrivilegedAdvice(t, "the remedy", remedy)
+			})
+		}
+	}
+}
+
+// TestAnEthtoolIoctlErrnoKeepsItsMeaning: the errnos that a socket can give as well are read as before when
+// the ioctl gives them.
+func TestAnEthtoolIoctlErrnoKeepsItsMeaning(t *testing.T) {
+	for name, tc := range map[string]struct {
+		privileged, witness error
+		want                Cause
+	}{
+		"the first read, EPERM":         {unix.EPERM, unix.EOPNOTSUPP, CausePrivilegeMissing},
+		"the first read, EACCES":        {unix.EACCES, unix.EOPNOTSUPP, CauseIndeterminate},
+		"the first read, EAFNOSUPPORT":  {unix.EAFNOSUPPORT, unix.EOPNOTSUPP, CauseIndeterminate},
+		"the first read, EMFILE":        {unix.EMFILE, unix.EOPNOTSUPP, CauseIndeterminate},
+		"the second read, EPERM":        {unix.EPERM, unix.EPERM, CauseSyscallBlocked},
+		"the second read, EACCES":       {unix.EPERM, unix.EACCES, CauseSyscallBlocked},
+		"the second read, EAFNOSUPPORT": {unix.EPERM, unix.EAFNOSUPPORT, CauseIndeterminate},
+		"the second read, EMFILE":       {unix.EPERM, unix.EMFILE, CauseIndeterminate},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := classifyNetAdmin(tc.privileged, func() error { return tc.witness })
+			if got == nil {
+				t.Fatal("classifyNetAdmin reported a pass")
+			}
+			if got.Cause != tc.want {
+				t.Errorf("Cause = %q, want %q", got.Cause, tc.want)
+			}
+			want, ok := remedies[remedyKey{CapabilityNetAdmin, tc.want}]
+			if !ok {
+				want = causeRemedies[tc.want]
+			}
+			if got.Remedy() != want {
+				t.Errorf("the finding got another remedy than that of its cause:\n%s", got.Remedy())
+			}
+			if strings.Contains(got.Error(), "opening the ethtool socket") {
+				t.Errorf("the finding blames the socket: %v", got)
+			}
+		})
+	}
+}
+
+// TestOnlyAFailedSocketIsAnEthtoolSocketError drives the ioctls against an interface that does not exist: they
+// fail behind the socket, and the errno is the ioctl's own.
+func TestOnlyAFailedSocketIsAnEthtoolSocketError(t *testing.T) {
+	socketErr := openInetSocket()
+	steps := liveNetAdminSteps()
+	for name, read := range map[string]func(string) error{"the first read": steps.privileged, "the second read": steps.witness} {
+		err := read("absent0")
+		if err == nil {
+			t.Errorf("%s of an absent interface passed", name)
+		}
+		var unopened *ethtoolSocketError
+		if isSocket := errors.As(err, &unopened); isSocket != (socketErr != nil) {
+			t.Errorf("%s = %v, which is reported as the socket's = %v; the socket itself gives %v", name, err, isSocket, socketErr)
+		}
+	}
 }

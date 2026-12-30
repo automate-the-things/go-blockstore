@@ -16,12 +16,13 @@ package local
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
@@ -52,13 +53,16 @@ func resolveKeyFile(path string) (string, error) {
 		return "", nil
 	}
 	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("%w: %q is not absolute", ErrKeyFileUnresolvable, path)
+		return "", &KeyPathError{Path: path, Reason: strconv.Quote(path) + " is not absolute", Kind: ErrKeyFileUnresolvable}
 	}
 	// A path filepath.Clean would change is refused, since the kernel resolves "link/.." from the link's target.
 	if filepath.Clean(path) != path {
-		return "", fmt.Errorf("%w: %q is not a clean path; a key path must contain no %q, %q or trailing separator, "+
-			"because those resolve differently through a symlink than they read",
-			ErrKeyFileUnresolvable, path, "..", "//")
+		return "", &KeyPathError{
+			Path: path,
+			Reason: strconv.Quote(path) + ` is not a clean path; a key path must contain no "..", "//" or trailing separator, ` +
+				"because those resolve differently through a symlink than they read",
+			Kind: ErrKeyFileUnresolvable,
+		}
 	}
 
 	// Resolve the deepest existing ancestor, then re-attach the missing components.
@@ -70,14 +74,14 @@ func resolveKeyFile(path string) (string, error) {
 			return filepath.Join(resolved, missing), nil
 		}
 		if !os.IsNotExist(err) {
-			return "", fmt.Errorf("%w: resolving %q: %w", ErrKeyFileUnresolvable, path, err)
+			return "", &KeyPathError{Path: path, Reason: "resolving " + strconv.Quote(path), Kind: ErrKeyFileUnresolvable, Err: err}
 		}
 
 		parent := filepath.Dir(current)
 		if parent == current {
 			// Reached the root without finding anything that exists, which
 			// cannot happen on a running system and is not a case to guess at.
-			return "", fmt.Errorf("%w: nothing along %q exists", ErrKeyFileUnresolvable, path)
+			return "", &KeyPathError{Path: path, Reason: "nothing along " + strconv.Quote(path) + " exists", Kind: ErrKeyFileUnresolvable}
 		}
 		missing = filepath.Join(filepath.Base(current), missing)
 		current = parent
@@ -96,6 +100,20 @@ func withinPath(resolved, dir string) bool {
 	return strings.HasPrefix(resolved, dir+string(filepath.Separator))
 }
 
+// requireRemovableMount refuses a key file with a mount table that can never give the ID needed to remove a refused mount.
+func (p *Provider) requireRemovableMount() error {
+	if p.keyFile == "" || p.mountGuard().CanReport() {
+		return nil
+	}
+	return &KeyPathError{
+		Path: p.keyFile,
+		Reason: "the configured MountTable does not implement MountPropagationReader, so a mount refused because of " +
+			SettingLUKSKeyFile + " " + strconv.Quote(p.keyFile) + " could not be removed",
+		Kind: ErrKeyFileUnresolvable,
+		Err:  mountguard.ErrNoMountID,
+	}
+}
+
 // checkKeyFileOutside refuses a key file inside the resolved target; before a mount it can refuse but not approve.
 func (p *Provider) checkKeyFileOutside(target, why string) error {
 	if p.keyFile == "" {
@@ -108,12 +126,17 @@ func (p *Provider) checkKeyFileOutside(target, why string) error {
 	}
 	resolvedTarget, err := resolveKeyFile(target)
 	if err != nil {
-		return fmt.Errorf("%w: resolving %s %q: %w", ErrKeyFileUnresolvable, why, target, err)
+		return &KeyPathError{Path: target, Reason: "resolving " + why + " " + strconv.Quote(target), Kind: ErrKeyFileUnresolvable, Err: err}
 	}
 
 	if withinPath(key, resolvedTarget) {
-		return fmt.Errorf("%w: %s resolves to %s, inside %s (%s); the mount crosses the boundary and the key must not: %w",
-			common.ErrInvalidArgument, SettingLUKSKeyFile, key, resolvedTarget, why, ErrKeyFileInsideVolume)
+		return &KeyPathError{
+			Path: p.keyFile,
+			Reason: SettingLUKSKeyFile + " resolves to " + key + ", inside " + resolvedTarget + " (" + why + "); " +
+				"the mount crosses the boundary and the key must not",
+			Kind: common.ErrInvalidArgument,
+			Err:  ErrKeyFileInsideVolume,
+		}
 	}
 	return nil
 }
@@ -128,20 +151,25 @@ func (p *Provider) checkKeyFileOutsideOurVolumes(ctx context.Context, lvs []lvIn
 		if lvs[i].isSnapshot() {
 			continue
 		}
+		name := lvs[i].Name
 		// Both devices: an encrypted volume is mounted from its plaintext mapping.
-		for _, device := range []string{p.lvPath(lvs[i].Name), p.cryptPath(lvs[i].Name)} {
+		for _, device := range []string{p.lvPath(name), p.cryptPath(name)} {
 			mounts, err := p.mountpointsFor(ctx, device)
 			if err != nil {
-				// A missing device has no mounts; any other error is an unreadable table.
-				if errors.Is(err, os.ErrNotExist) {
+				// Only a missing device has no mounts; an absent mount table wraps the same error.
+				if mountinfo.IsMissingDevice(err, device) {
 					continue
 				}
-				return fmt.Errorf("%w: checking whether %s is inside %q's mounts: %w",
-					ErrKeyFileUnresolvable, SettingLUKSKeyFile, lvs[i].Name, err)
+				return &KeyPathError{
+					Path:   p.keyFile,
+					Reason: "checking whether " + SettingLUKSKeyFile + " is inside " + strconv.Quote(name) + "'s mounts",
+					Kind:   ErrKeyFileUnresolvable,
+					Err:    err,
+				}
 			}
 
 			for _, target := range mounts {
-				if err := p.checkKeyFileOutside(target, "a path volume "+lvs[i].Name+" is mounted at"); err != nil {
+				if err := p.checkKeyFileOutside(target, "a path volume "+name+" is mounted at"); err != nil {
 					return err
 				}
 			}
@@ -166,20 +194,23 @@ func (p *Provider) checkKeyFileAgainstMountedFilesystem(ctx context.Context, tar
 	return p.checkKeyFileOutsideOurVolumes(ctx, lvs)
 }
 
-// unwindRefusedMount unmounts a refused mount only if this volume is visible at the target, joining any rollback failure onto the finding.
-func (p *Provider) unwindRefusedMount(ctx context.Context, device, target string, finding error) error {
+// newMountID returns the ID of the mount just made at target, on a context of its own so a caller who gave up can still have it removed.
+func (p *Provider) newMountID(ctx context.Context, device, target string) (uint32, error) {
 	ctx, cancel := mountguard.UnwindContext(ctx)
 	defer cancel()
 
-	visible, err := p.visibleMountpointsFor(ctx, device)
-	if err != nil {
-		return errors.Join(finding, err)
+	return p.mountGuard().MountID(ctx, device, target)
+}
+
+// unwindKeyFileRefusal unmounts only the mount with the given ID and joins what kept it in place onto the finding; idErr is why there is no ID.
+func (p *Provider) unwindKeyFileRefusal(ctx context.Context, device, target string, id uint32, idErr, finding error) error {
+	left := p.mountGuard().Unwind(ctx, device, target, id, idErr, p.umount)
+	if left == nil {
+		return finding
 	}
-	if !contains(visible, target) {
-		return errors.Join(finding, errUnwindTargetTakenOver)
+	// The mount table's own error does not say that the refused mount was left in place.
+	if errors.Is(left, mountinfo.ErrNotVisibleThere) || errors.Is(left, mountinfo.ErrNotMounted) {
+		left = errors.Join(mountguard.ErrTargetTakenOver, left)
 	}
-	if err := p.umount(ctx, target); err != nil {
-		return errors.Join(finding, err)
-	}
-	return finding
+	return errors.Join(finding, left)
 }

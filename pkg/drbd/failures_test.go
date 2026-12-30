@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-blockstore/internal/blkdev"
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
@@ -125,7 +126,8 @@ func TestSystemCommandFailuresSurface(t *testing.T) {
 		},
 		{
 			"Mount: mkfs", func(r *fakeRunner) {
-				r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+				r.scriptMount(dev, "") // a mounted device is not formatted
+				r.blkidEmpty(dev)
 				r.on("mkfs.ext4", "-q", dev).fails(1, "mkfs.ext4: Device busy")
 			},
 			func(p *Provider) error {
@@ -438,6 +440,7 @@ func TestFilesystemGrowFailureOnXFS(t *testing.T) {
 
 	// Resize refuses a resource that is down, so this one is up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "xfs")
 
 	newSize := testSize * 2
 	r.scriptLVS(lvsJSON(lvEntry{
@@ -474,9 +477,9 @@ func TestFilesystemGrowRejectsAnUnknownType(t *testing.T) {
 	meta.FSType = "btrfs"
 
 	r.scriptMount("/dev/drbd0", testMountPoint)
-	_, err = p.growFilesystem(context.Background(), &meta)
+	_, err = p.growFilesystemAt(context.Background(), &meta, testMountPoint, mountguard.UnknownID)
 	if !errors.Is(err, common.ErrUnsupported) {
-		t.Fatalf("growFilesystem of an unknown type = %v, want ErrUnsupported", err)
+		t.Fatalf("growFilesystemAt of an unknown type = %v, want ErrUnsupported", err)
 	}
 	if !strings.Contains(err.Error(), "btrfs") {
 		t.Errorf("error %q does not name the filesystem", err)

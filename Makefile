@@ -86,19 +86,15 @@ MODULE := github.com/jeremyhahn/go-blockstore
 # named `mk` signed as agent-mk). This repo is developed in worktrees named
 # `go-blockstore-<issue>`, so that failure mode is not theoretical here.
 #
-# RELEASE_REMOTE is a DEVIATION from release-alpha-template v2.2, which
-# hardcodes `dev`. No repository on this workstation has a remote by that name:
-# go-blockstore, go-objstore, go-qrdb, go-quicbaas and go-xkms all reach Gitea
-# through `origin` (checked 2026-08-27). The template's own duplicate-tag check
-# is `! git ls-remote --exit-code --tags dev ...`, which SUCCEEDS when the
-# remote does not exist — so with the hardcoded name the guard silently
-# evaporates and the push fails afterward, having already committed VERSION.
-# The remote is therefore named once, defaulted to what is actually configured,
-# and its existence is asserted before it is trusted. Override for a checkout
-# that does follow version-control.md's naming: RELEASE_REMOTE=dev.
+# RELEASE_REMOTE is the git remote release-alpha checks and pushes to.
 AGENT_GIT ?= /home/jhahn/sources/automatethethings/software/scripts/agent-git.sh
 REPO_NAME ?= go-blockstore
-RELEASE_REMOTE ?= origin
+RELEASE_REMOTE ?= dev
+
+# The packages in pkg/ that get test-<pkg>, coverage-<pkg> and bench-<pkg>. A
+# fixed list, so a misspelt name is an unknown target instead of an empty run;
+# scripts/check-build-tags.sh fails if a package is missing here.
+PKGS := common drbd factory ha local preflight
 
 COVERAGE_DIR := coverage
 COVERAGE_PROFILE := $(COVERAGE_DIR)/unit.out
@@ -225,6 +221,13 @@ test: check-build-tags
 # guard:fail-open a display line only — the coverage THRESHOLD is enforced by the `coverage` target, which does not swallow
 	@$(GO) tool cover -func=$(COVERAGE_PROFILE) | tail -1 | awk '{print "  $(GREEN)Total coverage: " $$NF "$(RESET)"}' || true
 	@echo "$(GREEN)✓ Unit tests complete$(RESET)"
+
+.PHONY: $(PKGS:%=test-%)
+## test-<pkg>: Run one package's unit tests with the race detector
+$(PKGS:%=test-%): test-%:
+	@echo "$(CYAN)$(BOLD)→ Running pkg/$* unit tests (race detector)...$(RESET)"
+	$(GOTEST) -race -count=1 -timeout=$(TEST_TIMEOUT) ./pkg/$*/
+	@echo "$(GREEN)✓ pkg/$* unit tests complete$(RESET)"
 
 .PHONY: check-build-tags
 ## check-build-tags: Prove GO_BUILD_TAGS reaches every template target, and empty is a no-op (#98)
@@ -450,6 +453,9 @@ integration-test-cryptsetup:
 # Neither carries a `-run` filter, and that is deliberate. The first version of
 # this target ran `go test -run TestGuards`, which is the same defect in a
 # different coat: a `-run` pattern matching nothing prints `ok` and exits 0.
+#
+# The binary exits 1 for findings and 2 for a failed scan. `go run` turns both
+# into 1 and make has its own status, so here they differ in the output only.
 guards:
 	@echo "$(CYAN)$(BOLD)→ Running the whole-tree guards...$(RESET)"
 	$(GO) run ./internal/guards/cmd/guards
@@ -541,11 +547,34 @@ coverage: test
 	@$(GO) tool cover -html=$(COVERAGE_PROFILE) -o $(COVERAGE_DIR)/coverage.html
 	@echo "$(GREEN)✓ Coverage report: $(COVERAGE_DIR)/coverage.html$(RESET)"
 
+.PHONY: coverage-report
+## coverage-report: Write the coverage reports without enforcing the threshold
+coverage-report: test
+	@$(GO) tool cover -func=$(COVERAGE_PROFILE)
+	@$(GO) tool cover -html=$(COVERAGE_PROFILE) -o $(COVERAGE_DIR)/coverage.html
+	@echo "$(GREEN)✓ Coverage report: $(COVERAGE_DIR)/coverage.html$(RESET)"
+
+.PHONY: $(PKGS:%=coverage-%)
+## coverage-<pkg>: Report one package's coverage (no threshold; `coverage` enforces it)
+$(PKGS:%=coverage-%): coverage-%:
+	@echo "$(CYAN)$(BOLD)→ Measuring pkg/$* coverage...$(RESET)"
+	@mkdir -p $(COVERAGE_DIR)
+	$(GOTEST) -race -count=1 -timeout=$(TEST_TIMEOUT) -covermode=atomic -coverprofile=$(COVERAGE_DIR)/$*.out ./pkg/$*/
+	@$(GO) tool cover -func=$(COVERAGE_DIR)/$*.out
+	@$(GO) tool cover -html=$(COVERAGE_DIR)/$*.out -o $(COVERAGE_DIR)/$*.html
+	@echo "$(GREEN)✓ Coverage report: $(COVERAGE_DIR)/$*.html$(RESET)"
+
 .PHONY: bench
 ## bench: Run benchmarks
 bench:
 	@echo "$(CYAN)$(BOLD)→ Running benchmarks...$(RESET)"
 	$(GOTEST) -run='^$$' -bench=. -benchmem ./...
+
+.PHONY: $(PKGS:%=bench-%)
+## bench-<pkg>: Run one package's benchmarks
+$(PKGS:%=bench-%): bench-%:
+	@echo "$(CYAN)$(BOLD)→ Running pkg/$* benchmarks...$(RESET)"
+	$(GOTEST) -run='^$$' -bench=. -benchmem ./pkg/$*/
 
 # ==============================================================================
 # Static analysis
@@ -757,9 +786,20 @@ security: security-go trivy
 # a signal death as 128+N, so an OOM kill leaves 137 — indistinguishable from a
 # real finding when the log holds none, which is how a phantom CVE hunt starts
 # (measured on go-quicbaas). Fail-closed either way; this only says which.
+#
+# The scanners are recipe lines, not prerequisites: each loads the whole module,
+# and under `make -j` prerequisites would run both at once.
 security-go:
-	@echo "$(CYAN)$(BOLD)→ Running Go security scanners...$(RESET)"
-	@echo "$(CYAN)  gosec...$(RESET)"
+	@$(MAKE) --no-print-directory gosec
+	@$(MAKE) --no-print-directory vuln
+	@echo "$(CYAN)  go mod verify...$(RESET)"
+	@$(GOMOD) verify
+	@echo "$(GREEN)✓ Module integrity verified$(RESET)"
+
+.PHONY: gosec
+## gosec: Run gosec alone
+gosec:
+	@echo "$(CYAN)$(BOLD)→ Running gosec...$(RESET)"
 	@BIN=$$(command -v gosec 2>/dev/null || echo "$$($(GO) env GOPATH)/bin/gosec"); \
 	if [ ! -x "$$BIN" ]; then \
 		echo "$(RED)✗ gosec not found$(RESET)"; \
@@ -773,7 +813,11 @@ security-go:
 	fi; \
 	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
 	echo "$(GREEN)✓ gosec passed$(RESET)"
-	@echo "$(CYAN)  govulncheck...$(RESET)"
+
+.PHONY: vuln
+## vuln: Run govulncheck alone
+vuln:
+	@echo "$(CYAN)$(BOLD)→ Running govulncheck...$(RESET)"
 	@BIN=$$(command -v govulncheck 2>/dev/null || echo "$$($(GO) env GOPATH)/bin/govulncheck"); \
 	if [ ! -x "$$BIN" ]; then \
 		echo "$(RED)✗ govulncheck not found$(RESET)"; \
@@ -787,9 +831,6 @@ security-go:
 	fi; \
 	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
 	echo "$(GREEN)✓ govulncheck passed$(RESET)"
-	@echo "$(CYAN)  go mod verify...$(RESET)"
-	@$(GOMOD) verify
-	@echo "$(GREEN)✓ Module integrity verified$(RESET)"
 
 .PHONY: trivy
 ## trivy: Trivy filesystem scan — the gates nightly.yml runs, reproduced locally
@@ -832,6 +873,10 @@ trivy:
 # ==============================================================================
 # Pipelines
 # ==============================================================================
+
+.PHONY: all
+## all: Lint, build and unit-test the tree
+all: lint build test
 
 .PHONY: ci
 ## ci: Everything a pull request must pass (devops.md §4)
@@ -934,8 +979,7 @@ ci-fast:
 #      half-released state the check exists to prevent. Codes verified against
 #      this remote on 2026-08-27, not assumed.
 #
-# The fourth deviation, RELEASE_REMOTE, is documented at its definition above.
-# All four are reported upstream for the template; do not "fix" them back.
+# All three are reported upstream for the template; do not "fix" them back.
 #
 # STANDING INVARIANT, and the one to check when editing either file: the
 # version grammar accepted HERE must be a strict SUBSET of the one
@@ -1019,7 +1063,7 @@ release-alpha:
 	@test -n "$$REL_REPO" || { echo 'ERROR: REPO_NAME is empty — set it to the literal repo name in the Makefile, never $$(notdir $$(CURDIR))'; exit 1; }
 	@test -x "$$REL_AGENT_GIT" || { echo 'ERROR: AGENT_GIT does not point at an executable agent-git.sh — every git write in this recipe signs through it'; exit 1; }
 	@test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). Pushing HEAD would publish this branch."; exit 1; }
-	@git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the Gitea remote; the duplicate-tag check below FAILS OPEN without it"; exit 1; }
+	@git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Add it, or set RELEASE_REMOTE to the remote to release to; the duplicate-tag check below FAILS OPEN without it"; exit 1; }
 	@! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
 	@rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
 	case "$$rc" in \
@@ -1029,6 +1073,7 @@ release-alpha:
 	esac
 	@test -z "$$(git status --porcelain)" || { echo 'ERROR: working tree not clean'; exit 1; }
 	@ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no '$$ver' section heading. Matched LITERALLY and anchored at the line start, exactly as .github/workflows/release.yml matches it — an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
+	@ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { inside = 1; next } inside && /^## / { exit } inside { print }' CHANGELOG.md | grep -q '[^[:space:]]' || { echo "ERROR: the '$$ver' section of CHANGELOG.md is empty. .github/workflows/release.yml reads the section the same way and refuses it, and by then the tag is public"; exit 1; }
 	@printf '%s\n' "$${REL_VERSION#v}" > VERSION
 	"$$REL_AGENT_GIT" "$$REL_REPO" add VERSION
 	"$$REL_AGENT_GIT" "$$REL_REPO" commit -m "chore(release): $$REL_VERSION"
@@ -1055,9 +1100,11 @@ clean:
 help:
 	@echo "$(BOLD)$(PROJECT_NAME)$(RESET) — make targets"
 	@echo ""
-	@grep -E '^## [a-zA-Z0-9_-]+:' $(MAKEFILE_LIST) \
+	@grep -E '^## [a-zA-Z0-9_<>-]+:' $(MAKEFILE_LIST) \
 		| sed 's/^## //' \
 		| awk 'match($$0, /: /) {printf "  $(CYAN)%-18s$(RESET) %s\n", substr($$0, 1, RSTART - 1), substr($$0, RSTART + 2)}'
+	@echo ""
+	@echo "  <pkg> is one of: $(PKGS)"
 	@echo ""
 	@echo "$(BOLD)Variables$(RESET)"
 	@echo "  $(CYAN)TAGS$(RESET)               build tags for every go invocation (default: none)"
@@ -1066,4 +1113,4 @@ help:
 	@echo "                     e.g. make build GO_BUILD_TAGS='cephrbd'"
 	@echo "  $(CYAN)VERSION$(RESET)            the release tag, required by release-alpha; no default"
 	@echo "                     e.g. make release-alpha VERSION=v0.3.2-alpha"
-	@echo "  $(CYAN)RELEASE_REMOTE$(RESET)     git remote the release is pushed to (default: origin)"
+	@echo "  $(CYAN)RELEASE_REMOTE$(RESET)     git remote the release is pushed to (default: dev)"

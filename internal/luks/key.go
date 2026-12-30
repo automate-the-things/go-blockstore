@@ -26,9 +26,11 @@ import (
 // KeyProvider supplies the passphrase that unlocks a volume's LUKS container,
 // as a locked enclave rather than as bytes.
 //
-// It is called each time a provider formats, unlocks or resizes an encrypted
-// volume, always with the volume's ID, so an implementation can hold a distinct
-// key per volume.
+// It is called each time a provider formats or unlocks a volume's container, or
+// checks that the key opens it, always with the volume's ID, so an
+// implementation can hold a distinct key per volume. A resize calls it only
+// where it has to unlock the container itself, as the local provider does for a
+// detached volume.
 //
 // THE PROVIDER TAKES OWNERSHIP of what it is handed and destroys the enclave as
 // soon as the LUKS operation has consumed the passphrase, so every call returns
@@ -62,8 +64,10 @@ import (
 type KeyProvider func(ctx context.Context, volID string) (enclave.ByteAccess, error)
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
-// re-reading it on each call so a rotated key file takes effect without
-// restarting the process. Trailing newlines are not stripped: the file's bytes
+// re-reading it on each call, so a changed key file is presented from the next
+// operation on, without restarting the process. Changing the file does not
+// re-key a container that already exists: it still opens only with the
+// passphrase its keyslot holds. Trailing newlines are not stripped: the file's bytes
 // are the passphrase, which is what `cryptsetup --key-file` did with a file of
 // its own and what any container already formatted that way expects.
 //
@@ -78,20 +82,20 @@ func FileKeyProvider(scope, path string) KeyProvider {
 	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		f, err := os.Open(path) // #nosec G304 -- path is operator configuration, not caller input
 		if err != nil {
-			return nil, fmt.Errorf("%s: reading LUKS key file: %w", scope, err)
+			return nil, &KeyFileError{Scope: scope, Op: opReadKeyFile, Err: err}
 		}
 		defer func() { _ = f.Close() }()
 
 		info, err := f.Stat()
 		if err != nil {
-			return nil, fmt.Errorf("%s: sizing LUKS key file: %w", scope, err)
+			return nil, &KeyFileError{Scope: scope, Op: opSizeKeyFile, Err: err}
 		}
 		size := info.Size()
 		if size <= 0 {
-			return nil, fmt.Errorf("%s: LUKS key file is empty", scope)
+			return nil, &KeyFileError{Scope: scope, Op: opCheckKeyFile, Err: ErrKeyFileEmpty}
 		}
 		if size > MaxKeyFileBytes {
-			return nil, fmt.Errorf("%s: LUKS key file is %d bytes, over the %d-byte limit", scope, size, MaxKeyFileBytes)
+			return nil, &KeyFileError{Scope: scope, Op: opCheckKeyFile, Size: size, Limit: MaxKeyFileBytes}
 		}
 
 		enc, err := enclave.NewMemorySized(int(size))
@@ -102,7 +106,7 @@ func FileKeyProvider(scope, path string) KeyProvider {
 		// The read happens inside the borrow, straight into the locked pages.
 		if err := enc.WithBytes(func(buf []byte) error {
 			if _, readErr := io.ReadFull(f, buf); readErr != nil {
-				return fmt.Errorf("%s: reading LUKS key file: %w", scope, readErr)
+				return &KeyFileError{Scope: scope, Op: opReadKeyFile, Err: readErr}
 			}
 			return nil
 		}); err != nil {
@@ -140,7 +144,7 @@ const MaxKeyFileBytes = 1 << 20
 // reclaims it at an orderly exit.
 func StaticKeyProvider(scope string, stored enclave.ByteAccess) (KeyProvider, error) {
 	if stored == nil || !stored.IsAlive() {
-		return nil, fmt.Errorf("%s: StaticKeyProvider needs a live enclave", scope)
+		return nil, &ManagerError{Scope: scope, Op: opStaticKey, Err: ErrStaticKeyNotLive}
 	}
 	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		var fresh enclave.ByteAccess
@@ -173,11 +177,28 @@ func StaticKeyProvider(scope string, stored enclave.ByteAccess) (KeyProvider, er
 // exists to provide — so the refusal has to say what to change. It is almost
 // always RLIMIT_MEMLOCK, which is small by default and easy to miss because
 // nothing else in the process needs it.
+//
+// An error that already carries the advice is returned unchanged: the built-in
+// key providers add it, and Manager adds it for every other provider.
 func LockedMemoryError(scope string, err error) error {
-	if errors.Is(err, enclave.ErrLockedMemoryUnavailable) {
-		return fmt.Errorf("%s: cannot lock memory for the LUKS passphrase, "+
-			"so it will not be held at all: raise RLIMIT_MEMLOCK for this process "+
-			"(LimitMEMLOCK= under systemd, ulimit -l in a shell): %w", scope, err)
+	var advised *advisedLockedMemoryError
+	if !errors.Is(err, enclave.ErrLockedMemoryUnavailable) || errors.As(err, &advised) {
+		return err
 	}
-	return err
+	return &advisedLockedMemoryError{scope: scope, err: err}
 }
+
+// advisedLockedMemoryError is a locked-memory refusal with the advice added. It is a
+// type so that LockedMemoryError can recognize its own result.
+type advisedLockedMemoryError struct {
+	scope string
+	err   error
+}
+
+func (e *advisedLockedMemoryError) Error() string {
+	return fmt.Sprintf("%s: cannot lock memory for the LUKS passphrase, "+
+		"so it will not be held at all: raise RLIMIT_MEMLOCK for this process "+
+		"(LimitMEMLOCK= under systemd, ulimit -l in a shell): %v", e.scope, e.err)
+}
+
+func (e *advisedLockedMemoryError) Unwrap() error { return e.err }

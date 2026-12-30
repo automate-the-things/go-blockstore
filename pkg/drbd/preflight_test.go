@@ -23,6 +23,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/local"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
@@ -80,6 +81,16 @@ func TestRequiredCapabilitiesFollowsTheConfiguration(t *testing.T) {
 			seams:     injectedSeams{luks: true},
 			encrypted: true,
 			want:      "device-mapper,net-admin,drbd-control,mount",
+		},
+		"an injected runner with encryption still needs device-mapper": {
+			seams:     injectedSeams{runner: true},
+			encrypted: true,
+			want:      "device-mapper,mount,kernel-keyring",
+		},
+		"an injected runner and LUKS backend need neither": {
+			seams:     injectedSeams{runner: true, luks: true},
+			encrypted: true,
+			want:      "mount",
 		},
 	}
 
@@ -229,8 +240,12 @@ func TestNewValidatesBeforeItProbes(t *testing.T) {
 // "off" is the value that turns the guard back into the silent failure.
 func TestPreflightSettingSpellings(t *testing.T) {
 	t.Run("accepted", func(t *testing.T) {
-		for spelling, want := range preflightModeNames {
+		for _, spelling := range preflight.ModeSpellings() {
 			t.Run(spelling, func(t *testing.T) {
+				want, known := preflight.ParseMode(spelling)
+				if !known {
+					t.Fatalf("ParseMode(%q) does not know a spelling it lists", spelling)
+				}
 				settings := testSettings(t)
 				settings[SettingPreflight] = spelling
 
@@ -238,7 +253,7 @@ func TestPreflightSettingSpellings(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ParseConfig(preflight=%q): %v", spelling, err)
 				}
-				if cfg.Preflight != want {
+				if cfg.Preflight != PreflightMode(want) {
 					t.Errorf("Preflight = %v, want %v", cfg.Preflight, want)
 				}
 			})
@@ -276,22 +291,45 @@ func TestPreflightSettingSpellings(t *testing.T) {
 	})
 }
 
-// TestPreflightModeSpellingsAreStableAndComplete keeps the error message that
-// lists the accepted values honest.
+// TestPreflightModeIsNotTheLocalProvidersType: a caller that handles both
+// providers tells their modes apart by type, constants included.
+func TestPreflightModeIsNotTheLocalProvidersType(t *testing.T) {
+	provider := func(mode any) string {
+		switch mode.(type) {
+		case local.PreflightMode:
+			return "local"
+		case PreflightMode:
+			return "drbd"
+		default:
+			return "neither"
+		}
+	}
+
+	for _, mode := range []any{local.PreflightConfigured, local.PreflightAll, local.PreflightOff} {
+		if got := provider(mode); got != "local" {
+			t.Errorf("local mode %v was taken for %s", mode, got)
+		}
+	}
+	for _, mode := range []any{PreflightConfigured, PreflightAll, PreflightOff} {
+		if got := provider(mode); got != "drbd" {
+			t.Errorf("drbd mode %v was taken for %s", mode, got)
+		}
+	}
+}
+
+// TestPreflightModeSpellingsAreStableAndComplete pins the whole error text of a
+// misspelled setting, including the list of accepted values and its order.
 func TestPreflightModeSpellingsAreStableAndComplete(t *testing.T) {
-	spellings := preflightModeSpellings()
-	if len(spellings) != len(preflightModeNames) {
-		t.Fatalf("preflightModeSpellings has %d entries, want %d", len(spellings), len(preflightModeNames))
+	settings := testSettings(t)
+	settings[SettingPreflight] = "none"
+
+	_, err := ParseConfig(settings)
+	if err == nil {
+		t.Fatal("a misspelled preflight setting was accepted")
 	}
-	for i := 1; i < len(spellings); i++ {
-		if spellings[i-1] >= spellings[i] {
-			t.Fatalf("preflightModeSpellings is not sorted: %v", spellings)
-		}
-	}
-	for _, spelling := range spellings {
-		if _, ok := preflightModeNames[spelling]; !ok {
-			t.Errorf("preflightModeSpellings names %q, which the parser does not accept", spelling)
-		}
+	want := common.ErrInvalidArgument.Error() + `: preflight="none" is not one of all, configured, off`
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err, want)
 	}
 }
 

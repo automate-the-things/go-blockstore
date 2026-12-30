@@ -13,7 +13,11 @@
 
 package mountinfo
 
-import "errors"
+import (
+	"errors"
+	"io/fs"
+	"strconv"
+)
 
 // The sentinels naming what is wrong with a record. They carry no data of their
 // own — the record and its line number travel on ParseError, which wraps one of
@@ -74,17 +78,6 @@ var (
 	ErrUnsupportedPlatform = errors.New("mountinfo: reading device numbers requires Linux")
 )
 
-// Unexported aliases, so parseLine reads as prose without repeating the package
-// name it is already inside.
-var (
-	errTooFewFields            = ErrTooFewFields
-	errNoSeparator             = ErrNoSeparator
-	errTruncatedAfterSeparator = ErrTruncatedAfterSeparator
-	errMalformedDeviceNumber   = ErrMalformedDeviceNumber
-	errMalformedMountID        = ErrMalformedMountID
-	errMalformedParentID       = ErrMalformedParentID
-)
-
 // ReadError reports that the mount table could not be read at all.
 //
 // Distinct from ParseError on purpose: this one means the table was never
@@ -119,7 +112,7 @@ type ParseError struct {
 }
 
 func (e *ParseError) Error() string {
-	return "mountinfo: line " + itoa(e.Line) + ": " + e.Err.Error() + ": " + e.Text
+	return "mountinfo: line " + strconv.Itoa(e.Line) + ": " + e.Err.Error() + ": " + e.Text
 }
 
 func (e *ParseError) Unwrap() error { return e.Err }
@@ -156,27 +149,16 @@ func (e *DeviceError) Error() string {
 
 func (e *DeviceError) Unwrap() error { return e.Err }
 
-// itoa keeps the error strings free of a fmt dependency, which is what the
-// house rule against fmt.Errorf is guarding: an error built by formatting is an
-// error nobody can match on.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+// IsMissingDevice reports whether err, from a mount-table lookup of device, says that the device is not there.
+//
+// fs.ErrNotExist alone does not say that: a mount table that is missing gives it too, and nothing was looked
+// up then. A DeviceError is only ever about the device. A table from outside this module cannot make one, so
+// an fs.PathError that names the device counts as well.
+func IsMissingDevice(err error, device string) bool {
+	var deviceErr *DeviceError
+	if errors.As(err, &deviceErr) && errors.Is(deviceErr, fs.ErrNotExist) {
+		return true
 	}
-	negative := n < 0
-	if negative {
-		n = -n
-	}
-	var digits [20]byte
-	i := len(digits)
-	for n > 0 {
-		i--
-		digits[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if negative {
-		i--
-		digits[i] = '-'
-	}
-	return string(digits[i:])
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) && pathErr.Path == device && errors.Is(pathErr, fs.ErrNotExist)
 }

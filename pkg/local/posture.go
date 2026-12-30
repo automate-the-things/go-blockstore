@@ -14,8 +14,6 @@
 package local
 
 import (
-	"sort"
-
 	"github.com/jeremyhahn/go-blockstore/internal/posture"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
@@ -45,34 +43,17 @@ var guardNames = map[preflight.Capability]string{
 // It is derived from the configuration the provider was built with, so it
 // describes this Provider rather than what the package can do in general.
 func (p *Provider) Posture() Posture {
-	report := Posture{Component: "local"}
-
-	// The startup checks, named individually.
-	checked := make(map[preflight.Capability]struct{}, len(p.preflightChecked))
-	for _, capability := range p.preflightChecked {
-		checked[capability] = struct{}{}
-	}
-
-	all := make([]preflight.Capability, 0, len(guardNames))
-	for capability := range guardNames {
-		all = append(all, capability)
-	}
-	sort.Slice(all, func(i, j int) bool { return guardNames[all[i]] < guardNames[all[j]] })
-
-	for _, capability := range all {
-		_, active := checked[capability]
-		report.Guards = append(report.Guards, GuardStatus{
-			Name:   guardNames[capability],
-			Active: active,
-			Detail: preflightDetail(active),
-		})
+	report := Posture{
+		Component: "local",
+		// The startup checks, named individually.
+		Guards: posture.CapabilityGuards(guardNames, p.preflightChecked, SettingPreflight),
 	}
 
 	report.Guards = append(report.Guards,
 		GuardStatus{
 			Name:   "mount propagation",
 			Active: p.mountPropagation == MountPropagationShared,
-			Detail: propagationDetail(p.mountPropagation),
+			Detail: posture.PropagationDetail(p.mountPropagation == MountPropagationShared, SettingMountPropagation),
 		},
 		GuardStatus{
 			Name:   "key-path containment",
@@ -94,25 +75,6 @@ func (p *Provider) Posture() Posture {
 		},
 	)
 	return report
-}
-
-// preflightDetail says why a startup check is or is not running.
-func preflightDetail(active bool) string {
-	if active {
-		return "verified at startup"
-	}
-	return "not required by this configuration, or preflight is off (" + SettingPreflight + ")"
-}
-
-// propagationDetail says what the propagation guard will do, or what turns it
-// on. The off case names the setting, because the operator who most needs to
-// read this line is the one who did not know it existed.
-func propagationDetail(policy MountPropagationPolicy) string {
-	if policy == MountPropagationShared {
-		return "each mount must be visible outside this namespace, or Mount refuses"
-	}
-	return "a mount invisible to another namespace will NOT be refused; set " +
-		SettingMountPropagation + "=shared where a workload elsewhere consumes these mounts"
 }
 
 // keyPathDetail says whether the key file path can be checked; a func KeyProvider has no path to check.
@@ -138,5 +100,5 @@ func livenessDetail(configured bool) string {
 	return "NO ORACLE — a mapping made on this boot is reported as " + string(VerdictLive) +
 		" whether or not whatever attached it still exists, so an init container that attached, " +
 		"mounted and exited leaves a mapping nothing here can call abandoned; set Options.LivenessOracle " +
-		"to have the question asked (issue #41)"
+		"to have the question asked"
 }

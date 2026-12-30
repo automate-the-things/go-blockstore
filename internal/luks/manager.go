@@ -33,7 +33,6 @@ package luks
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -141,9 +140,6 @@ func NewManager(backend Backend, keys KeyProvider, namespace, errScope string) *
 	return &Manager{backend: backend, keys: keys, namespace: namespace, errScope: errScope}
 }
 
-// HasKeys reports whether a KeyProvider was configured.
-func (m *Manager) HasKeys() bool { return m != nil && m.keys != nil }
-
 // MappingName is the device-mapper name an unlocked volume appears under.
 func (m *Manager) MappingName(volID string) string {
 	return m.namespace + volID
@@ -159,21 +155,25 @@ func (m *Manager) CryptPath(volID string) string {
 // without a way to obtain keys.
 func (m *Manager) key(ctx context.Context, volID string) (enclave.ByteAccess, error) {
 	if m.keys == nil {
-		return nil, fmt.Errorf("%s: volume %q is encrypted but no KeyProvider is configured", m.errScope, volID)
+		return nil, &ManagerError{Scope: m.errScope, Op: opRequireKeys, VolumeID: volID, Err: ErrNoKeyProvider}
 	}
 	enc, err := m.keys(ctx, volID)
 	if err != nil {
-		return nil, fmt.Errorf("%s: obtaining key for %q: %w", m.errScope, volID, LockedMemoryError(m.errScope, err))
+		return nil, &ManagerError{
+			Scope: m.errScope, Op: opObtainKey, VolumeID: volID, Err: LockedMemoryError(m.errScope, err),
+		}
 	}
 	if enc == nil {
 		// A nil ByteAccess has no methods to call: go-enclave leaves a nil
 		// receiver outside its contract.
-		return nil, fmt.Errorf("%s: KeyProvider returned no usable key for %q", m.errScope, volID)
+		return nil, &ManagerError{Scope: m.errScope, Op: opCheckKey, VolumeID: volID, Err: ErrNoUsableKey}
 	}
 	if !enc.IsAlive() || enc.Size() == 0 {
-		refusal := fmt.Errorf("%s: KeyProvider returned no usable key for %q", m.errScope, volID)
+		refusal := &ManagerError{Scope: m.errScope, Op: opCheckKey, VolumeID: volID, Err: ErrNoUsableKey}
 		if destroyErr := enc.Destroy(); destroyErr != nil {
-			return nil, errors.Join(refusal, fmt.Errorf("%s: releasing it: %w", m.errScope, destroyErr))
+			return nil, errors.Join(refusal, &ManagerError{
+				Scope: m.errScope, Op: opDiscardKey, VolumeID: volID, Err: destroyErr,
+			})
 		}
 		return nil, refusal
 	}
@@ -192,7 +192,9 @@ func (m *Manager) withKey(ctx context.Context, volID string, op func(key enclave
 		// A release the kernel refused leaves locked pages behind. It is reported
 		// even when the operation failed too: the two are independent failures
 		// and neither explains the other.
-		return errors.Join(opErr, fmt.Errorf("releasing the key for %q: %w", volID, destroyErr))
+		return errors.Join(opErr, &ManagerError{
+			Scope: m.errScope, Op: opReleaseKey, VolumeID: volID, Err: destroyErr,
+		})
 	}
 	return opErr
 }
@@ -228,7 +230,7 @@ func (m *Manager) Format(ctx context.Context, volID, device string) error {
 		return m.backend.Format(ctx, device, key)
 	})
 	if err != nil {
-		return fmt.Errorf("%s: formatting LUKS container on %s: %w", m.errScope, device, err)
+		return &ManagerError{Scope: m.errScope, Op: opFormat, Device: device, Err: err}
 	}
 	return nil
 }
@@ -239,7 +241,7 @@ func (m *Manager) Open(ctx context.Context, volID, device string) error {
 		return m.backend.Open(ctx, device, m.MappingName(volID), key)
 	})
 	if err != nil {
-		return fmt.Errorf("%s: unlocking %s: %w", m.errScope, device, err)
+		return &ManagerError{Scope: m.errScope, Op: opUnlock, Device: device, Err: err}
 	}
 	return nil
 }
@@ -247,7 +249,7 @@ func (m *Manager) Open(ctx context.Context, volID, device string) error {
 // Close tears down the plaintext mapping.
 func (m *Manager) Close(ctx context.Context, volID string) error {
 	if err := m.backend.Close(ctx, m.MappingName(volID)); err != nil {
-		return fmt.Errorf("%s: locking %s: %w", m.errScope, m.MappingName(volID), err)
+		return &ManagerError{Scope: m.errScope, Op: opLock, Device: m.MappingName(volID), Err: err}
 	}
 	return nil
 }
@@ -274,7 +276,7 @@ func (m *Manager) TestPassphrase(ctx context.Context, volID, device string) erro
 func (m *Manager) DataOffset(ctx context.Context, device string) (int64, error) {
 	offset, err := m.backend.DataOffset(ctx, device)
 	if err != nil {
-		return 0, fmt.Errorf("%s: reading the LUKS header on %s: %w", m.errScope, device, err)
+		return 0, &ManagerError{Scope: m.errScope, Op: opReadHeader, Device: device, Err: err}
 	}
 	return offset, nil
 }
@@ -312,7 +314,7 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 
 	info, exists, err := m.backend.Mapping(ctx, name)
 	if err != nil {
-		return MappingInfo{}, false, fmt.Errorf("%s: checking %s: %w", m.errScope, name, err)
+		return MappingInfo{}, false, &ManagerError{Scope: m.errScope, Op: opCheckMapping, Device: name, Err: err}
 	}
 	if !exists {
 		return MappingInfo{}, false, nil
@@ -320,12 +322,12 @@ func (m *Manager) ownMapping(ctx context.Context, volID, backing string) (Mappin
 
 	want, err := m.backend.Identity(ctx, backing)
 	if err != nil {
-		return MappingInfo{}, false, fmt.Errorf("%s: identifying %s: %w", m.errScope, backing, err)
+		return MappingInfo{}, false, &ManagerError{Scope: m.errScope, Op: opIdentify, Device: backing, Err: err}
 	}
 	if info.BackingID != want {
-		return MappingInfo{}, false, fmt.Errorf("%s: the device-mapper name %q is in use by a mapping over %s, "+
-			"not over this volume's %s; close it or rename it before operating on this volume",
-			m.errScope, name, info.Backing, backing)
+		return MappingInfo{}, false, &MappingError{
+			Scope: m.errScope, Problem: problemOwner, Name: name, Device: backing, Holder: info.Backing,
+		}
 	}
 	return info, true, nil
 }
@@ -374,26 +376,28 @@ func (m *Manager) MeasureMapping(ctx context.Context, volID, backing string) (Ma
 		return MappingSize{}, err
 	}
 	if !open {
-		return MappingSize{}, fmt.Errorf("%s: %s has no open mapping to measure", m.errScope, backing)
+		return MappingSize{}, &ManagerError{Scope: m.errScope, Op: opMeasure, Device: backing, Err: ErrNoOpenMapping}
 	}
 
 	offset, err := m.DataOffset(ctx, backing)
 	if err != nil {
 		return MappingSize{}, err
 	}
+	refuse := func(problem string) error {
+		return &MappingError{
+			Scope: m.errScope, Problem: problem, Name: m.MappingName(volID), Device: backing,
+			MappingBytes: info.SizeBytes, DeviceBytes: info.BackingSizeBytes, HeaderBytes: offset,
+		}
+	}
 	if info.SizeBytes <= 0 {
-		return MappingSize{}, fmt.Errorf("%s: the mapping over %s reports a length of %d bytes, which cannot be right",
-			m.errScope, backing, info.SizeBytes)
+		return MappingSize{}, refuse(problemLength)
 	}
 	if info.BackingSizeBytes <= offset {
-		return MappingSize{}, fmt.Errorf("%s: %s is %d bytes, which is no larger than its own %d-byte LUKS header",
-			m.errScope, backing, info.BackingSizeBytes, offset)
+		return MappingSize{}, refuse(problemHeader)
 	}
 	size := MappingSize{MappingBytes: info.SizeBytes, DataBytes: info.BackingSizeBytes - offset}
 	if size.MappingBytes > size.DataBytes {
-		return MappingSize{}, fmt.Errorf("%s: the mapping over %s is %d bytes but the device now holds only %d past its header; "+
-			"the device shrank under a live mapping and no size can be established for it",
-			m.errScope, backing, size.MappingBytes, size.DataBytes)
+		return MappingSize{}, refuse(problemShrunk)
 	}
 	return size, nil
 }

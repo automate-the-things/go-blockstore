@@ -46,7 +46,7 @@ func TestLeaseLossFencesAndYieldsTheRole(t *testing.T) {
 
 	// The role is given back on a fresh context, because the lease context is
 	// exactly what just ended.
-	waitFor(t, func() bool { return prov.demoteCount() > before },
+	waitFor(t, r.clock.changed, func() bool { return prov.demoteCount() > before },
 		"the fenced controller never attempted a demote")
 
 	// Exactly one demote for one fencing event: the void path deliberately
@@ -189,7 +189,7 @@ func TestPromotionThatSucceedsAfterLeaseLossIsVoided(t *testing.T) {
 
 	// And the role is handed back, narrowing the window in which this node is
 	// writable with no lease behind it.
-	waitFor(t, func() bool { return prov.demoteCount() > 0 },
+	waitFor(t, r.clock.changed, func() bool { return prov.demoteCount() > 0 },
 		"a voided promotion was never followed by a demote")
 }
 
@@ -211,7 +211,7 @@ func TestDemoteFailureAfterAFenceIsReported(t *testing.T) {
 	r.awaitPhase(testVolume, PhaseFenced)
 
 	var got Status
-	waitFor(t, func() bool {
+	waitFor(t, r.clock.changed, func() bool {
 		got = r.status(testVolume)
 		return errors.Is(got.Err, stillOpen)
 	}, "the failed demote was never reported (status: %+v)", &got)
@@ -389,7 +389,7 @@ func TestAnUnyieldedRoleSurvivesTheRetryLoop(t *testing.T) {
 	r.clock.awaitTimers(t, 1)
 	r.coord.expireNow(r.leaseKey(testVolume))
 	r.awaitPhase(testVolume, PhaseFenced)
-	waitFor(t, func() bool { return errors.Is(r.status(testVolume).Err, ErrRoleNotYielded) },
+	waitFor(t, r.clock.changed, func() bool { return errors.Is(r.status(testVolume).Err, ErrRoleNotYielded) },
 		"the failed demote was never recorded")
 
 	// A peer takes the freed key so this controller stays a contender.
@@ -430,7 +430,7 @@ func TestACleanlyYieldedRoleDoesNotMaskTheCampaignError(t *testing.T) {
 	r.clock.awaitTimers(t, 1)
 	r.coord.expireNow(r.leaseKey(testVolume))
 	r.awaitPhase(testVolume, PhaseFenced)
-	waitFor(t, func() bool { return prov.demoteCount() > 0 }, "the fence never demoted")
+	waitFor(t, r.clock.changed, func() bool { return prov.demoteCount() > 0 }, "the fence never demoted")
 
 	peer, err := r.coord.AcquireLease(context.Background(), r.leaseKey(testVolume), time.Hour)
 	if err != nil {
@@ -445,7 +445,7 @@ func TestACleanlyYieldedRoleDoesNotMaskTheCampaignError(t *testing.T) {
 	r.clock.awaitTimers(t, 2)
 	r.clock.Advance(r.ctrl.Config().RetryInterval)
 
-	waitFor(t, func() bool { return errors.Is(r.status(testVolume).Err, common.ErrLeaseHeld) },
+	waitFor(t, r.clock.changed, func() bool { return errors.Is(r.status(testVolume).Err, common.ErrLeaseHeld) },
 		"the contender's own error never surfaced (status: %+v)", r.status(testVolume))
 }
 
@@ -466,9 +466,9 @@ func TestASuccessfulDemoteUpdatesTheReportedRole(t *testing.T) {
 
 	r.coord.expireNow(r.leaseKey(testVolume))
 	r.awaitPhase(testVolume, PhaseFenced)
-	waitFor(t, func() bool { return prov.demoteCount() > 0 }, "the fence never demoted")
+	waitFor(t, r.clock.changed, func() bool { return prov.demoteCount() > 0 }, "the fence never demoted")
 
-	waitFor(t, func() bool { return r.status(testVolume).Repl.Role == common.ReplRoleSecondary },
+	waitFor(t, r.clock.changed, func() bool { return r.status(testVolume).Repl.Role == common.ReplRoleSecondary },
 		"Repl.Role still reports primary for a device the controller demoted (status: %+v)",
 		r.status(testVolume))
 }
@@ -486,7 +486,7 @@ func TestAFailedDemoteLeavesTheReportedRoleAlone(t *testing.T) {
 	r.clock.awaitTimers(t, 1)
 	r.coord.expireNow(r.leaseKey(testVolume))
 	r.awaitPhase(testVolume, PhaseFenced)
-	waitFor(t, func() bool { return errors.Is(r.status(testVolume).Err, ErrRoleNotYielded) },
+	waitFor(t, r.clock.changed, func() bool { return errors.Is(r.status(testVolume).Err, ErrRoleNotYielded) },
 		"the failed demote was never recorded")
 
 	if got := r.status(testVolume).Repl.Role; got != common.ReplRolePrimary {

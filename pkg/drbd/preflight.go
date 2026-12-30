@@ -17,45 +17,32 @@ package drbd
 
 import (
 	"context"
-	"sort"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // PreflightMode selects which privilege checks New runs before it hands back a
-// Provider. See pkg/local's PreflightMode: same three values, same reasoning,
-// a DIFFERENT capability set.
-type PreflightMode int
+// Provider. See preflight.Mode; requiredCapabilities derives what each mode
+// checks here, which is not the local provider's set.
+//
+// It is a type of its own, not an alias, so a caller can tell the modes of two
+// providers apart by type.
+type PreflightMode preflight.Mode
 
 const (
 	// PreflightConfigured checks the capabilities this provider's configuration
-	// will exercise, for each seam left at its real implementation. Zero value.
-	PreflightConfigured PreflightMode = iota
+	// will exercise, for each seam left at its real implementation. It is the
+	// zero value; see preflight.ModeConfigured for why.
+	PreflightConfigured = PreflightMode(preflight.ModeConfigured)
 
 	// PreflightAll checks every capability this provider could need, whatever
 	// seams were injected.
-	PreflightAll
+	PreflightAll = PreflightMode(preflight.ModeAll)
 
-	// PreflightOff runs no checks. Explicit configuration, never a default.
-	PreflightOff
+	// PreflightOff runs no checks. It is an explicit choice, never a default;
+	// see preflight.ModeOff.
+	PreflightOff = PreflightMode(preflight.ModeOff)
 )
-
-// preflightModeNames maps the mode onto its settings spelling.
-var preflightModeNames = map[string]PreflightMode{
-	"configured": PreflightConfigured,
-	"all":        PreflightAll,
-	"off":        PreflightOff,
-}
-
-// preflightModeSpellings returns the accepted values in a stable order.
-func preflightModeSpellings() []string {
-	spellings := make([]string, 0, len(preflightModeNames))
-	for spelling := range preflightModeNames {
-		spellings = append(spellings, spelling)
-	}
-	sort.Strings(spellings)
-	return spellings
-}
 
 // injectedSeams records which seams a caller replaced.
 type injectedSeams struct {
@@ -66,7 +53,10 @@ type injectedSeams struct {
 	luks         bool
 }
 
-// requiredCapabilities: NetAdmin, DRBDControl, DeviceMapper and Mount, plus KernelKeyring only when encrypting.
+// requiredCapabilities derives what the provider will use. The real runner needs
+// DeviceMapper, NetAdmin and DRBDControl, and the real mounter needs Mount.
+// Encryption with the real LUKS backend needs DeviceMapper, whichever runner is
+// used, and KernelKeyring. PreflightAll returns all five, PreflightOff none.
 func requiredCapabilities(seams injectedSeams, encrypted bool, mode PreflightMode) []preflight.Capability {
 	if mode == PreflightOff {
 		return nil
@@ -75,12 +65,20 @@ func requiredCapabilities(seams injectedSeams, encrypted bool, mode PreflightMod
 
 	var capabilities []preflight.Capability
 
-	// The real CommandRunner drives drbdadm, drbdsetup and the LVM tools. The
-	// first two are the netlink control path; all of them are device-mapper
-	// underneath.
+	// The real LUKS backend is reached only when this provider handles encrypted
+	// volumes. An injected one derives no keys and creates no mappings.
+	realLUKS := encrypted && !seams.luks
+
+	// The LVM tools the real CommandRunner drives work through device-mapper, and
+	// so does the real LUKS backend, which opens its mappings without the runner.
+	if all || !seams.runner || realLUKS {
+		capabilities = append(capabilities, preflight.CapabilityDeviceMapper)
+	}
+
+	// The real CommandRunner also drives drbdadm and drbdsetup, the netlink
+	// control path.
 	if all || !seams.runner {
 		capabilities = append(capabilities,
-			preflight.CapabilityDeviceMapper,
 			preflight.CapabilityNetAdmin,
 			preflight.CapabilityDRBDControl,
 		)
@@ -91,10 +89,8 @@ func requiredCapabilities(seams injectedSeams, encrypted bool, mode PreflightMod
 		capabilities = append(capabilities, preflight.CapabilityMount)
 	}
 
-	// The kernel keyring is reached only when this provider handles encrypted
-	// volumes, and only through the real LUKS backend — a test driving an
-	// injected one derives no keys and creates no mappings.
-	if all || (!seams.luks && encrypted) {
+	// The real LUKS backend also uses the kernel keyring.
+	if all || realLUKS {
 		capabilities = append(capabilities, preflight.CapabilityKernelKeyring)
 	}
 

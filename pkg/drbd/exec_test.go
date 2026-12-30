@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -112,6 +113,55 @@ func TestExecRunnerCapturesStderrAndStdoutOnFailure(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("Error() = %q, want it to contain %q", msg, want)
 		}
+	}
+}
+
+// shellRunner runs a script through the production runner in place of whatever the provider asked for.
+type shellRunner struct{ script string }
+
+func (r shellRunner) Run(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+	return testRunner().Run(ctx, testShell, "-c", r.script)
+}
+
+// TestProbeDeviceTellsAFailedOpenFromAnEmptyDevice: both exit 2, so the runner has to carry the text to the probe.
+func TestProbeDeviceTellsAFailedOpenFromAnEmptyDevice(t *testing.T) {
+	probe := func(script string) (bool, error) {
+		p := &Provider{runner: shellRunner{script}}
+		_, empty, err := p.probeDevice(context.Background(), devicePath(0))
+		return empty, err
+	}
+
+	if empty, err := probe("exit 2"); !empty || err != nil {
+		t.Errorf("probeDevice of a silent exit 2 = %v, %v, want an empty device", empty, err)
+	}
+
+	empty, err := probe("echo 'blkid: error: /dev/drbd0: Permission denied' >&2; exit 2")
+	if empty {
+		t.Error("a device that could not be opened counts as empty")
+	}
+	assertFailedOpen(t, err)
+}
+
+// argvRunner keeps the last command and answers it with nothing.
+type argvRunner struct{ argv []string }
+
+func (r *argvRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.argv = append([]string{name}, args...)
+	return nil, nil
+}
+
+// TestHasSignaturesErasesNothing: wipefs is a program that erases, and --no-act is what makes it list.
+func TestHasSignaturesErasesNothing(t *testing.T) {
+	r := &argvRunner{}
+	signed, err := (&Provider{runner: r}).hasSignatures(context.Background(), devicePath(0))
+	if signed || err != nil {
+		t.Errorf("hasSignatures of a listing without a line = %v, %v, want false and no error", signed, err)
+	}
+	if want := []string{"wipefs", "--no-act", "--noheadings", devicePath(0)}; !slices.Equal(r.argv, want) {
+		t.Errorf("ran %q, want %q", r.argv, want)
+	}
+	if _, ok := allowedBinaries[binWipefs]; !ok {
+		t.Error("the production runner refuses wipefs")
 	}
 }
 

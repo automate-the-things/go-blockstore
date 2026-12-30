@@ -15,7 +15,11 @@ package mountinfo
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
+	"math"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -72,14 +76,51 @@ func TestDeviceErrorNamesThePath(t *testing.T) {
 	}
 }
 
-func TestItoa(t *testing.T) {
+// TestIsMissingDevice: only an error about the device itself says that the device is not there.
+func TestIsMissingDevice(t *testing.T) {
+	const device = "/dev/mapper/data"
+	pathErr := func(path string, cause error) error {
+		return &fs.PathError{Op: "stat", Path: path, Err: cause}
+	}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"no error":                         {nil, false},
+		"a device error":                   {&DeviceError{Path: device, Err: syscall.ENOENT}, true},
+		"a device error, wrapped":          {fmt.Errorf("lookup: %w", &DeviceError{Path: device, Err: fs.ErrNotExist}), true},
+		"a device error of another kind":   {&DeviceError{Path: device, Err: ErrNotBlockDevice}, false},
+		"a path error of the device":       {pathErr(device, syscall.ENOENT), true},
+		"the same, wrapped":                {fmt.Errorf("lookup: %w", pathErr(device, fs.ErrNotExist)), true},
+		"a path error of another kind":     {pathErr(device, fs.ErrPermission), false},
+		"a path error of the mount table":  {pathErr(ProcPath, fs.ErrNotExist), false},
+		"a path error of another device":   {pathErr(device+"2", fs.ErrNotExist), false},
+		"a missing mount table":            {&ReadError{Path: ProcPath, Err: pathErr(ProcPath, fs.ErrNotExist)}, false},
+		"a bare fs.ErrNotExist":            {fs.ErrNotExist, false},
+		"a device of another kind, joined": {errors.Join(&DeviceError{Path: device, Err: ErrNotBlockDevice}, fs.ErrNotExist), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := IsMissingDevice(tc.err, device); got != tc.want {
+				t.Errorf("IsMissingDevice(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseErrorPrintsItsLineInFull reads the line number back out of the
+// message, down to the smallest int.
+func TestParseErrorPrintsItsLineInFull(t *testing.T) {
 	cases := map[int]string{
 		0: "0", 1: "1", 9: "9", 10: "10", 12345: "12345",
 		-1: "-1", -12345: "-12345",
+		// The width of an int depends on the platform.
+		math.MinInt: fmt.Sprint(math.MinInt),
 	}
 	for in, want := range cases {
-		if got := itoa(in); got != want {
-			t.Errorf("itoa(%d) = %q, want %q", in, got, want)
+		err := &ParseError{Line: in, Text: "bad record", Err: ErrNoSeparator}
+		wantText := "mountinfo: line " + want + ": " + ErrNoSeparator.Error() + ": bad record"
+		if got := err.Error(); got != wantText {
+			t.Errorf("ParseError with line %d = %q, want %q", in, got, wantText)
 		}
 	}
 }

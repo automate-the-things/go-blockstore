@@ -27,6 +27,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
@@ -217,6 +218,143 @@ func TestPromoteRefusesToFormatOverAFilesystem(t *testing.T) {
 	// And the promotion this call performed goes back, so the pair is not left
 	// with its only writable copy on a node that cannot serve it.
 	assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+}
+
+// TestPromoteFormatsNoContainerOnADeviceBlkidCouldNotOpen: that failure has the exit status of an empty device,
+// and the device may carry the container already.
+func TestPromoteFormatsNoContainerOnADeviceBlkidCouldNotOpen(t *testing.T) {
+	p, r, _ := newEncryptedProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(emptyStatus)
+	r.on(binDRBDAdm, "primary", testVolume).returns("")
+	r.on(binDRBDAdm, "secondary", testVolume).returns("")
+	r.blkidCannotOpen(devicePath(0))
+
+	assertFailedOpen(t, p.Promote(context.Background(), testVolume))
+	assertNotRun(t, r, "luks format /dev/drbd0")
+	assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+}
+
+// TestPromoteFormatsNoContainerOnADeviceItDidNotSee: blkid is as silent about a missing device as about an empty one.
+func TestPromoteFormatsNoContainerOnADeviceItDidNotSee(t *testing.T) {
+	for name, unseen := range unseenDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(emptyStatus)
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			unseen.script(r, devicePath(0))
+
+			assertUnseen(t, p.Promote(context.Background(), testVolume), devicePath(0), unseen.cause)
+			assertNotRun(t, r, "luks format /dev/drbd0")
+			assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+		})
+	}
+}
+
+// TestPromoteFormatsNoContainerOnAMountedDevice: a mounted device carries a filesystem, also one that blkid does not know.
+func TestPromoteFormatsNoContainerOnAMountedDevice(t *testing.T) {
+	for name, script := range mountedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			script(r, devicePath(0))
+
+			assertMountedRefusal(t, p.Promote(context.Background(), testVolume), devicePath(0))
+			r.assertNotRan(t, "luks format")
+			r.assertNotRan(t, "luks open")
+			// The volume was primary before the call, so it stays primary.
+			r.assertNotRan(t, "drbdadm secondary")
+		})
+	}
+}
+
+// TestPromoteFormatsNoContainerOnADeviceWithSignatures: blkid is as silent about conflicting signatures as about an
+// empty device.
+func TestPromoteFormatsNoContainerOnADeviceWithSignatures(t *testing.T) {
+	for name, signed := range signedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(emptyStatus)
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			signed.script(r, devicePath(0))
+
+			signed.check(t, p.Promote(context.Background(), testVolume), devicePath(0))
+			r.assertNotRan(t, "luks format")
+			r.assertNotRan(t, "luks open")
+			assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+		})
+	}
+}
+
+// TestPromoteFormatsNoContainerOnADeviceThatChanged: another device behind the path is not the one that was found empty.
+func TestPromoteFormatsNoContainerOnADeviceThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(emptyStatus)
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			changed.script(r, devicePath(0))
+
+			assertChangedRefusal(t, p.Promote(context.Background(), testVolume), devicePath(0), changed.cause)
+			r.assertNotRan(t, "luks format")
+			r.assertNotRan(t, "luks open")
+			assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+		})
+	}
+}
+
+// TestPromoteOpensAContainerThatAppearsAfterTheProbe: the silence was about its absence, so it is not formatted over.
+func TestPromoteOpensAContainerThatAppearsAfterTheProbe(t *testing.T) {
+	p, r, _ := newEncryptedProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(emptyStatus)
+	r.on(binDRBDAdm, "primary", testVolume).returns("")
+	r.blkidAppears(devicePath(0), fsTypeLUKS)
+
+	if err := p.Promote(context.Background(), testVolume); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	assertNotRun(t, r, "luks format /dev/drbd0")
+	assertOrder(t, r, "luks open /dev/drbd0 "+cryptName(testVolume))
+}
+
+// TestPromoteOfAContainerNeedsNoMountTable: only a format needs to know that the device was there.
+func TestPromoteOfAContainerNeedsNoMountTable(t *testing.T) {
+	p, r, _ := newEncryptedProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(emptyStatus)
+	r.on(binDRBDAdm, "primary", testVolume).returns("")
+	r.blkidReports(devicePath(0), fsTypeLUKS)
+	r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+
+	if err := p.Promote(context.Background(), testVolume); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if got := r.mountLookups(); got != 0 {
+		t.Errorf("the mount table was consulted %d times for a device with a container", got)
+	}
 }
 
 // TestPromoteRollsBackTheRoleOnItsOwnContext: the demotion runs even when ctx is canceled as the promotion returns.
@@ -450,6 +588,28 @@ func TestMountUsesThePlaintextDevice(t *testing.T) {
 	r.assertRan(t, "mkfs.ext4 -q "+cryptPath(testVolume))
 	assertNotRun(t, r, "mkfs.ext4 -q "+devicePath(0))
 	assertNotRun(t, r, "blkid -p -o export "+devicePath(0))
+}
+
+// TestMountFormatsNoMappingThatChanged: the mapping's path is a link, and another mapping behind it is not the one
+// that was found empty.
+func TestMountFormatsNoMappingThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, crypt, m := newEncryptedProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			crypt.unlocked(cryptName(testVolume), devicePath(0))
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			changed.script(r, cryptPath(testVolume))
+			r.on("mkfs.ext4", "-q", cryptPath(testVolume)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			assertChangedRefusal(t, err, cryptPath(testVolume), changed.cause)
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
 }
 
 // TestMountRefusesAVolumeWhoseContainerIsNotOpen: unestablished crypt state is an error.
@@ -692,6 +852,7 @@ func TestResizeGrowsTheFilesystemThroughAFreshMapping(t *testing.T) {
 	r.reset()
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(cryptPath(testVolume), "ext4")
 	r.scriptLVS(lvsJSON(lvEntry{
 		Name: testVolume, VG: testVG,
 		Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, true), testExtentSize), 10),

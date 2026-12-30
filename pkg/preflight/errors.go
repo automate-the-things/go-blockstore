@@ -30,7 +30,8 @@ type Cause string
 
 const (
 	// CausePrivilegeMissing means the process lacks the capability the
-	// operation requires — CAP_SYS_ADMIN, in everything this package probes.
+	// operation requires: CAP_NET_ADMIN for the net-admin probe, CAP_SYS_ADMIN
+	// for every other probe that reports this cause.
 	CausePrivilegeMissing Cause = "privilege-missing"
 
 	// CauseSyscallBlocked means the syscall itself is refused by a seccomp
@@ -240,10 +241,34 @@ func (e *CapabilityError) Is(target error) bool {
 //
 // It is looked up per (capability, cause) first and falls back to a per-cause
 // answer, so a new capability inherits something useful rather than nothing.
-// NOTHING here ever suggests --privileged: that grants every capability, drops
-// the seccomp profile AND the LSM confinement, and exposes every host device,
-// which is the opposite of the deployment this package is guarding.
+// For the drbd family lookup the underlying error decides as well: a refused
+// socket whose errno names no cause still has a fix of its own. So it does for
+// the ethtool reads, whose table speaks of the ioctl, and for a mount table that
+// gives no mount ID, which is not a /proc that cannot be read.
+// No remedy suggests --privileged as a way around a refusal: that grants every
+// capability, drops the seccomp profile AND the LSM confinement, and exposes
+// every host device, which is the opposite of the deployment this package is
+// guarding. The one exception is the mount propagation remedy: Kubernetes
+// accepts mountPropagation: Bidirectional only on a container with privileged:
+// true, so that remedy names it, for the storage component alone.
 func (e *CapabilityError) Remedy() string {
+	var refused *genlSocketError
+	if e.Capability == CapabilityDRBDControl && e.Cause == CauseIndeterminate && errors.As(e.Err, &refused) && refused.policyOrKernel {
+		return genericNetlinkRemedy
+	}
+	var unopened *ethtoolSocketError
+	if e.Capability == CapabilityNetAdmin && errors.As(e.Err, &unopened) {
+		switch {
+		case e.Cause == CauseSyscallBlocked:
+			return ethtoolSocketBlockedRemedy
+		case e.Cause == CauseIndeterminate && unopened.policyOrKernel:
+			return ethtoolSocketRemedy
+		}
+	}
+	var noID mountIDLack
+	if e.Capability == CapabilityMountPropagation && e.Cause == CauseIndeterminate && errors.As(e.Err, &noID) && noID.LacksMountID() {
+		return mountIDRemedy
+	}
 	if specific, ok := remedies[remedyKey{e.Capability, e.Cause}]; ok {
 		return specific
 	}
@@ -251,6 +276,62 @@ func (e *CapabilityError) Remedy() string {
 		return general
 	}
 	return "This is not a condition this package knows a fix for; the error above is the kernel's own answer."
+}
+
+// genericNetlinkRemedy answers a refused socket whose errno does not say whether a policy or the kernel refused it.
+const genericNetlinkRemedy = "The socket for the lookup was refused. The lookup never reached the registry, so nothing is known about the drbd module, and loading drbd will not fix this. A policy on address families and a kernel without generic netlink give the same error, which does not say which of them it is. Check the policy first: allow AF_NETLINK in RestrictAddressFamilies= of the systemd unit, or in the policy of the container runtime. If the policy allows it, run the node on a kernel with networking and generic netlink."
+
+// genlSocketError is a failure to open the socket of the drbd family lookup. The errno alone cannot say so,
+// because a later step can answer with the same one. It is declared here because Remedy builds everywhere.
+type genlSocketError struct {
+	err error
+
+	// policyOrKernel marks an errno that an address-family policy and a kernel without generic netlink
+	// both give. The Linux code sets it, because not every system can name these errnos.
+	policyOrKernel bool
+}
+
+func (e *genlSocketError) Error() string {
+	return "opening the generic netlink socket: " + e.err.Error()
+}
+
+// Unwrap exposes the errno.
+func (e *genlSocketError) Unwrap() error { return e.err }
+
+// These answer a socket for an ethtool read that could not be opened: refused by a policy, or with an errno that
+// does not say whether a policy or the kernel refused it. Neither names a capability, which was never tested.
+const (
+	ethtoolSocketBlockedRemedy = "A policy refused the socket that an ethtool read needs, so the read was never issued and nothing is known about the capability; granting one will not open the socket. Allow socket (AF_INET) in the seccomp profile the storage component runs under, in a NARROW custom profile; check the LSM profile too if seccomp already permits it. " + neverPrivileged
+
+	ethtoolSocketRemedy = "The socket that an ethtool read needs was refused, so the read was never issued and nothing is known about the capability; granting one will not open the socket. A policy on address families and a kernel without IPv4 give the same error, which does not say which of them it is. Check the policy first: allow AF_INET in RestrictAddressFamilies= of the systemd unit, or in the policy of the container runtime. If the policy allows it, run the node on a kernel with IPv4 networking."
+)
+
+// ethtoolSocketError is a failure to open the socket of an ethtool read. As with genlSocketError, the errno alone
+// cannot say so.
+type ethtoolSocketError struct {
+	err error
+
+	// policyOrKernel is as in genlSocketError.
+	policyOrKernel bool
+}
+
+func (e *ethtoolSocketError) Error() string {
+	return "opening the ethtool socket: " + e.err.Error()
+}
+
+// Unwrap exposes the errno.
+func (e *ethtoolSocketError) Unwrap() error { return e.err }
+
+// mountIDRemedy answers a mount table that was read and gave no ID for the mount. The kernel's own table always has one.
+const mountIDRemedy = "The mount table that was handed to the provider gave no ID for the mount, so nothing tells the mount that was checked from another one at the same path. " +
+	"That mount table has to supply mount IDs: its PropagationOf must return the kernel's ID of the mount, which is never 0. " +
+	"Without a mount table of your own the provider reads the kernel's, which has the IDs. No capability, seccomp rule or mount option changes this."
+
+// mountIDLack marks the error of a mount table that gives no mount ID. It is an interface because the package that
+// declares the error imports this one.
+type mountIDLack interface {
+	error
+	LacksMountID() bool
 }
 
 // remedyKey identifies the most specific remedy: the pair of capability and
@@ -274,7 +355,7 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityDeviceMapper, CauseSyscallBlocked}: "A policy is refusing the syscall this check needs, and CAP_SYS_ADMIN is NOT the explanation — measured: the device-mapper ioctl handler's own capability check answers EACCES, while a seccomp filter denying the syscall answers EPERM, which is what happened here. Granting more capabilities will change nothing. Allow the syscall (openat, or ioctl) in the seccomp profile the storage component runs under, in a NARROW custom profile; check the LSM profile too if seccomp already permits it. " + neverPrivileged,
 
-	{CapabilityDeviceMapper, CauseDeviceMissing}: "The device-mapper control node is not present in this mount namespace. Pass it in — docker: --device /dev/mapper/control; Kubernetes: a hostPath volume for /dev/mapper/control on the node plugin. A capability does not create the node, so --cap-add SYS_ADMIN alone will not fix this.",
+	{CapabilityDeviceMapper, CauseDeviceMissing}: "The device-mapper control node is not present in this mount namespace. Pass it in — docker: --device /dev/mapper/control; Kubernetes: the node must be allowed to the container as well as present in it, for example through a device plugin. A hostPath volume alone is not enough: it makes the node visible without allowing it, and the open is then refused. A capability does not create the node, so --cap-add SYS_ADMIN alone will not fix this.",
 
 	{CapabilityDeviceMapper, CauseKernelUnsupported}: "The kernel has no device-mapper. Load dm-mod on the NODE (modprobe dm-mod) — a container cannot load it for itself — or run on a kernel built with CONFIG_BLK_DEV_DM.",
 
@@ -282,13 +363,11 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityKernelKeyring, CauseKernelUnsupported}: "This kernel was built without CONFIG_KEYS, so it cannot hold a volume key at all and no runtime configuration will change that. Encrypted volumes require a kernel with keyring support; there is no fallback that puts the key in the device-mapper table, by design.",
 
-	{CapabilityKernelKeyring, CauseResourceExhausted}: "The per-user kernel key quota is full. Raise /proc/sys/kernel/keys/maxkeys and maxbytes (root_maxkeys and root_maxbytes for uid 0) on the NODE, or find what is leaking keys with `keyctl show` — this stack releases every entry it creates as soon as the activation ioctl returns.",
+	{CapabilityKernelKeyring, CauseResourceExhausted}: "The per-user kernel key quota is full. Raise /proc/sys/kernel/keys/maxkeys and maxbytes (root_maxkeys and root_maxbytes for uid 0) on the NODE, or find what is leaking keys with `keyctl show` — an activation holds its entry only while the mapping is loaded and resumed, and releases it before it returns.",
 
 	{CapabilityNetAdmin, CausePrivilegeMissing}: "DRBD's control path is generic netlink to the drbd kernel module, and the module's administrative operations require CAP_NET_ADMIN. Grant it to the STORAGE component only — docker: --cap-add NET_ADMIN; Kubernetes: securityContext.capabilities.add: [\"NET_ADMIN\"]. CAP_SYS_ADMIN does NOT confer it: they are independent bits, so a container that can already drive device-mapper and LVM will still fail the moment it brings a resource up. The workload container that receives the mounted filesystem needs neither. " + neverPrivileged,
 
-	{CapabilityNetAdmin, CausePrivilegeOrPolicy}: "The privileged ethtool read was refused with EPERM, which means EITHER that CAP_NET_ADMIN is absent OR that a seccomp filter denies the syscall — the kernel returns the same errno for both, and the unprivileged read that would have told them apart could not be performed. CHECK BOTH: grant CAP_NET_ADMIN to the storage component (docker: --cap-add NET_ADMIN) and confirm the seccomp profile permits socket and ioctl. " + neverPrivileged,
-
-	{CapabilityNetAdmin, CauseSyscallBlocked}: "The ethtool ioctl path could not be exercised at all — an UNPRIVILEGED read on the same socket was refused too — so a seccomp filter is denying the syscall rather than a capability being absent, and granting CAP_NET_ADMIN will change nothing. Allow socket and ioctl in the seccomp profile the storage component runs under, in a NARROW custom profile. " + neverPrivileged,
+	{CapabilityNetAdmin, CauseSyscallBlocked}: "The ethtool ioctl path could not be exercised at all — an UNPRIVILEGED read on a socket of its own failed too — so the refusal does not show that CAP_NET_ADMIN is absent, and granting it is not the first thing to try. The usual reason is a seccomp filter denying the syscall. Allow socket and ioctl in the seccomp profile the storage component runs under, in a NARROW custom profile. " + neverPrivileged,
 
 	{CapabilityDRBDControl, CauseKernelUnsupported}: "The drbd kernel module is not loaded: its generic-netlink family is not registered, so drbdsetup has nothing to talk to. Load it ON THE NODE (modprobe drbd) and make that persist across reboot — a container CANNOT load a module for itself however it is privileged, so no --cap-add and no seccomp change will fix this. If the module is absent from the node entirely, install the DRBD kernel module for this kernel version. " + neverPrivileged,
 
@@ -298,13 +377,11 @@ var remedies = map[remedyKey]string{
 
 	{CapabilityMount, CauseSyscallBlocked}: "A seccomp filter is denying mount(2). CAP_SYS_ADMIN is NOT the problem — the kernel demonstrated this process holds it by accepting a device-mapper ioctl gated on the same capability — so granting more capabilities will change nothing. Allow mount(2) in the seccomp profile the storage component runs under; a runtime's default profile permits it once CAP_SYS_ADMIN is granted, so a profile that still denies it is a custom one. " + neverPrivileged,
 
-	{CapabilityMount, CausePrivilegeOrPolicy}: "mount(2) was refused with EPERM, which means EITHER that CAP_SYS_ADMIN is absent OR that a seccomp filter denies the syscall — the kernel returns the same errno for both, and the capability could not be demonstrated here because the device-mapper control node used to witness it is not reachable. CHECK BOTH: grant CAP_SYS_ADMIN to the storage component (docker: --cap-add SYS_ADMIN) and confirm the seccomp profile permits mount. " + neverPrivileged,
-
-	{CapabilityMountPropagation, CauseMountNotPropagated}: mountPropagationRemedy,
+	{CapabilityMount, CausePrivilegeOrPolicy}: "mount(2) was refused with EPERM, which means EITHER that CAP_SYS_ADMIN is absent OR that a seccomp filter denies the syscall — the kernel returns the same errno for both, and the capability could not be demonstrated here because the device-mapper check that would witness it was inconclusive, for example because the control node is not reachable. CHECK BOTH: grant CAP_SYS_ADMIN to the storage component (docker: --cap-add SYS_ADMIN) and confirm the seccomp profile permits mount. " + neverPrivileged,
 
 	{CapabilityMountPropagation, CauseIndeterminate}: "The propagation of the mount could not be established, which is reported as a failure rather than assumed to be fine: " +
-		"this check reads /proc/self/mountinfo, and a container that does not have /proc mounted, or has it mounted with hidepid restrictions, cannot answer the question at all. " +
-		"Mount /proc in the storage component. A guard that passed here would be reporting a handoff it never verified, which is the failure it exists to prevent.",
+		"this check reads /proc/self/mountinfo, and a container that does not have /proc mounted, or has the /proc of another PID namespace in which it has no process ID, cannot answer the question at all. " +
+		"Mount the storage component's own /proc in it. A guard that passed here would be reporting a handoff it never verified, which is the failure it exists to prevent.",
 
 	{CapabilityMount, CauseLSMDenied}: "A security module is denying mount(2) — measured 2026-09-01: Docker's DEFAULT AppArmor profile denies it even with CAP_SYS_ADMIN granted and the syscall permitted by seccomp, so this is a third mechanism that must be relaxed independently. Give the storage component a profile that permits mount — docker: --security-opt apparmor=<profile>; Kubernetes: an annotation or a node-level profile. " + neverPrivileged,
 }
@@ -318,7 +395,10 @@ var mountPropagationRemedy = "The mount succeeded and is PRIVATE, so it exists o
 	"Docker — the host directory must itself be a shared mount (mount --make-rshared <dir> on the node, once) " +
 	"and the bind must carry the propagation: --mount type=bind,source=<dir>,target=<dir>,bind-propagation=rshared. " +
 	"Note that -v <dir>:<dir> WITHOUT :rshared produces exactly this finding. " +
-	"Verify with: findmnt -o TARGET,PROPAGATION <dir>, or the shared: field in /proc/self/mountinfo. " + neverPrivileged
+	"Verify with: findmnt -o TARGET,PROPAGATION <dir>, or the shared: field in /proc/self/mountinfo. " +
+	"privileged: true for Bidirectional is the only exception to the rule against privileged containers: " +
+	"Kubernetes refuses that propagation without it. Set it on the storage component's container and nowhere else. " +
+	"Do NOT use --privileged with Docker, where the shared bind above is enough, and never make the workload privileged."
 
 // causeRemedies is the per-cause fallback, used when no (capability, cause) row
 // is more specific.

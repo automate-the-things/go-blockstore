@@ -51,8 +51,14 @@ type mappingInfo = luks.MappingInfo
 type KeyProvider = luks.KeyProvider
 
 // FileKeyProvider returns a KeyProvider that reads the passphrase from a file,
-// re-reading it on each call so a rotated key file takes effect without
-// restarting the process.
+// re-reading it on each call, so a changed key file is presented from the next
+// operation on, without restarting the process. Changing the file does not
+// re-key a container that already exists: it still opens only with the
+// passphrase its keyslot holds.
+//
+// A path given here alone is not checked against the volumes, because the
+// provider cannot see it. Options.LUKSKeyFile reads the file the same way, and
+// Mount and Attach then refuse a key file that is inside a volume.
 func FileKeyProvider(path string) KeyProvider { return luks.FileKeyProvider(errScope, path) }
 
 // StaticKeyProvider returns a KeyProvider backed by a fixed passphrase, held in
@@ -76,9 +82,10 @@ func encryptedTagFor(headerBytes int64) string {
 //
 // It exists because growing a dm-crypt mapping in place means reloading the
 // device-mapper table underneath the live device, and that needs the
-// container's master key. go-luks2 v1.0.0-rc.2 exposes no resize and no table
-// reload (pkg/dmcrypt has Activate, Lookup and Deactivate), so the only
-// mechanism available through it is to REMOVE the mapping and unlock again. That is a destructive shape wearing a resize's name: the
+// container's master key. go-luks2 exposes neither a resize nor a table reload:
+// its pkg/dmcrypt can activate a mapping, look one up and deactivate it. So the
+// only mechanism available through it is to REMOVE the mapping and unlock
+// again. That is a destructive shape wearing a resize's name: the
 // teardown is unconditional and the rebuild can fail — a KeyProvider rotated
 // since the volume was attached, a damaged header, any device-mapper refusal —
 // and what the caller is left with is not an unresized volume but no plaintext

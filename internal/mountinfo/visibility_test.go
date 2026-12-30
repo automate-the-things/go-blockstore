@@ -295,6 +295,59 @@ func TestVisibilityFailsOpenOnADuplicatedMountID(t *testing.T) {
 	}
 }
 
+// TestVisibilityHidesAMountBelowACoveredPlainDirectory: 0:87 is the volume and 0:88 the filesystem mounted at /data.
+func TestVisibilityHidesAMountBelowACoveredPlainDirectory(t *testing.T) {
+	const (
+		root    = "30 1 252:1 / / rw - ext4 /dev/root rw\n"
+		volume  = "40 30 0:87 / /data/vol rw - ext4 /dev/vol rw\n"
+		cover   = "50 30 0:88 / /data rw - tmpfs over rw\n"
+		onCover = "60 50 0:87 / /data/vol rw - ext4 /dev/vol rw\n"
+	)
+	for name, tc := range map[string]struct {
+		table  string
+		hidden []uint32
+	}{
+		"the covering mount last":            {root + volume + cover, []uint32{40}},
+		"the covering mount first":           {cover + volume + root, []uint32{40}},
+		"the volume mounted again on top":    {root + volume + cover + onCover, []uint32{40}},
+		"the volume mounted again, reversed": {onCover + cover + volume + root, []uint32{40}},
+		"a stack at the volume's path": {
+			root + volume + "41 40 0:89 / /data/vol rw - tmpfs upper rw\n" + cover, []uint32{40, 41},
+		},
+		"a mount below the hidden volume": {
+			root + volume + "42 40 0:89 / /data/vol/sub rw - tmpfs sub rw\n" + cover, []uint32{40, 42},
+		},
+		"a covering mount that is itself covered": {
+			root + volume + cover + "51 50 0:90 / /data rw - tmpfs top rw\n", []uint32{40, 50},
+		},
+		"a directory several levels above": {
+			root + "43 30 0:87 / /data/a/b/vol rw - ext4 /dev/vol rw\n" + cover, []uint32{43},
+		},
+		"a name that only starts the same": {
+			root + volume + "50 30 0:88 / /data2 rw - tmpfs over rw\n" + "51 30 0:89 / /dat rw - tmpfs over rw\n", nil,
+		},
+		"siblings side by side": {
+			root + volume + "50 30 0:88 / /data/other rw - tmpfs a rw\n" + "51 30 0:89 / /srv rw - tmpfs b rw\n", nil,
+		},
+		"a path prefix with another parent": {
+			root + "50 30 0:88 / /data rw - tmpfs base rw\n" + onCover, nil,
+		},
+		// A chroot into a plain directory: no record for the mount that holds the root.
+		"chroot, one missing parent":         {volume + cover, []uint32{40}},
+		"two different missing parents":      {volume + "50 31 0:88 / /data rw - tmpfs over rw\n", nil},
+		"chroot, a mount on the root itself": {volume + "50 30 0:88 / / rw - tmpfs over rw\n", nil},
+		"a parent ID that names two mounts":  {root + "30 1 252:2 / /x rw - ext4 /dev/x rw\n" + volume + cover, nil},
+		"a record that is its own parent":    {"50 50 0:88 / /data rw - tmpfs a rw\n" + "40 50 0:87 / /data/vol rw - ext4 /dev/vol rw\n", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entries := mustParse(t, tc.table)
+			if got := hiddenMountIDs(entries); !sameIDs(got, tc.hidden) {
+				t.Errorf("hidden mounts = %v, want %v", got, tc.hidden)
+			}
+		})
+	}
+}
+
 // TestParseRejectsAMalformedParentID pins the refusal rather than a zero.
 func TestParseRejectsAMalformedParentID(t *testing.T) {
 	const bad = `580 notanumber 252:3 / /tmp/scratch/mi2 rw,relatime - ext4 /dev/mapper/bsmi-vol rw`

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
@@ -254,6 +255,11 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 			guard:   Guard{Policy: Shared, Table: &readerTable{id: 6}},
 			wantErr: ErrTargetTakenOver,
 		},
+		// Without an ID nothing shows that another mount took the target.
+		"the table gives no ID any more": {
+			guard:   Guard{Policy: Shared, Table: &readerTable{id: UnknownID}},
+			wantErr: ErrMountUnidentified,
+		},
 		"the unmount itself failed": {
 			guard:       Guard{Policy: Shared, Table: &readerTable{id: 5}},
 			umount:      func(context.Context, string) error { return umountFailed },
@@ -280,6 +286,11 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("Unwind = %v, want it to also report %v", err, tc.wantErr)
 			}
+			for _, other := range []error{ErrTargetTakenOver, ErrMountUnidentified} {
+				if errors.Is(err, other) && !errors.Is(tc.wantErr, other) {
+					t.Errorf("Unwind = %v, want it not to report %v", err, other)
+				}
+			}
 			if called != tc.wantUnmount {
 				t.Errorf("umount called = %v, want %v", called, tc.wantUnmount)
 			}
@@ -291,6 +302,198 @@ func TestUnwindLeavesAMountThatIsNoLongerOurs(t *testing.T) {
 // work at all in the case it is most likely to run: the caller's context already
 // dead. Reusing it would fail the mount-table read instantly and leave behind
 // exactly the mount this exists to remove.
+// recoveringTable fails its first propagation read and answers the later ones,
+// and lists the paths the device is mounted at.
+type recoveringTable struct {
+	readerTable
+
+	firstErr error
+	laterErr error
+	paths    []string
+	pathsErr error
+}
+
+func (r *recoveringTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	r.err = r.laterErr
+	if r.calls == 0 {
+		r.err = r.firstErr
+	}
+	if r.err != nil {
+		r.calls++
+		return 0, false, "", r.err
+	}
+	return r.readerTable.PropagationOf(ctx, device, target)
+}
+
+func (r *recoveringTable) MountPointsFor(context.Context, string) ([]string, error) {
+	return r.paths, r.pathsErr
+}
+
+// TestUnwindAfterVerifyCouldNotReadTheTable covers a refusal that carries no
+// mount identity: whatever a later read shows, the mount stays and the error
+// tells the operator to look for it.
+func TestUnwindAfterVerifyCouldNotReadTheTable(t *testing.T) {
+	unreadable := errors.New("reading the mount table failed once")
+	covered := errors.New("another device is visible at the target")
+	unlisted := errors.New("listing the mount points failed")
+
+	for name, tc := range map[string]struct {
+		table *recoveringTable
+	}{
+		"the only mount of the device at the target": {
+			table: &recoveringTable{paths: []string{"/mnt/other", "/mnt/x"}},
+		},
+		"two mounts of the device at the target": {
+			table: &recoveringTable{paths: []string{"/mnt/x", "/mnt/x"}},
+		},
+		"the mount left between the two reads": {
+			table: &recoveringTable{paths: []string{"/mnt/other"}},
+		},
+		"another device is visible at the target": {
+			table: &recoveringTable{laterErr: covered, paths: []string{"/mnt/x"}},
+		},
+		"the mount points could not be listed": {
+			table: &recoveringTable{pathsErr: unlisted},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.table.id, tc.table.firstErr = 7, unreadable
+			guard := Guard{Policy: Shared, Table: tc.table}
+
+			id, finding := guard.Verify(context.Background(), "/dev/x", "/mnt/x")
+			if id != UnknownID || !errors.Is(finding, unreadable) {
+				t.Fatalf("Verify = %d, %v; want UnknownID and the read failure", id, finding)
+			}
+
+			var unmounted []string
+			err := guard.Unwind(context.Background(), "/dev/x", "/mnt/x", id, finding,
+				func(_ context.Context, target string) error {
+					unmounted = append(unmounted, target)
+					return nil
+				})
+
+			if !errors.Is(err, unreadable) {
+				t.Errorf("Unwind = %v, want the guard's finding carried through", err)
+			}
+			if !errors.Is(err, ErrMountUnidentified) {
+				t.Errorf("Unwind = %v, want it to also report %v", err, ErrMountUnidentified)
+			}
+			for _, want := range []string{"may still be mounted at the target", "unmount it by hand"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Unwind = %v, want it to tell the operator %q", err, want)
+				}
+			}
+			if errors.Is(err, ErrTargetTakenOver) {
+				t.Errorf("Unwind = %v, which claims a takeover nobody observed", err)
+			}
+			if len(unmounted) != 0 {
+				t.Errorf("unmounted = %v, want the mount left in place", unmounted)
+			}
+		})
+	}
+}
+
+// stackTable is a target with a stack of mounts of one device, lowest first,
+// that changes after a given read.
+type stackTable struct {
+	plainTable
+
+	stack   []uint32
+	covered error
+
+	reads  int
+	change map[int]func(*stackTable)
+}
+
+func (s *stackTable) read() {
+	s.reads++
+	if change := s.change[s.reads-1]; change != nil {
+		change(s)
+	}
+}
+
+func (s *stackTable) PropagationOf(context.Context, string, string) (uint32, bool, string, error) {
+	s.read()
+	if s.covered != nil {
+		return 0, false, "", s.covered
+	}
+	return s.stack[len(s.stack)-1], false, "private", nil
+}
+
+func (s *stackTable) MountPointsFor(context.Context, string) ([]string, error) {
+	s.read()
+	paths := make([]string, len(s.stack))
+	for i := range paths {
+		paths[i] = "/mnt/x"
+	}
+	return paths, nil
+}
+
+// TestUnwindLeavesAMountThatChangedBetweenTheReads changes the mounts at the
+// target before or between the reads of a rollback that has no identity: no read
+// can tell whose mount is there, so nothing is unmounted.
+func TestUnwindLeavesAMountThatChangedBetweenTheReads(t *testing.T) {
+	covered := errors.New("another device is visible at the target")
+	becomes := func(ids ...uint32) func(*stackTable) {
+		return func(s *stackTable) { s.stack = ids }
+	}
+
+	for name, tc := range map[string]struct {
+		stack  []uint32
+		change map[int]func(*stackTable)
+	}{
+		"replaced before the first read of the rollback": {
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){0: becomes(8)},
+		},
+		"a second mount lands after the first read": {
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){1: becomes(7, 8)},
+		},
+		"a second mount lands after the second read": {
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){2: becomes(7, 8)},
+		},
+		"another mount replaces it after the first read": {
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){1: becomes(8)},
+		},
+		"the upper mount leaves after the first read": {
+			stack:  []uint32{7, 8},
+			change: map[int]func(*stackTable){1: becomes(7)},
+		},
+		"another device covers it after the second read": {
+			stack:  []uint32{7},
+			change: map[int]func(*stackTable){2: func(s *stackTable) { s.covered = covered }},
+		},
+		"the table gives no identity": {
+			stack: []uint32{UnknownID},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			finding := errors.New("reading the mount table failed once")
+			table := &stackTable{stack: tc.stack, change: tc.change}
+
+			var unmounted []string
+			err := (Guard{Policy: Shared, Table: table}).Unwind(context.Background(), "/dev/x", "/mnt/x", UnknownID, finding,
+				func(_ context.Context, target string) error {
+					unmounted = append(unmounted, target)
+					return nil
+				})
+
+			if !errors.Is(err, finding) {
+				t.Errorf("Unwind = %v, want the guard's finding carried through", err)
+			}
+			if !errors.Is(err, ErrMountUnidentified) {
+				t.Errorf("Unwind = %v, want it to also report %v", err, ErrMountUnidentified)
+			}
+			if len(unmounted) != 0 {
+				t.Errorf("unmounted = %v, want the mount left in place", unmounted)
+			}
+		})
+	}
+}
+
 func TestUnwindRunsOnItsOwnContext(t *testing.T) {
 	table := &readerTable{id: 5}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -325,5 +528,94 @@ func TestUnwindContextIsBounded(t *testing.T) {
 	}
 	if remaining := time.Until(deadline); remaining <= 0 || remaining > unwindTimeout {
 		t.Errorf("deadline is %v away, want it within (0, %v]", remaining, unwindTimeout)
+	}
+}
+
+// visibleTable is a plain table with the device visible at the given paths.
+type visibleTable struct {
+	plainTable
+	visible []string
+	err     error
+}
+
+func (v visibleTable) VisibleMountPointsFor(context.Context, string) ([]string, error) {
+	return v.visible, v.err
+}
+
+// TestCheckMountIDTellsMountsApart: only the mount seen before passes the check after.
+func TestCheckMountIDTellsMountsApart(t *testing.T) {
+	unreadable := errors.New("unreadable")
+	for name, tc := range map[string]struct {
+		before, after mountinfo.Table
+		wantID        uint32
+		first, second error
+	}{
+		"same mount":             {before: &readerTable{id: 7}, after: &readerTable{id: 7}, wantID: 7},
+		"another mount":          {before: &readerTable{id: 7}, after: &readerTable{id: 8}, wantID: 7, second: ErrMountReplaced},
+		"unreadable before":      {before: &readerTable{err: unreadable}, first: unreadable},
+		"unreadable after":       {before: &readerTable{id: 7}, after: &readerTable{err: unreadable}, wantID: 7, second: unreadable},
+		"no ID in the answer":    {before: &readerTable{}, first: ErrNoMountID},
+		"no reader, visible":     {before: visibleTable{visible: []string{"/mnt/x"}}, first: ErrNoMountID},
+		"no reader, never there": {before: visibleTable{}, first: ErrNoMountID},
+		"no reader, unreadable":  {before: visibleTable{err: unreadable}, first: ErrNoMountID},
+		"no reader after":        {before: &readerTable{id: 7}, after: visibleTable{visible: []string{"/mnt/x"}}, wantID: 7, second: ErrNoMountID},
+		"no ID after":            {before: &readerTable{id: 7}, after: &readerTable{}, wantID: 7, second: ErrNoMountID},
+		"no table at all":        {first: ErrTableCannotReport},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id, err := (Guard{Table: tc.before}).MountID(context.Background(), "/dev/x", "/mnt/x")
+			if id != tc.wantID || !errors.Is(err, tc.first) {
+				t.Fatalf("MountID = %d, %v; want %d, %v", id, err, tc.wantID, tc.first)
+			}
+			if tc.first != nil {
+				return
+			}
+			if err := (Guard{Table: tc.after}).CheckMountID(context.Background(), "/dev/x", "/mnt/x", id); !errors.Is(err, tc.second) {
+				t.Errorf("CheckMountID = %v, want %v", err, tc.second)
+			}
+		})
+	}
+}
+
+// TestCheckMountIDNeverAcceptsUnknownID: two IDs that were never read are not the same mount.
+func TestCheckMountIDNeverAcceptsUnknownID(t *testing.T) {
+	for name, table := range map[string]mountinfo.Table{
+		"a table with IDs":     &readerTable{id: 7},
+		"a table that gives 0": &readerTable{},
+		"a table without IDs":  visibleTable{visible: []string{"/mnt/x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := (Guard{Table: table}).CheckMountID(context.Background(), "/dev/x", "/mnt/x", UnknownID)
+			if !errors.Is(err, ErrNoMountID) {
+				t.Errorf("CheckMountID = %v, want %v", err, ErrNoMountID)
+			}
+		})
+	}
+}
+
+// TestTheRemedyTellsAMissingIDFromAnUnreadableTable: preflight cannot import this package, so only the marker on
+// ErrNoMountID leads it to the remedy.
+func TestTheRemedyTellsAMissingIDFromAnUnreadableTable(t *testing.T) {
+	const ids, proc = "has to supply mount IDs", "/proc"
+	unreadable := &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: errors.New("unreadable")}
+	for name, tc := range map[string]struct {
+		table         mountinfo.Table
+		want, wantNot string
+	}{
+		"no ID in the answer": {table: &readerTable{}, want: ids, wantNot: proc},
+		"no reader":           {table: visibleTable{}, want: ids, wantNot: proc},
+		"unreadable":          {table: &readerTable{err: unreadable}, want: proc, wantNot: ids},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := (Guard{Table: tc.table}).MountID(context.Background(), "/dev/x", "/mnt/x")
+			remedy := (&preflight.CapabilityError{
+				Capability: preflight.CapabilityMountPropagation,
+				Cause:      preflight.CauseIndeterminate,
+				Err:        err,
+			}).Remedy()
+			if !strings.Contains(remedy, tc.want) || strings.Contains(remedy, tc.wantNot) {
+				t.Errorf("the remedy for %v = %q, want %q in it and not %q", err, remedy, tc.want, tc.wantNot)
+			}
+		})
 	}
 }

@@ -102,7 +102,7 @@ CI Lint job runs the same two commands. The list is `guards.All()`
 |---|---|---|
 | `no-runtime-skip` | A test that skips itself at run time, or asks for `testing.Short()` | Go files |
 | `no-unexplained-fail-open` | `\|\| true` or `\|\| :` without a stated reason | Shell scripts, YAML, Makefiles |
-| `privileged-is-never-a-remedy` | Text that offers `--privileged` instead of a specific capability | Markdown, shell scripts, YAML, Makefiles |
+| `privileged-is-never-a-remedy` | Text that offers the privileged container flag instead of a specific capability | Markdown, shell scripts, YAML, Makefiles |
 | `key-material-custody` | Code that takes key material out of its enclave. See the [custody check](../volume-encryption/engineering.md#custody-check) | Go files, except tests |
 
 The first three read source text and do not compile it, so a build tag hides nothing
@@ -126,9 +126,11 @@ vgs --noheadings -o vg_name 2>/dev/null || true  # guard:fail-open no vgs means 
 The scanner checks that the marker is there. It does not check that a reason follows, so
 check that in review. Do not weaken a scanner to let a line pass.
 
-A line that names `--privileged` must also hold a warning, such as "do not", "never" or
-"instead of". The warning must be on the same line. The full list is `warningMarkers`
-(`internal/guards/privileged.go:26`). There is no marker for an exception.
+Do not offer `--privileged` in a page, script or workflow. Text that names the flag must
+warn against the flag itself, for example with "do not use", "never" or "is not the fix".
+The scanner joins the lines of a paragraph and reads the sentence around each mention, so
+a warning about something else does not count (`mentionsWithoutWarning` in
+`internal/guards/privileged.go`). There is no marker for an exception.
 
 ### Why a clean result can be trusted
 
@@ -200,7 +202,8 @@ changes anything it checks that:
   repository name and then the git arguments. It must sign the commit and the tag. The
   default is not part of this repository, so set your own.
 
-`RELEASE_REMOTE` is the remote to push to. The default is `origin`.
+`RELEASE_REMOTE` is the remote to check and to push to. The default is `dev`. For another
+remote, name it: `make release-alpha RELEASE_REMOTE=<name> VERSION=vX.Y.Z-alpha AGENT_GIT=<path>`.
 
 - The commit fails if `VERSION` already holds the new version, because there is nothing to
   commit.

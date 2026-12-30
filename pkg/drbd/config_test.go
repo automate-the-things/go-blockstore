@@ -28,9 +28,9 @@ func TestParseConfigDefaults(t *testing.T) {
 	cfg, err := ParseConfig(map[string]string{
 		SettingVolumeGroup: testVG,
 		SettingNodeName:    testNode,
-		SettingNodeAddress: "10.10.0.1",
+		SettingNodeAddress: "192.0.2.1",
 		SettingPeerNode:    testPeer,
-		SettingPeerAddress: "10.10.0.2",
+		SettingPeerAddress: "192.0.2.2",
 	})
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
@@ -68,9 +68,9 @@ func TestParseConfigWipeOnDelete(t *testing.T) {
 		return map[string]string{
 			SettingVolumeGroup: testVG,
 			SettingNodeName:    testNode,
-			SettingNodeAddress: "10.10.0.1",
+			SettingNodeAddress: "192.0.2.1",
 			SettingPeerNode:    testPeer,
-			SettingPeerAddress: "10.10.0.2",
+			SettingPeerAddress: "192.0.2.2",
 		}
 	}
 	if SettingWipeOnDelete != "wipe_on_delete" {
@@ -113,9 +113,9 @@ func TestParseConfigRejections(t *testing.T) {
 		return map[string]string{
 			SettingVolumeGroup: testVG,
 			SettingNodeName:    testNode,
-			SettingNodeAddress: "10.10.0.1",
+			SettingNodeAddress: "192.0.2.1",
 			SettingPeerNode:    testPeer,
-			SettingPeerAddress: "10.10.0.2",
+			SettingPeerAddress: "192.0.2.2",
 		}
 	}
 
@@ -132,7 +132,7 @@ func TestParseConfigRejections(t *testing.T) {
 		{"node address is not an IP", func(s map[string]string) { s[SettingNodeAddress] = "node-a.internal" }},
 		{"node address is unspecified", func(s map[string]string) { s[SettingNodeAddress] = "0.0.0.0" }},
 		{"peer address is multicast", func(s map[string]string) { s[SettingPeerAddress] = "224.0.0.1" }},
-		{"addresses collide", func(s map[string]string) { s[SettingPeerAddress] = "10.10.0.1" }},
+		{"addresses collide", func(s map[string]string) { s[SettingPeerAddress] = "192.0.2.1" }},
 		{"address families differ", func(s map[string]string) { s[SettingPeerAddress] = "fd00::2" }},
 		{"peer is the local node", func(s map[string]string) { s[SettingPeerNode] = testNode }},
 		{"node ids collide", func(s map[string]string) { s[SettingNodeID] = "1"; s[SettingPeerNodeID] = "1" }},
@@ -142,12 +142,16 @@ func TestParseConfigRejections(t *testing.T) {
 		{"peer node id above the ceiling", func(s map[string]string) { s[SettingNodeID] = "0"; s[SettingPeerNodeID] = "99" }},
 		{"only the local node id is given", func(s map[string]string) { s[SettingNodeID] = "0" }},
 		{"only the peer node id is given", func(s map[string]string) { s[SettingPeerNodeID] = "1" }},
+		{"the local node id is empty and the peer's is given", func(s map[string]string) { s[SettingNodeID] = ""; s[SettingPeerNodeID] = "1" }},
+		{"the peer node id is empty and the local one is given", func(s map[string]string) { s[SettingNodeID] = "1"; s[SettingPeerNodeID] = "" }},
 		{"port base is zero", func(s map[string]string) { s[SettingPortBase] = "0" }},
 		{"port base above 65535", func(s map[string]string) { s[SettingPortBase] = "65536" }},
 		{"snapshot percent is zero", func(s map[string]string) { s[SettingSnapshotSizePercent] = "0" }},
 		{"snapshot percent above 100", func(s map[string]string) { s[SettingSnapshotSizePercent] = "101" }},
 		{"config dir is relative", func(s map[string]string) { s[SettingConfigDir] = "etc/drbd.d" }},
 		{"state dir is uncleaned", func(s map[string]string) { s[SettingStateDir] = "/var/lib/../lib/bs" }},
+		{"replication secret file is relative", func(s map[string]string) { s[SettingReplicationSecretFile] = "etc/secret" }},
+		{"luks key file is uncleaned", func(s map[string]string) { s[SettingLUKSKeyFile] = "/etc/../etc/key" }},
 		{"node name is not a hostname", func(s map[string]string) { s[SettingNodeName] = "node a" }},
 	}
 
@@ -161,6 +165,71 @@ func TestParseConfigRejections(t *testing.T) {
 			}
 			if !errors.Is(err, common.ErrInvalidArgument) {
 				t.Errorf("error is not common.ErrInvalidArgument: %v", err)
+			}
+		})
+	}
+}
+
+// TestParseConfigReportsTheRejectedSetting pins the setting each rejection
+// names, and its text, which callers and logs already read.
+func TestParseConfigReportsTheRejectedSetting(t *testing.T) {
+	tests := []struct {
+		name    string
+		set     map[string]string
+		setting string
+		text    string
+	}{
+		{"required", map[string]string{SettingVolumeGroup: ""},
+			SettingVolumeGroup, `setting "volume_group" is required`},
+		{"peer is the local node", map[string]string{SettingPeerNode: testNode},
+			SettingPeerNode, `peer_node "` + testNode + `" is the local node: a resource needs two distinct hosts`},
+		{"not an address", map[string]string{SettingNodeAddress: "nowhere"},
+			SettingNodeAddress, `setting "node_address" is not an IP address: "nowhere"`},
+		{"not unicast", map[string]string{SettingPeerAddress: "224.0.0.1"},
+			SettingPeerAddress, `setting "peer_address" must be a unicast address, got "224.0.0.1"`},
+		{"addresses collide", map[string]string{SettingPeerAddress: "192.0.2.1"},
+			SettingNodeAddress, `node_address and peer_address are the same address 192.0.2.1`},
+		{"address families differ", map[string]string{SettingPeerAddress: "fd00::2"},
+			SettingNodeAddress, `node_address and peer_address must be the same address family`},
+		{"node ids collide", map[string]string{SettingNodeID: "1", SettingPeerNodeID: "1"},
+			SettingNodeID, `node_id and peer_node_id are both 1`},
+		{"not an integer", map[string]string{SettingPortBase: "many"},
+			SettingPortBase, `setting "port_base" is not an integer: "many"`},
+		{"out of range", map[string]string{SettingSnapshotSizePercent: "101"},
+			SettingSnapshotSizePercent, `setting "snapshot_size_percent" must be in [1,100], got 101`},
+		{"not a boolean", map[string]string{SettingWipeOnDelete: "yes"},
+			SettingWipeOnDelete, `setting "wipe_on_delete" must be "true" or "false", got "yes"`},
+		{"relative path", map[string]string{SettingStateDir: "state"},
+			SettingStateDir, `state_dir "state" must be an absolute path in cleaned form`},
+		{"one file for both secrets", map[string]string{SettingLUKSKeyFile: "/etc/key", SettingReplicationSecretFile: "/etc/key"},
+			SettingLUKSKeyFile, `luks_key_file and replication_secret_file name the same file "/etc/key": the peer-authentication secret must not also be the volume passphrase`},
+		{"secret and override", map[string]string{SettingReplicationSecretFile: "/etc/key", SettingAllowUnauthenticatedPeers: "true"},
+			SettingReplicationSecretFile, `replication_secret_file and allow_unauthenticated_peers contradict each other; remove one`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]string{
+				SettingVolumeGroup: testVG,
+				SettingNodeName:    testNode,
+				SettingNodeAddress: "192.0.2.1",
+				SettingPeerNode:    testPeer,
+				SettingPeerAddress: "192.0.2.2",
+			}
+			for k, v := range tc.set {
+				settings[k] = v
+			}
+			_, err := ParseConfig(settings)
+
+			var argErr *common.ArgumentError
+			if !errors.As(err, &argErr) {
+				t.Fatalf("ParseConfig error = %v, want a *common.ArgumentError", err)
+			}
+			if argErr.Name != tc.setting {
+				t.Errorf("Name = %q, want %q", argErr.Name, tc.setting)
+			}
+			if want := "common: invalid argument: " + tc.text; err.Error() != want {
+				t.Errorf("Error() = %q, want %q", err.Error(), want)
 			}
 		})
 	}
@@ -225,16 +294,16 @@ func TestNodeIDsAgreeAcrossThePair(t *testing.T) {
 		local, peer := pair[0], pair[1]
 		t.Run(local+"/"+peer, func(t *testing.T) {
 			here, err := ParseConfig(map[string]string{
-				SettingVolumeGroup: testVG, SettingNodeName: local, SettingNodeAddress: "10.10.0.1",
-				SettingPeerNode: peer, SettingPeerAddress: "10.10.0.2",
+				SettingVolumeGroup: testVG, SettingNodeName: local, SettingNodeAddress: "192.0.2.1",
+				SettingPeerNode: peer, SettingPeerAddress: "192.0.2.2",
 			})
 			if err != nil {
 				t.Fatalf("ParseConfig on %q: %v", local, err)
 			}
 			// The same deployment, parsed on the other host: the names swap.
 			there, err := ParseConfig(map[string]string{
-				SettingVolumeGroup: testVG, SettingNodeName: peer, SettingNodeAddress: "10.10.0.2",
-				SettingPeerNode: local, SettingPeerAddress: "10.10.0.1",
+				SettingVolumeGroup: testVG, SettingNodeName: peer, SettingNodeAddress: "192.0.2.2",
+				SettingPeerNode: local, SettingPeerAddress: "192.0.2.1",
 			})
 			if err != nil {
 				t.Fatalf("ParseConfig on %q: %v", peer, err)
@@ -257,8 +326,8 @@ func TestNodeIDsAgreeAcrossThePair(t *testing.T) {
 // whose ids were assigned before this provider existed.
 func TestExplicitNodeIDsAreKept(t *testing.T) {
 	cfg, err := ParseConfig(map[string]string{
-		SettingVolumeGroup: testVG, SettingNodeName: testNode, SettingNodeAddress: "10.10.0.1",
-		SettingPeerNode: testPeer, SettingPeerAddress: "10.10.0.2",
+		SettingVolumeGroup: testVG, SettingNodeName: testNode, SettingNodeAddress: "192.0.2.1",
+		SettingPeerNode: testPeer, SettingPeerAddress: "192.0.2.2",
 		SettingNodeID: "7", SettingPeerNodeID: "3",
 	})
 	if err != nil {
@@ -266,6 +335,34 @@ func TestExplicitNodeIDsAreKept(t *testing.T) {
 	}
 	if cfg.NodeID != 7 || cfg.PeerNodeID != 3 {
 		t.Errorf("node ids = %d/%d, want 7/3", cfg.NodeID, cfg.PeerNodeID)
+	}
+}
+
+// TestEmptyNodeIDsAreDerived checks that two empty node ids count as not given,
+// on either side of the pair.
+func TestEmptyNodeIDsAreDerived(t *testing.T) {
+	tests := []struct {
+		local, peer          string
+		wantNode, wantPeerID int
+	}{
+		{"node-a", "node-b", 0, 1},
+		{"node-b", "node-a", 1, 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.local+"/"+tc.peer, func(t *testing.T) {
+			cfg, err := ParseConfig(map[string]string{
+				SettingVolumeGroup: testVG, SettingNodeName: tc.local, SettingNodeAddress: "192.0.2.1",
+				SettingPeerNode: tc.peer, SettingPeerAddress: "192.0.2.2",
+				SettingNodeID: "", SettingPeerNodeID: "",
+			})
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			if cfg.NodeID != tc.wantNode || cfg.PeerNodeID != tc.wantPeerID {
+				t.Errorf("node ids = %d/%d, want %d/%d", cfg.NodeID, cfg.PeerNodeID, tc.wantNode, tc.wantPeerID)
+			}
+		})
 	}
 }
 

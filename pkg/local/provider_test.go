@@ -17,14 +17,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
 
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
@@ -1583,6 +1586,108 @@ func TestResizeGrowsMountedXFS(t *testing.T) {
 	assertLine(t, runner, "xfs_growfs /mnt/data")
 }
 
+// plainMountTable hides the optional propagation half of the fake's mount table.
+type plainMountTable struct{ MountTable }
+
+// TestResizeCountsAnXFSGrowOnlyOnTheSameMount: xfs_growfs opens the path by
+// itself, so a mount that landed there meanwhile may be what it grew.
+func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
+	const device, target = "/dev/vg0/data", "/mnt/data"
+	unreadable := errors.New("the mount table went away")
+	covered := func(r *fakeRunner) { r.overMount(target, "/dev/other") }
+
+	for name, tc := range map[string]struct {
+		during func(r *fakeRunner)
+		plain  bool  // the mount table cannot report an ID, so the tool does not run
+		cause  error // what the error wraps; nil when the grow counts
+	}{
+		"nothing changes":              {during: func(*fakeRunner) {}},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true, cause: mountguard.ErrNoMountID},
+		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountguard.ErrNoMountID},
+		"another mount of the volume": {
+			during: func(r *fakeRunner) { r.restack(device, target) }, cause: mountguard.ErrMountReplaced,
+		},
+		"the table cannot be read": {
+			during: func(r *fakeRunner) { r.failMountTable(unreadable) }, cause: unreadable,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{device: "xfs"}).
+				withMounts(map[string][]string{device: {target}})
+			runner.on("xfs_growfs", func([]string, []byte) ([]byte, error) {
+				tc.during(runner)
+				return nil, nil
+			})
+			p := newTestProvider(t, runner, func(o *Options) {
+				if tc.plain {
+					o.MountTable = plainMountTable{runner}
+				}
+			})
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			want := "may have reached another filesystem"
+			if tc.plain {
+				want = "could not be identified"
+				runner.mustNotRun(t, "xfs_growfs")
+			} else {
+				assertLine(t, runner, "xfs_growfs "+target)
+			}
+			if tc.cause == nil {
+				if err != nil {
+					t.Fatalf("Resize = %v, want the grow to count", err)
+				}
+				return
+			}
+			var refused *VolumeError
+			if !errors.As(err, &refused) || refused.Op != opGrowFS {
+				t.Fatalf("Resize = %v, want a *VolumeError of the grow", err)
+			}
+			if !errors.Is(err, tc.cause) {
+				t.Errorf("Resize = %v, want it to wrap %v", err, tc.cause)
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Resize = %v, want it to say %q", err, want)
+			}
+		})
+	}
+}
+
+// TestResizeGrowsAMountedExt4WithoutAMountID: resize2fs takes the device, so a table without IDs is enough.
+func TestResizeGrowsAMountedExt4WithoutAMountID(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": "ext4"}).
+		withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
+	p := newTestProvider(t, runner, func(o *Options) { o.MountTable = plainMountTable{runner} })
+
+	if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	assertLine(t, runner, "resize2fs /dev/vg0/data")
+}
+
+// TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
+// is nothing to compare with after it, so the tool does not run.
+func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+		withBlkid(map[string]string{"/dev/vg0/data": "xfs"}).
+		withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
+	p := newTestProvider(t, runner)
+	unreadable := errors.New("the mount table went away")
+	p.mountTable = &onceUnreadableTable{fakeRunner: runner, err: unreadable}
+
+	err := p.Resize(context.Background(), "data", 2*gib)
+	var refused *VolumeError
+	if !errors.As(err, &refused) || !errors.Is(err, unreadable) {
+		t.Fatalf("Resize = %v, want a *VolumeError wrapping the failed read", err)
+	}
+	runner.mustNotRun(t, "xfs_growfs")
+}
+
 // TestResizeLeavesUnmountedXFSAlone records the documented limitation: XFS has
 // no offline grow, so the block device is extended and the filesystem waits for
 // a mount.
@@ -1608,6 +1713,86 @@ func TestResizeLeavesRawVolumesAlone(t *testing.T) {
 	}
 	runner.mustNotRun(t, "resize2fs")
 	runner.mustNotRun(t, "xfs_growfs")
+}
+
+// TestResizeReportsAMissingDevice: blkid says the same of a device that is not there as of a raw one, and only
+// the raw one is done when no tool ran.
+func TestResizeReportsAMissingDevice(t *testing.T) {
+	for name, active := range map[string]bool{"attached": true, "detached": false} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: active}).
+				failMountTable(&mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrNotExist})
+			p := newTestProvider(t, runner)
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != "/dev/vg0/data" || !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Resize without a device node = %v, want an LVMError for /dev/vg0/data with fs.ErrNotExist", err)
+			}
+
+			// The same call with the device back.
+			runner.failMountTable(nil)
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Errorf("Resize of a raw volume = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// unusableDevices are the answers of a mount table that say the volume's path is there and is no device to use.
+var unusableDevices = map[string]error{
+	"not a block device": &mountinfo.DeviceError{Path: "/dev/vg0/data", Err: mountinfo.ErrNotBlockDevice},
+	"not permitted":      &mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrPermission},
+	"not permitted, from a table outside this module": &fs.PathError{
+		Op: "stat", Path: "/dev/vg0/data", Err: os.ErrPermission,
+	},
+}
+
+// TestResizeReportsAnUnusableDevice: blkid is as silent about a regular file at the path as about a raw volume.
+func TestResizeReportsAnUnusableDevice(t *testing.T) {
+	for name, cause := range unusableDevices {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				failMountTable(cause)
+			p := newTestProvider(t, runner)
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			var failed *LVMError
+			if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != "/dev/vg0/data" || !errors.Is(err, cause) {
+				t.Errorf("Resize = %v, want an LVMError for /dev/vg0/data with %v", err, cause)
+			}
+		})
+	}
+}
+
+// TestResizeOfARawVolumeNeedsNoMountTable: a table that cannot be read does not show that the device is there, and the
+// path itself and the listing of its signatures do.
+func TestResizeOfARawVolumeNeedsNoMountTable(t *testing.T) {
+	for name, tableErr := range map[string]error{
+		"missing":      &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist},
+		"not readable": &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: &fs.PathError{Op: "open", Path: mountinfo.ProcPath, Err: os.ErrPermission}},
+		"malformed":    &mountinfo.ParseError{Line: 12, Text: "1 2 8:1 /", Err: mountinfo.ErrTooFewFields},
+		"no lookup":    errNoLookup,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{
+					Name: "data", SizeBytes: gib, Active: true,
+					Tags: []string{encryptedTagFor(luksHeaderBytes)},
+				}).
+				failMountTable(tableErr)
+			p := newTestProvider(t, runner)
+
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			assertLine(t, runner, "wipefs --no-act --noheadings /dev/vg0/data")
+			assertLine(t, runner, "lvextend --size 2147483648b vg0/data")
+			assertLine(t, runner, "lvchange --deltag blockstore.luks-header=16777216 vg0/data")
+		})
+	}
 }
 
 // --- Snapshots -------------------------------------------------------------
@@ -2404,6 +2589,28 @@ func TestNewRequiresKeyProviderWhenEncrypted(t *testing.T) {
 	}
 }
 
+// TestNewReportsAnInvalidPropagationPolicyBeforeTheTable: a value that is no
+// policy is reported as that, also over a table that cannot report propagation.
+func TestNewReportsAnInvalidPropagationPolicyBeforeTheTable(t *testing.T) {
+	_, err := New(Options{
+		VolumeGroup:      "vg0",
+		Preflight:        PreflightOff,
+		LockDir:          t.TempDir(),
+		Runner:           newFakeRunner(),
+		MountPropagation: MountPropagationPolicy(2),
+		MountTable:       tableWithoutPropagation{},
+	})
+	if !errors.Is(err, common.ErrInvalidArgument) {
+		t.Fatalf("New = %v, want common.ErrInvalidArgument", err)
+	}
+	if !strings.Contains(err.Error(), "not one of") {
+		t.Errorf("the refusal does not say the value is invalid: %v", err)
+	}
+	if strings.Contains(err.Error(), "MountPropagationReader") {
+		t.Errorf("the refusal blames the table for an invalid value: %v", err)
+	}
+}
+
 func TestNewRejectsOutOfRangeCoWPercent(t *testing.T) {
 	for _, pct := range []int{-1, 101, 1000} {
 		_, err := New(Options{VolumeGroup: "vg0", SnapshotCoWPercent: pct, Runner: newFakeRunner()})
@@ -2441,6 +2648,58 @@ func TestListLVsSurfacesAnLvsFailure(t *testing.T) {
 	}
 	if errors.Is(err, common.ErrNotFound) {
 		t.Fatalf("a missing volume group was reported as a missing volume: %v", err)
+	}
+}
+
+// TestFailedLookupReleasesTheLock requires each locked operation that stops at
+// the volume lookup to leave the volume unlocked for the next caller.
+func TestFailedLookupReleasesTheLock(t *testing.T) {
+	ctx := context.Background()
+	operations := map[string]func(p *Provider) error{
+		"Attach": func(p *Provider) error {
+			_, err := p.Attach(ctx, "data", "")
+			return err
+		},
+		"Detach":  func(p *Provider) error { return p.Detach(ctx, "data", "") },
+		"Mount":   func(p *Provider) error { return p.Mount(ctx, "data", "/mnt/data", common.MountOptions{}) },
+		"Unmount": func(p *Provider) error { return p.Unmount(ctx, "data", "/mnt/data") },
+		"Resize":  func(p *Provider) error { return p.Resize(ctx, "data", gib) },
+		"Snapshot": func(p *Provider) error {
+			_, err := p.Snapshot(ctx, "data", "nightly")
+			return err
+		},
+		"Delete": func(p *Provider) error { return p.Delete(ctx, "data") },
+	}
+	for name, operation := range operations {
+		for _, listingFails := range []bool{false, true} {
+			scenario := "/missing volume"
+			if listingFails {
+				scenario = "/failed listing"
+			}
+			t.Run(name+scenario, func(t *testing.T) {
+				runner := newFakeRunner()
+				if listingFails {
+					runner.fail("lvs", 5, "Volume group \"vg0\" not found")
+				}
+				p := newTestProvider(t, runner)
+
+				err := operation(p)
+				if err == nil {
+					t.Fatal("the operation succeeded without a volume")
+				}
+				if got := errors.Is(err, common.ErrNotFound); got == listingFails {
+					t.Errorf("error = %v, ErrNotFound = %t, want %t", err, got, !listingFails)
+				}
+
+				lockCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+				release, err := p.lockVolumes(lockCtx, "data")
+				if err != nil {
+					t.Fatalf("the volume is still locked: %v", err)
+				}
+				release()
+			})
+		}
 	}
 }
 
@@ -2549,11 +2808,11 @@ func TestResizeRefusesUnrepresentableEncryptedSizes(t *testing.T) {
 	}
 }
 
-// TestResizeGrowsAPreRulingEncryptedVolume: a volume sized at the bare request grows a header's worth rather than reading as a shrink.
-func TestResizeGrowsAPreRulingEncryptedVolume(t *testing.T) {
+// TestResizeGrowsAnEncryptedVolumeSizedWithoutHeader: a volume sized at the bare request grows a header's worth rather than reading as a shrink.
+func TestResizeGrowsAnEncryptedVolumeSizedWithoutHeader(t *testing.T) {
 	runner := newFakeRunner().
-		// Exactly a gibibyte of backing: what the old rule created for a
-		// gibibyte request, leaving only gib-16MiB usable.
+		// Exactly a gibibyte of backing: a gibibyte request sized without
+		// the header, leaving only gib-16MiB usable.
 		withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
 		withBlkid(map[string]string{
 			"/dev/vg0/data":           fsTypeLUKS,
@@ -3467,6 +3726,68 @@ func TestDetachReconcilesBeforeItLeaves(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestTheHeaderTagOutlivesAFailedProbe: a device nobody could look at is no evidence against the tag, which is
+// what a detached container's capacity is read from.
+func TestTheHeaderTagOutlivesAFailedProbe(t *testing.T) {
+	ctx := context.Background()
+	calls := map[string]func(*Provider) error{
+		"Attach": func(p *Provider) error { _, err := p.Attach(ctx, "data", "node-a"); return err },
+		"Detach": func(p *Provider) error { return p.Detach(ctx, "data", "node-a") },
+		"Resize": func(p *Provider) error { return p.Resize(ctx, "data", 2*gib) },
+	}
+	failures := map[string]struct {
+		script func(*fakeRunner)
+		cause  func(error) bool
+	}{
+		"the device could not be opened": {
+			script: func(r *fakeRunner) {
+				r.fail("blkid", blkidNoSignature, "blkid: error: /dev/vg0/data: Permission denied")
+			},
+			cause: func(err error) bool {
+				exit, ok := asExitError(err)
+				return ok && exit.Stderr != ""
+			},
+		},
+		"the device is missing": {
+			script: func(r *fakeRunner) {
+				r.failMountTable(&mountinfo.DeviceError{Path: "/dev/vg0/data", Err: os.ErrNotExist})
+			},
+			cause: func(err error) bool { return errors.Is(err, fs.ErrNotExist) },
+		},
+	}
+	for name, unusable := range unusableDevices {
+		failures[name] = struct {
+			script func(*fakeRunner)
+			cause  func(error) bool
+		}{
+			script: func(r *fakeRunner) { r.failMountTable(unusable) },
+			cause:  func(err error) bool { return errors.Is(err, unusable) },
+		}
+	}
+	for method, call := range calls {
+		for name, failure := range failures {
+			t.Run(method+"/"+name, func(t *testing.T) {
+				runner := newFakeRunner().withLVs(lvFixture{
+					Name: "data", SizeBytes: gib, Active: true,
+					Tags: []string{encryptedTagFor(luksHeaderBytes)},
+				})
+				failure.script(runner)
+
+				err := call(newTestProvider(t, runner, withKey))
+				var failed *LVMError
+				if !errors.As(err, &failed) || failed.Op != opProbe || !failure.cause(err) {
+					t.Errorf("%s = %v, want the LVMError of the probe with its cause", method, err)
+				}
+				for _, line := range runner.lines() {
+					if strings.Contains(line, "--deltag") || strings.HasPrefix(line, "lvextend") {
+						t.Errorf("%s ran %q on a device nobody could look at", method, line)
+					}
+				}
+			})
+		}
+	}
 }
 
 // TestDeleteDoesNotFailOverATagRepair is the deliberate exception. Delete is

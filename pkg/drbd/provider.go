@@ -33,6 +33,7 @@ import (
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // The system tooling this provider execs, beyond the LVM binaries in lvm.go.
@@ -40,6 +41,7 @@ const (
 	binDRBDAdm   = "drbdadm"
 	binDRBDSetup = "drbdsetup"
 	binBlkid     = "blkid"
+	binWipefs    = "wipefs"
 	binResize2fs = "resize2fs"
 	binXFSGrowfs = "xfs_growfs"
 	binE2fsck    = "e2fsck"
@@ -47,7 +49,8 @@ const (
 
 // Exit codes this package interprets rather than treats as failure.
 const (
-	blkidNoSig = 2 // blkid: the device carries no recognized signature.
+	blkidNoSig   = 2 // blkid: no one signature it can name, or no answer; see probeDevice.
+	blkidAmbival = 8 // blkid -p: conflicting signatures, by its manual page; see probeDevice.
 
 	// e2fsck exit 1: errors found and fixed; with 0 the filesystem can be resized, 2 and above cannot.
 	e2fsckCorrected = 1
@@ -81,8 +84,8 @@ const drbdReplicas = 2
 // portable consumer is a contract nobody is holding up.
 var ErrPrimary = errors.New("volume is primary on this node")
 
-// ErrRoleUnknown is returned by a destructive operation that cannot establish
-// what role the local node holds for a resource that is up.
+// ErrRoleUnknown is returned by a destructive operation, and by Resize, that
+// cannot establish what role the local node holds for a resource that is up.
 //
 // It exists because "not Primary" and "not known to be Primary" are different
 // answers, and only the first one makes a teardown safe. drbdsetup reports the
@@ -141,6 +144,10 @@ type Provider struct {
 	mountTable   MountTable
 	blockDevices BlockDevices
 
+	// deviceNumber fails for a path that is no block device. It is a field because the tests use paths that the host
+	// does not have.
+	deviceNumber func(path string) (major, minor uint32, err error)
+
 	// injected records which seams the caller replaced, so runPreflight skips their checks.
 	injected    injectedSeams
 	secrets     SecretProvider
@@ -151,7 +158,8 @@ type Provider struct {
 	// namespace. See luks.go for what this package keeps of its own.
 	crypt *luks.Manager
 
-	mu sync.Mutex
+	// mu is a Locker so that a test can tell when a caller is kept waiting.
+	mu sync.Locker
 }
 
 // Compile-time proof that the provider satisfies the replicated contract, not
@@ -174,6 +182,11 @@ type Mounter = mount.Mounter
 // reason Mounter is: reading /proc/self/mountinfo is not a DRBD concern, and
 // two copies of a parser would be two chances to disagree about the kernel's
 // escaping.
+//
+// A table reports a missing device with an *fs.PathError that wraps fs.ErrNotExist
+// and whose Path is the device path it was given, as os.Stat returns it. Any other
+// error means that the table could not be read. A device without a signature is only
+// formatted when the table reports no error for it, so a table has to report a missing one.
 type MountTable = mountinfo.Table
 
 // BlockDevices is the seam through which the provider copies and zeroes block
@@ -211,6 +224,11 @@ func WithMounter(m Mounter) Option {
 
 // WithMountTable replaces the mount table. Tests use it to describe what is
 // mounted without mounting anything.
+//
+// A table that does not implement MountPropagationReader gives no mount IDs, and
+// a mounted XFS filesystem is then not grown: Resize returns an error. A writable
+// Mount of a volume that owes a grow, ext4 or XFS, returns an error before it
+// mounts anything, and the grow stays owed. A read-only Mount works.
 func WithMountTable(m MountTable) Option {
 	return func(p *Provider) { p.mountTable = m; p.injected.mountTable = true }
 }
@@ -238,34 +256,42 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 		mounter:      mount.System(),
 		mountTable:   mountinfo.System{},
 		blockDevices: blkdev.System{},
+		deviceNumber: mountinfo.DeviceNumber,
 		luks:         luks.Native{},
+		mu:           &sync.Mutex{},
 	}
 	for _, o := range opts {
 		o(p)
 	}
 	if p.runner == nil {
-		return nil, fmt.Errorf("%w: command runner is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "command runner", Reason: "command runner is nil"}
 	}
 	if p.mounter == nil {
-		return nil, fmt.Errorf("%w: mounter is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "mounter", Reason: "mounter is nil"}
 	}
 	if p.mountTable == nil {
-		return nil, fmt.Errorf("%w: mount table is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "mount table", Reason: "mount table is nil"}
 	}
 	if p.blockDevices == nil {
-		return nil, fmt.Errorf("%w: block devices is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "block devices", Reason: "block devices is nil"}
 	}
 	if p.luks == nil {
-		return nil, fmt.Errorf("%w: luks backend is nil", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{Name: "luks backend", Reason: "luks backend is nil"}
 	}
 	// Requiring propagation over a mount table that cannot report it is refused at startup.
 	if !p.mountGuard().Policy.Valid() {
-		return nil, fmt.Errorf("%w: %s is %s, not one of %s",
-			common.ErrInvalidArgument, SettingMountPropagation, cfg.MountPropagation, strings.Join(mountguard.Spellings(), ", "))
+		return nil, &common.ArgumentError{
+			Name: SettingMountPropagation,
+			Reason: fmt.Sprintf("%s is %s, not one of %s",
+				SettingMountPropagation, cfg.MountPropagation, strings.Join(mountguard.Spellings(), ", ")),
+		}
 	}
 	if cfg.MountPropagation == MountPropagationShared && !p.mountGuard().CanReport() {
-		return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
-			common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
+		return nil, &common.ArgumentError{
+			Name: SettingMountPropagation,
+			Reason: fmt.Sprintf("%s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
+				SettingMountPropagation, MountPropagationShared),
+		}
 	}
 	// An injected provider wins over the file setting, for the reason it does
 	// with the replication secret: a caller unsealing from a TPM should not also
@@ -275,14 +301,18 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 	}
 	// Encryption without a key source is refused at construction.
 	if cfg.Encrypted && p.keyProvider == nil {
-		return nil, fmt.Errorf("%w: %s is set but there is no way to obtain the passphrase: set %s or inject a KeyProvider",
-			common.ErrInvalidArgument, SettingEncrypted, SettingLUKSKeyFile)
+		return nil, &common.ArgumentError{
+			Name:   SettingEncrypted,
+			Reason: SettingEncrypted + " is set but there is no way to obtain the passphrase: set " + SettingLUKSKeyFile + " or inject a KeyProvider",
+		}
 	}
 	// And the other way round, because a key that is configured and never used
 	// is a deployment that believes it is encrypting and is not.
 	if !cfg.Encrypted && p.keyProvider != nil {
-		return nil, fmt.Errorf("%w: a LUKS passphrase is configured but %s is not set, so nothing would be encrypted",
-			common.ErrInvalidArgument, SettingEncrypted)
+		return nil, &common.ArgumentError{
+			Name:   SettingEncrypted,
+			Reason: "a LUKS passphrase is configured but " + SettingEncrypted + " is not set, so nothing would be encrypted",
+		}
 	}
 	p.crypt = luks.NewManager(p.luks, p.keyProvider, p.mappingNamespace(), errScope)
 	// An injected provider wins over the file setting, so a caller unsealing
@@ -294,16 +324,19 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 	// brought up with no way to authenticate its peer is a deployment mistake,
 	// and finding out when the first volume is created is finding out late.
 	if p.secrets == nil && !cfg.AllowUnauthenticatedPeers {
-		return nil, fmt.Errorf("%w: no peer authentication is configured: set %s, inject a SecretProvider, or acknowledge the exposure with %s=true",
-			common.ErrInvalidArgument, SettingReplicationSecretFile, SettingAllowUnauthenticatedPeers)
+		return nil, &common.ArgumentError{
+			Name: SettingReplicationSecretFile,
+			Reason: "no peer authentication is configured: set " + SettingReplicationSecretFile +
+				", inject a SecretProvider, or acknowledge the exposure with " + SettingAllowUnauthenticatedPeers + "=true",
+		}
 	}
 
 	// 0750: only root and its group may read the replication topology.
 	if err := os.MkdirAll(cfg.ConfigDir, 0o750); err != nil {
-		return nil, fmt.Errorf("creating %s %q: %w", SettingConfigDir, cfg.ConfigDir, err)
+		return nil, &StateError{Op: opCreateConfigDir, Path: cfg.ConfigDir, Err: err}
 	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating %s %q: %w", SettingStateDir, cfg.StateDir, err)
+		return nil, &StateError{Op: opCreateStateDir, Path: cfg.StateDir, Err: err}
 	}
 
 	// Preflight runs last, after every setting is validated; see requiredCapabilities.
@@ -340,7 +373,7 @@ func (p *Provider) Config() Config {
 func (p *Provider) status(ctx context.Context) ([]resourceStatus, error) {
 	out, err := p.runner.Run(ctx, binDRBDSetup, "status", "--json")
 	if err != nil {
-		return nil, fmt.Errorf("reading drbd status: %w", err)
+		return nil, &VolumeError{Op: opReadStatus, Err: err}
 	}
 	return parseStatus(out)
 }
@@ -382,12 +415,38 @@ func (p *Provider) requirePrimary(ctx context.Context, name string) error {
 		return err
 	}
 	if !up {
-		return fmt.Errorf("volume %q: resource is not up: %w", name, common.ErrNotAttached)
+		return &VolumeError{
+			Op:     opRequirePrimary,
+			Volume: name,
+			Reason: fmt.Sprintf("volume %q: resource is not up", name),
+			Err:    common.ErrNotAttached,
+		}
 	}
 	if role != common.ReplRolePrimary {
-		return fmt.Errorf("volume %q: role is %s: %w", name, role, common.ErrNotPrimary)
+		return &RoleError{Op: opRequirePrimary, Volume: name, Role: string(role), Err: common.ErrNotPrimary}
 	}
 	return nil
+}
+
+// knownRole returns Primary or Secondary. A resource that is down and a role that is neither are errors;
+// consequence says in the first what is not done because of it.
+func (p *Provider) knownRole(ctx context.Context, op, name, consequence string) (common.ReplRole, error) {
+	role, rawRole, up, err := p.localRoleRaw(ctx, name)
+	if err != nil {
+		return common.ReplRoleUnknown, err
+	}
+	if !up {
+		return common.ReplRoleUnknown, &VolumeError{
+			Op:     op,
+			Volume: name,
+			Reason: fmt.Sprintf("volume %q: the resource is not up, so %s", name, consequence),
+			Err:    common.ErrNotAttached,
+		}
+	}
+	if role != common.ReplRolePrimary && role != common.ReplRoleSecondary {
+		return common.ReplRoleUnknown, &RoleError{Op: op, Volume: name, Role: rawRole, Err: ErrRoleUnknown}
+	}
+	return role, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -402,21 +461,21 @@ func (p *Provider) drbdadm(ctx context.Context, args ...string) error {
 // createMetadata initializes DRBD internal metadata; --force only skips drbdmeta's overwrite prompt on the fresh LV.
 func (p *Provider) createMetadata(ctx context.Context, res string) error {
 	if err := p.drbdadm(ctx, "--", "--force", "create-md", res); err != nil {
-		return fmt.Errorf("creating drbd metadata for %q: %w", res, err)
+		return &VolumeError{Op: opCreateMetadata, Volume: res, Err: err}
 	}
 	return nil
 }
 
 func (p *Provider) resourceUp(ctx context.Context, res string) error {
 	if err := p.drbdadm(ctx, "up", res); err != nil {
-		return fmt.Errorf("bringing up drbd resource %q: %w", res, err)
+		return &VolumeError{Op: opBringUp, Volume: res, Err: err}
 	}
 	return nil
 }
 
 func (p *Provider) resourceDown(ctx context.Context, res string) error {
 	if err := p.drbdadm(ctx, "down", res); err != nil {
-		return fmt.Errorf("bringing down drbd resource %q: %w", res, err)
+		return &VolumeError{Op: opBringDown, Volume: res, Err: err}
 	}
 	return nil
 }
@@ -473,35 +532,56 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		return common.Volume{}, err
 	}
 	if spec.SizeBytes <= 0 {
-		return common.Volume{}, fmt.Errorf("%w: size must be positive, got %d", common.ErrInvalidArgument, spec.SizeBytes)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "size",
+			Reason: fmt.Sprintf("size must be positive, got %d", spec.SizeBytes),
+		}
 	}
 	// Refuse sizes whose header and metadata additions would overflow int64.
 	if limit := maxDataBytes(0, p.cfg.Encrypted); spec.SizeBytes > limit {
-		return common.Volume{}, fmt.Errorf("%w: size %d exceeds the largest usable capacity this provider can back, %d (a larger request overflows the backing size once DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added)",
-			common.ErrInvalidArgument, spec.SizeBytes, limit)
+		return common.Volume{}, &common.ArgumentError{
+			Name: "size",
+			Reason: fmt.Sprintf("size %d exceeds the largest usable capacity this provider can back, %d (a larger request overflows the backing size once DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added)",
+				spec.SizeBytes, limit),
+		}
 	}
 	if err := validateFSType(spec.FSType); err != nil {
 		return common.Volume{}, err
 	}
 	// This provider has no storage classes, so a requested class is ErrUnsupported.
 	if spec.StorageClass != "" {
-		return common.Volume{}, fmt.Errorf("%w: the drbd provider has no storage classes; volume group %q backs every volume, and StorageClass %q cannot be honored",
-			common.ErrUnsupported, p.cfg.VG, spec.StorageClass)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("the drbd provider has no storage classes; volume group %q backs every volume, and StorageClass %q cannot be honored",
+				p.cfg.VG, spec.StorageClass),
+			Kind: common.ErrUnsupported,
+		}
 	}
 	// A restore carries the snapshot's filesystem, so FSType must be empty.
 	if spec.SourceSnapshotID != "" && spec.FSType != "" {
-		return common.Volume{}, fmt.Errorf("%w: FSType %q cannot be applied to a restore from %q; the restored volume carries the snapshot's filesystem",
-			common.ErrInvalidArgument, spec.FSType, spec.SourceSnapshotID)
+		return common.Volume{}, &common.ArgumentError{
+			Name: "filesystem type",
+			Reason: fmt.Sprintf("FSType %q cannot be applied to a restore from %q; the restored volume carries the snapshot's filesystem",
+				spec.FSType, spec.SourceSnapshotID),
+		}
 	}
 	// The natural count is two: 0 means two, negative is ErrInvalidArgument, any other count ErrUnsupported.
 	switch {
 	case spec.Replicas < 0:
-		return common.Volume{}, fmt.Errorf("%w: replicas must not be negative, got %d", common.ErrInvalidArgument, spec.Replicas)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "replicas",
+			Reason: fmt.Sprintf("replicas must not be negative, got %d", spec.Replicas),
+		}
 	case spec.Replicas == 0 || spec.Replicas == drbdReplicas:
 		// Unspecified, or exactly what this provider is for.
 	default:
-		return common.Volume{}, fmt.Errorf("%w: the drbd provider replicates across exactly %d nodes, %d requested",
-			common.ErrUnsupported, drbdReplicas, spec.Replicas)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("the drbd provider replicates across exactly %d nodes, %d requested", drbdReplicas, spec.Replicas),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 
 	p.mu.Lock()
@@ -512,10 +592,19 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 	// over the first one's reserved minor and port. Delete clears it.
 	if existing, err := p.readMeta(spec.Name); err == nil {
 		if existing.Incomplete {
-			return common.Volume{}, fmt.Errorf("volume %q was left half-provisioned by an earlier attempt; delete it first: %w",
-				spec.Name, common.ErrAlreadyExists)
+			return common.Volume{}, &VolumeError{
+				Op:     opProvision,
+				Volume: spec.Name,
+				Reason: fmt.Sprintf("volume %q was left half-provisioned by an earlier attempt; delete it first", spec.Name),
+				Err:    common.ErrAlreadyExists,
+			}
 		}
-		return common.Volume{}, fmt.Errorf("volume %q: %w", spec.Name, common.ErrAlreadyExists)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("volume %q", spec.Name),
+			Err:    common.ErrAlreadyExists,
+		}
 	} else if !errors.Is(err, common.ErrNotFound) {
 		return common.Volume{}, err
 	}
@@ -526,7 +615,12 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 	}
 	minor, port, err := p.resolveMinorAndPort(&spec, existing)
 	if err != nil {
-		return common.Volume{}, fmt.Errorf("volume %q: %w", spec.Name, err)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			Volume: spec.Name,
+			Reason: fmt.Sprintf("volume %q", spec.Name),
+			Err:    err,
+		}
 	}
 
 	// Resolve the restore source before anything is created, so a bad snapshot
@@ -575,10 +669,14 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 				retained = append(retained, "resource file "+p.resPath(meta.Name))
 			}
 			retained = append(retained, "state record "+p.metaPath(meta.Name))
-			errs = append(errs, fmt.Errorf(
-				"cleanup did not finish, so these were kept for you to remove by hand rather than orphaned: %s; "+
-					"the state record continues to reserve minor %d and port %d",
-				strings.Join(retained, ", "), meta.Minor, meta.Port))
+			errs = append(errs, &VolumeError{
+				Op:     opRollback,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf(
+					"cleanup did not finish, so these were kept for you to remove by hand rather than orphaned: %s; "+
+						"the state record continues to reserve minor %d and port %d",
+					strings.Join(retained, ", "), meta.Minor, meta.Port),
+			})
 			return errors.Join(errs...)
 		}
 
@@ -683,7 +781,10 @@ const labelPrefix = "drbd."
 func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resourceMeta) (minor, port int, err error) {
 	for k := range spec.Labels {
 		if strings.HasPrefix(k, labelPrefix) && k != LabelMinor && k != LabelPort {
-			return 0, 0, fmt.Errorf("%w: unknown label %q (this provider reads %s and %s)", common.ErrInvalidArgument, k, LabelMinor, LabelPort)
+			return 0, 0, &common.ArgumentError{
+				Name:   k,
+				Reason: fmt.Sprintf("unknown label %q (this provider reads %s and %s)", k, LabelMinor, LabelPort),
+			}
 		}
 	}
 
@@ -692,8 +793,10 @@ func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resou
 
 	switch {
 	case haveMinor != havePort:
-		return 0, 0, fmt.Errorf("%w: %s and %s must be given together: both are written into the resource file and both halves of the pair must agree on them",
-			common.ErrInvalidArgument, LabelMinor, LabelPort)
+		return 0, 0, &common.ArgumentError{
+			Name:   LabelMinor,
+			Reason: LabelMinor + " and " + LabelPort + " must be given together: both are written into the resource file and both halves of the pair must agree on them",
+		}
 
 	case !haveMinor:
 		return allocate(existing, p.cfg.MinorBase, p.cfg.PortBase)
@@ -710,10 +813,16 @@ func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resou
 	for i := range existing {
 		m := &existing[i]
 		if m.Minor == minor {
-			return 0, 0, fmt.Errorf("%w: %s %d is already used by volume %q", common.ErrInvalidArgument, LabelMinor, minor, m.Name)
+			return 0, 0, &common.ArgumentError{
+				Name:   LabelMinor,
+				Reason: fmt.Sprintf("%s %d is already used by volume %q", LabelMinor, minor, m.Name),
+			}
 		}
 		if m.Port == port {
-			return 0, 0, fmt.Errorf("%w: %s %d is already used by volume %q", common.ErrInvalidArgument, LabelPort, port, m.Name)
+			return 0, 0, &common.ArgumentError{
+				Name:   LabelPort,
+				Reason: fmt.Sprintf("%s %d is already used by volume %q", LabelPort, port, m.Name),
+			}
 		}
 	}
 	return minor, port, nil
@@ -722,10 +831,16 @@ func (p *Provider) resolveMinorAndPort(spec *common.VolumeSpec, existing []resou
 func parseLabelInt(label, raw string, min, max int) (int, error) {
 	n, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%w: label %s is not an integer: %q", common.ErrInvalidArgument, label, raw)
+		return 0, &common.ArgumentError{
+			Name:   label,
+			Reason: fmt.Sprintf("label %s is not an integer: %q", label, raw),
+		}
 	}
 	if n < min || n > max {
-		return 0, fmt.Errorf("%w: label %s must be in [%d,%d], got %d", common.ErrInvalidArgument, label, min, max, n)
+		return 0, &common.ArgumentError{
+			Name:   label,
+			Reason: fmt.Sprintf("label %s must be in [%d,%d], got %d", label, min, max, n),
+		}
 	}
 	return n, nil
 }
@@ -740,8 +855,13 @@ func (p *Provider) resolveSnapshot(ctx context.Context, snapID common.SnapshotID
 	owner, metaErr := p.loadMeta(volLV)
 	if metaErr != nil {
 		if errors.Is(metaErr, common.ErrNotFound) {
-			return lvEntry{}, resourceMeta{}, fmt.Errorf("snapshot %q names volume %q, which this provider does not manage: %w",
-				snapID, volLV, common.ErrSnapshotNotFound)
+			return lvEntry{}, resourceMeta{}, &VolumeError{
+				Op:       opResolveSnapshot,
+				Volume:   volLV,
+				Snapshot: string(snapID),
+				Reason:   fmt.Sprintf("snapshot %q names volume %q, which this provider does not manage", snapID, volLV),
+				Err:      common.ErrSnapshotNotFound,
+			}
 		}
 		return lvEntry{}, resourceMeta{}, metaErr
 	}
@@ -752,14 +872,26 @@ func (p *Provider) resolveSnapshot(ctx context.Context, snapID common.SnapshotID
 	}
 	entry, ok := findLV(lvs, snapshotLV(volLV, snapName))
 	if !ok {
-		return lvEntry{}, resourceMeta{}, fmt.Errorf("snapshot %q: %w", snapID, common.ErrSnapshotNotFound)
+		return lvEntry{}, resourceMeta{}, &VolumeError{
+			Op:       opResolveSnapshot,
+			Volume:   volLV,
+			Snapshot: string(snapID),
+			Reason:   fmt.Sprintf("snapshot %q", snapID),
+			Err:      common.ErrSnapshotNotFound,
+		}
 	}
 	// An LV with the right name but a different origin — or none, meaning it is
 	// not a snapshot at all — is not the snapshot the caller means, and acting
 	// on it would read or destroy somebody else's data.
 	if entry.Origin != volLV {
-		return lvEntry{}, resourceMeta{}, fmt.Errorf("snapshot %q: logical volume %q has origin %q, not %q: %w",
-			snapID, entry.Name, entry.Origin, volLV, common.ErrSnapshotNotFound)
+		return lvEntry{}, resourceMeta{}, &VolumeError{
+			Op:       opResolveSnapshot,
+			Volume:   volLV,
+			Snapshot: string(snapID),
+			Reason: fmt.Sprintf("snapshot %q: logical volume %q has origin %q, not %q",
+				snapID, entry.Name, entry.Origin, volLV),
+			Err: common.ErrSnapshotNotFound,
+		}
 	}
 	return entry, owner, nil
 }
@@ -794,20 +926,35 @@ func (p *Provider) restoreSource(ctx context.Context, spec *common.VolumeSpec) (
 	// what the restore has to hold.
 	src := entry.originSizeBytes()
 	if src <= 0 {
-		return nil, fmt.Errorf("snapshot %q: lvs reported no origin_size for %q, so the restore cannot be sized: %w",
-			spec.SourceSnapshotID, entry.Name, common.ErrUnsupported)
+		return nil, &VolumeError{
+			Op:       opRestore,
+			Volume:   spec.Name,
+			Snapshot: string(spec.SourceSnapshotID),
+			Reason: fmt.Sprintf("snapshot %q: lvs reported no origin_size for %q, so the restore cannot be sized",
+				spec.SourceSnapshotID, entry.Name),
+			Err: common.ErrUnsupported,
+		}
 	}
 
 	// Refuse sizes whose backing size would overflow.
 	if limit := maxDataBytes(entry.extentSizeBytes(), p.cfg.Encrypted); spec.SizeBytes > limit {
-		return nil, fmt.Errorf("%w: size %d exceeds the largest usable capacity representable on this volume group, %d (extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
-			common.ErrInvalidArgument, spec.SizeBytes, limit, entry.extentSizeBytes())
+		return nil, &common.ArgumentError{
+			Name: "size",
+			Reason: fmt.Sprintf("size %d exceeds the largest usable capacity representable on this volume group, %d (extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
+				spec.SizeBytes, limit, entry.extentSizeBytes()),
+		}
 	}
 	// Compare against the extent-rounded size lvcreate would give the destination, header included when encrypted.
 	dst := roundUpTo(backingBytes(spec.SizeBytes, p.cfg.Encrypted), entry.extentSizeBytes())
 	if src > dst {
-		return nil, fmt.Errorf("%w: restoring snapshot %q needs a %d-byte backing volume, but %d usable (%d backing) was requested: this provider does not shrink during restore",
-			common.ErrUnsupported, spec.SourceSnapshotID, src, spec.SizeBytes, dst)
+		return nil, &VolumeError{
+			Op:       opRestore,
+			Volume:   spec.Name,
+			Snapshot: string(spec.SourceSnapshotID),
+			Reason: fmt.Sprintf("restoring snapshot %q needs a %d-byte backing volume, but %d usable (%d backing) was requested: this provider does not shrink during restore",
+				spec.SourceSnapshotID, src, spec.SizeBytes, dst),
+			Kind: common.ErrUnsupported,
+		}
 	}
 
 	// A growing restore runs resizeLocked after bring-up; the filesystem grow is deferred to the first Mount.
@@ -822,7 +969,7 @@ func (p *Provider) restoreSource(ctx context.Context, spec *common.VolumeSpec) (
 // copyDevice copies one block device onto another.
 func (p *Provider) copyDevice(ctx context.Context, src, dst string) error {
 	if err := p.blockDevices.Copy(ctx, src, dst); err != nil {
-		return fmt.Errorf("copying %q to %q: %w", src, dst, err)
+		return &DeviceError{Op: opCopy, Device: src, Target: dst, Err: err}
 	}
 	return nil
 }
@@ -902,9 +1049,9 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 	}
 	if role != common.ReplRoleSecondary {
 		if role == common.ReplRolePrimary {
-			return fmt.Errorf("volume %q: demote before detaching: %w", meta.Name, ErrPrimary)
+			return &RoleError{Op: opDetach, Volume: meta.Name, Role: rawRole, Err: ErrPrimary}
 		}
-		return fmt.Errorf("volume %q: drbdsetup reports role %q: %w", meta.Name, rawRole, ErrRoleUnknown)
+		return &RoleError{Op: opDetach, Volume: meta.Name, Role: rawRole, Err: ErrRoleUnknown}
 	}
 
 	// Close any mapping left open before taking the resource down.
@@ -922,11 +1069,12 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 //
 // If the device carries no filesystem signature, the recorded filesystem is
 // created on it first. That is the only circumstance in which this provider
-// runs mkfs: blkid must report the device as carrying nothing at all, and a
-// blkid that fails for any other reason leaves the device untouched. A
-// read-only mount never formats — it is refused instead, since creating a
-// filesystem is the one write a caller asking for read-only most clearly did
-// not ask for.
+// runs mkfs: blkid must name nothing on the device and wipefs must list no
+// signature, because blkid is silent about conflicting ones too. A device with
+// signatures is refused with ErrDeviceHasSignatures, and either tool failing
+// for any other reason leaves the device untouched. A read-only mount never
+// formats — it is refused instead, since creating a filesystem is the one write
+// a caller asking for read-only most clearly did not ask for.
 //
 // The target is PINNED before it is mounted on: internal/mount resolves it to a
 // descriptor with symlink resolution refused and mounts against the descriptor,
@@ -957,7 +1105,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 		fsType = meta.FSType
 	}
 	if fsType == "" {
-		return fmt.Errorf("%w: volume %q was provisioned as a raw device; mounting needs a filesystem type", common.ErrInvalidArgument, meta.Name)
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: fmt.Sprintf("volume %q was provisioned as a raw device; mounting needs a filesystem type", meta.Name),
+		}
 	}
 
 	if primaryErr := p.requirePrimary(ctx, meta.Name); primaryErr != nil {
@@ -971,66 +1122,130 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 
 	// Check the target with mount.Check before the format; Mount pins it again.
 	if targetErr := mount.Check(target); targetErr != nil {
-		return fmt.Errorf("%w: mount target %q: %w", common.ErrInvalidArgument, target, targetErr)
+		// A symlinked target is already reported as an invalid argument.
+		if errors.Is(targetErr, common.ErrInvalidArgument) {
+			return &DeviceError{Op: opCheckTarget, Target: target, Err: targetErr}
+		}
+		return &common.ArgumentError{Name: "mount target", Reason: fmt.Sprintf("mount target %q", target), Err: targetErr}
 	}
 
 	dev := p.fsDevice(&meta)
-	// The returned type is the one on the device.
-	onDisk, err := p.ensureFilesystem(ctx, &meta, fsType, opts.ReadOnly)
+	fsType, onDisk, err := p.ensureFilesystem(ctx, &meta, fsType, target, opts.ReadOnly)
 	if err != nil {
 		return err
 	}
-	fsType = onDisk
+	// ensureFilesystem updates the stored record only; the deferred grow below reads this one.
+	if onDisk != "" {
+		meta.FSType = onDisk
+	}
 
 	flags, data := mount.Arguments(opts.ReadOnly, opts.Flags)
 	if err := p.mounter.Mount(ctx, dev, target, fsType, flags, data); err != nil {
-		return fmt.Errorf("mounting volume %q at %q: %w", meta.Name, target, err)
+		return &DeviceError{Op: opMount, Volume: meta.Name, Device: dev, Target: target, Err: err}
 	}
 
 	// Check propagation now, when it is set; off unless configured (MountPropagationPolicy), and a refusal unwinds the mount.
-	if id, finding := p.verifyMountPropagation(ctx, dev, target); finding != nil {
+	id, finding := p.verifyMountPropagation(ctx, dev, target)
+	if finding != nil {
 		return p.unwindUnverifiedMount(ctx, dev, target, id, finding)
 	}
 
 	// Pay a deferred grow after mounting, where ext4 and XFS both grow online; see FSGrowPending.
-	if meta.FSGrowPending {
-		if err := p.payDeferredGrow(ctx, &meta, target); err != nil {
+	// A read-only mount cannot be grown, so the grow stays owed to the next writable one.
+	// Without an established type there is no telling which tool grows it, so it stays owed too.
+	if meta.FSGrowPending && !opts.ReadOnly && onDisk != "" {
+		if id == mountguard.UnknownID {
+			// A later read can give the ID of another mount, one that never passed the check.
+			if p.mountGuard().Policy == mountguard.Shared {
+				return p.unwindUnverifiedMount(ctx, dev, target, mountguard.UnknownID, &preflight.CapabilityError{
+					Capability: preflight.CapabilityMountPropagation,
+					Cause:      preflight.CauseIndeterminate,
+					Probe:      "identifying the mount of " + dev + " at " + target + " that passed the propagation check, to grow its filesystem and no other mount's",
+					Err:        mountguard.ErrNoMountID,
+				})
+			}
+			// Nothing was checked, so no ID was read yet. Read it before the grow: afterwards another mount may be at the target.
+			if id, finding = p.identifyOwnMount(ctx, &meta, target); finding != nil {
+				return finding
+			}
+		}
+		if err := p.payDeferredGrow(ctx, &meta, target, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// payDeferredGrow grows the just-mounted filesystem and clears the debt; on error it unmounts on its own context and leaves the debt.
-func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, target string) error {
-	grown, err := p.growFilesystem(ctx, meta)
+// identifyOwnMount returns the ID of the mount just made at target. Without one no
+// rollback could tell it from another mount, so the error leaves it in place.
+// Only for a mount whose propagation is not checked: a check that ran read the mount
+// it passed, and an ID read after it can be another mount's.
+func (p *Provider) identifyOwnMount(ctx context.Context, meta *resourceMeta, target string) (uint32, error) {
+	// On a context of its own, so the mount of a caller who gave up can still be removed.
+	lookupCtx, cancel := mountguard.UnwindContext(ctx)
+	defer cancel()
+
+	id, err := p.mountGuard().MountID(lookupCtx, p.fsDevice(meta), target)
+	if err != nil {
+		return mountguard.UnknownID, &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because its mount at %q could not be identified", meta.Name, target),
+			Err:    errors.Join(markTakenOver(err), mountguard.ErrMountUnidentified),
+		}
+	}
+	return id, nil
+}
+
+// markTakenOver adds ErrTargetTakenOver to a mount table's finding that the volume is not what is visible at the target.
+func markTakenOver(err error) error {
+	if errors.Is(err, mountinfo.ErrNotVisibleThere) || errors.Is(err, mountinfo.ErrNotMounted) {
+		return errors.Join(mountguard.ErrTargetTakenOver, err)
+	}
+	return err
+}
+
+// payDeferredGrow grows the just-mounted filesystem and clears the debt; on error it leaves the debt and unmounts only the mount with the given ID.
+func (p *Provider) payDeferredGrow(ctx context.Context, meta *resourceMeta, target string, id uint32) error {
+	grown, err := p.growFilesystemAt(ctx, meta, target, id)
 	if err == nil && grown {
 		meta.FSGrowPending = false
 		err = p.writeMeta(meta)
 	}
 	if err == nil && !grown {
 		// Mounted ext4 and xfs always grow; anything else is an error.
-		err = fmt.Errorf("volume %q: the grow it owes could not be performed even mounted at %q", meta.Name, target)
+		err = &VolumeError{
+			Op:     opPayGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: the grow it owes could not be performed even mounted at %q", meta.Name, target),
+		}
 	}
 	if err == nil {
 		return nil
 	}
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	if unmountErr := p.mounter.Unmount(cleanupCtx, target); unmountErr != nil {
-		return errors.Join(err, fmt.Errorf("unmounting %q after the grow it owed failed: %w", target, unmountErr))
+	// Unwind gets no finding, so that what it returns is the failure of the rollback alone.
+	if unwindErr := p.mountGuard().Unwind(ctx, p.fsDevice(meta), target, id, nil, p.mounter.Unmount); unwindErr != nil {
+		return errors.Join(err, &DeviceError{Op: opUnwindGrow, Target: target, Err: markTakenOver(unwindErr)})
 	}
 	return err
 }
 
-// probeDevice reports the filesystem type blkid finds and whether the device carries no signature at all; only blkid's nothing-found exit counts as empty.
-func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, empty bool, err error) {
+// probeDevice reports the filesystem type blkid finds and whether blkid was silent about the device. blkid exits
+// blkidNoSig for a device it could not open as well, and says so only on standard error, so that is an error here.
+// Silence does not show an empty device: a missing one and one with conflicting signatures give it too. Only
+// confirmEmpty tells them apart. Where blkid names the conflict itself, with blkidAmbival, the error matches
+// ErrDeviceHasSignatures.
+func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, silent bool, err error) {
 	out, err := p.runner.Run(ctx, binBlkid, "-p", "-o", "export", dev)
 	if err != nil {
-		if code, ok := exitCode(err); ok && code == blkidNoSig {
+		var exit *CommandError
+		if errors.As(err, &exit) && exit.ExitCode == blkidNoSig && exit.Stderr == "" {
 			return "", true, nil
 		}
-		return "", false, fmt.Errorf("probing %q: %w", dev, err)
+		if exit != nil && exit.ExitCode == blkidAmbival {
+			err = errors.Join(ErrDeviceHasSignatures, err)
+		}
+		return "", false, &DeviceError{Op: opProbe, Device: dev, Err: err}
 	}
 	// export format is KEY=VALUE per line; PTTYPE alone means a partition table, not empty.
 	for _, line := range strings.Split(string(out), "\n") {
@@ -1041,41 +1256,130 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 	return "", false, nil
 }
 
-// ensureFilesystem probes, formats an empty device and records the type in one critical section, and returns the type actually on the device.
-func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsType string, readOnly bool) (string, error) {
+// confirmEmpty repeats a probe that found nothing, with the mount table asked for the device before and after it,
+// because blkid is as silent about a device that is not there. The caller acts on what the repeat found. A table
+// that cannot identify the device is an error, so nothing is formatted or passed over on silence alone. So is a
+// mount in either answer, with ErrDeviceMounted: the device carries a filesystem that blkid does not know. And so
+// is a signature that wipefs lists, with ErrDeviceHasSignatures: blkid is silent about several that conflict.
+// Last, the path has to lead to the same device number after the checks as before them, or it is ErrDeviceChanged.
+// The command that formats opens the path once more, so a device that is replaced after this check is not noticed.
+func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string, empty bool, err error) {
+	// A failure waits until the checks have had their say: a missing device is theirs to report.
+	major, minor, numberErr := p.deviceNumber(dev)
+	before, err := p.isMounted(ctx, dev)
+	if err != nil {
+		return "", false, err
+	}
+	found, silent, err := p.probeDevice(ctx, dev)
+	if err != nil || !silent {
+		return found, false, err
+	}
+	// A device known to be mounted is refused as such, whatever wipefs makes of it.
+	signed := false
+	if !before {
+		if signed, err = p.hasSignatures(ctx, dev); err != nil {
+			return "", false, err
+		}
+	}
+	after, err := p.isMounted(ctx, dev)
+	if err != nil {
+		return "", false, err
+	}
+	if before || after {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceMounted}
+	}
+	if signed {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceHasSignatures}
+	}
+	if numberErr != nil {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: numberErr}
+	}
+	majorNow, minorNow, err := p.deviceNumber(dev)
+	if err != nil {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: err}
+	}
+	if majorNow != major || minorNow != minor {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceChanged}
+	}
+	return "", true, nil
+}
+
+// hasSignatures reports whether wipefs lists any signature on the device. It lists each one it finds, where blkid
+// has to settle on one. Without --no-act the same program erases them.
+func (p *Provider) hasSignatures(ctx context.Context, dev string) (bool, error) {
+	out, err := p.runner.Run(ctx, binWipefs, "--no-act", "--noheadings", dev)
+	if err != nil {
+		return false, &DeviceError{Op: opListSignatures, Device: dev, Err: err}
+	}
+	return len(out) > 0, nil
+}
+
+// requireGrowIdentifiable refuses a writable mount at target whose owed grow would be done, when the mount table has
+// no mount IDs: it can never identify the mount to grow. Only for a filesystem this package grows.
+func (p *Provider) requireGrowIdentifiable(meta *resourceMeta, target string, readOnly bool) error {
+	if !meta.FSGrowPending || readOnly || p.mountGuard().CanReport() {
+		return nil
+	}
+	return &VolumeError{
+		Op:     opGrow,
+		Volume: meta.Name,
+		Reason: fmt.Sprintf("volume %q owes a filesystem grow, for which its mount could not be identified: nothing was mounted at %q, and a read-only mount still works", meta.Name, target),
+		Err:    mountguard.ErrNoMountID,
+	}
+}
+
+// ensureFilesystem probes, formats an empty device and records the type in one critical section.
+// A read-only mount formats nothing: a device confirmed empty is an ArgumentError, any other finding is as for a writable one.
+// It returns the type to mount with, and the supported type found or just made; the second is empty
+// when the device carries something else, and the first is then only what the caller asked for.
+// A grow that could not be done at target is refused once the type is known, and before anything is written.
+func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsType, target string, readOnly bool) (mountType, onDisk string, err error) {
 	// The caller holds p.mu.
 	dev := p.fsDevice(meta)
 	found, empty, err := p.probeDevice(ctx, dev)
+	// Also for a read-only mount: it would be told that the device carries no filesystem, and to mount it read-write.
+	if err == nil && empty {
+		found, empty, err = p.confirmEmpty(ctx, dev)
+	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !empty {
 		// Reconcile the record with a supported filesystem already on the device, e.g. from an attempt that failed before recording.
 		if _, supported := supportedFilesystems[found]; supported {
+			if growErr := p.requireGrowIdentifiable(meta, target, readOnly); growErr != nil {
+				return "", "", growErr
+			}
 			// What is on the device wins over what the caller asked for and
 			// over what the record said, because it is the only one of the
 			// three that is a fact.
-			return found, p.reconcileFSType(meta.Name, found)
+			return found, found, p.reconcileFSType(meta.Name, found)
 		}
 		// Something this provider does not manage. The record is left alone —
 		// it drives mkfs and grow decisions that only make sense for the two
 		// filesystems supported — and so is the caller's type.
-		return fsType, nil
+		return fsType, "", nil
 	}
 
 	// A read-only mount does not get to write, and creating a filesystem is the
 	// largest write there is. Refusing says so plainly; going ahead would
-	// format a volume for a caller who asked not to change it.
+	// format a volume for a caller who asked not to change it. The advice is
+	// safe to give, because the device is confirmed empty here.
 	if readOnly {
-		return "", fmt.Errorf("%w: volume %q carries no filesystem and a read-only mount cannot create one: mount it read-write once first",
-			common.ErrInvalidArgument, meta.Name)
+		return "", "", &common.ArgumentError{
+			Name:   "read-only mount",
+			Reason: fmt.Sprintf("volume %q carries no filesystem and a read-only mount cannot create one: mount it read-write once first", meta.Name),
+		}
+	}
+	if growErr := p.requireGrowIdentifiable(meta, target, readOnly); growErr != nil {
+		return "", "", growErr
 	}
 	if mkfsErr := p.mkfs(ctx, fsType, dev); mkfsErr != nil {
-		return "", mkfsErr
+		return "", "", mkfsErr
 	}
 
 	// MountOptions.FSType may override the recorded type.
-	return fsType, p.reconcileFSType(meta.Name, fsType)
+	return fsType, fsType, p.reconcileFSType(meta.Name, fsType)
 }
 
 // reconcileFSType re-reads the record and stores the filesystem now on the volume; callers hold the provider lock.
@@ -1095,7 +1399,7 @@ func (p *Provider) reconcileFSType(name, fsType string) error {
 // allowlist, which is what makes concatenating it into a binary name safe.
 func (p *Provider) mkfs(ctx context.Context, fsType, dev string) error {
 	if _, err := p.runner.Run(ctx, "mkfs."+fsType, "-q", dev); err != nil {
-		return fmt.Errorf("creating %s filesystem on %q: %w", fsType, dev, err)
+		return &DeviceError{Op: opMakeFilesystem(fsType), Device: dev, Err: err}
 	}
 	return nil
 }
@@ -1134,7 +1438,7 @@ func (p *Provider) Unmount(ctx context.Context, volID, target string) error {
 	}
 
 	if err := p.mounter.Unmount(ctx, target); err != nil {
-		return fmt.Errorf("unmounting %q: %w", target, err)
+		return &DeviceError{Op: opUnmount, Target: target, Err: err}
 	}
 	return nil
 }
@@ -1145,31 +1449,53 @@ func (p *Provider) mountedAt(ctx context.Context, dev, target string) (bool, err
 	targets, err := p.mountTable.VisibleMountPointsFor(ctx, dev)
 	if err != nil {
 		// Only a missing device converges; an unreadable mount table is an error.
-		var deviceErr *mountinfo.DeviceError
-		if errors.As(err, &deviceErr) && errors.Is(err, os.ErrNotExist) {
+		if mountinfo.IsMissingDevice(err, dev) {
 			return false, nil
 		}
-		return false, fmt.Errorf("looking up mounts of %q: %w", dev, err)
+		return false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
 	}
 	return slices.Contains(targets, target), nil
 }
 
-// mountTarget returns the first path the device is mounted at, if any.
-func (p *Provider) mountTarget(ctx context.Context, dev string) (string, bool, error) {
-	targets, err := p.mountTable.MountPointsFor(ctx, dev)
-	if err != nil {
-		return "", false, fmt.Errorf("looking up mounts of %q: %w", dev, err)
-	}
-	if len(targets) == 0 {
-		return "", false, nil
-	}
-	return targets[0], true, nil
-}
-
 // isMounted reports whether the device is mounted anywhere.
 func (p *Provider) isMounted(ctx context.Context, dev string) (bool, error) {
-	_, mounted, err := p.mountTarget(ctx, dev)
-	return mounted, err
+	targets, err := p.mountTable.MountPointsFor(ctx, dev)
+	if err != nil {
+		return false, &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
+	}
+	return len(targets) > 0, nil
+}
+
+// growPath returns a path to grow dev's filesystem at, or "" when dev is not mounted; a non-empty at allows only that path.
+// The path must show dev: xfs_growfs on a covered path grows the filesystem on top of it.
+func (p *Provider) growPath(ctx context.Context, meta *resourceMeta, dev, at string) (string, error) {
+	visible, err := p.mountTable.VisibleMountPointsFor(ctx, dev)
+	if err != nil {
+		return "", &DeviceError{Op: opLookupMounts, Device: dev, Err: err}
+	}
+	if at != "" {
+		if slices.Contains(visible, at) {
+			return at, nil
+		}
+		return "", &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because the volume is not what is visible at %q", meta.Name, at),
+		}
+	}
+	if len(visible) > 0 {
+		return visible[0], nil
+	}
+
+	mounted, err := p.isMounted(ctx, dev)
+	if err != nil || !mounted {
+		return "", err
+	}
+	return "", &VolumeError{
+		Op:     opGrow,
+		Volume: meta.Name,
+		Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because another mount covers every path it is mounted at", meta.Name),
+	}
 }
 
 // Resize grows the volume.
@@ -1180,14 +1506,19 @@ func (p *Provider) isMounted(ctx context.Context, dev string) (bool, error) {
 // made on both nodes, and DRBD holds the device at the smaller of the two sizes
 // until it has been.
 //
-// The filesystem is grown too. ext4 grows mounted or not — unmounted it is
-// checked first, which is what resize2fs demands — and XFS only while mounted,
-// having no offline form. Where the filesystem cannot be grown as things stand
-// (an unmounted XFS volume, or any filesystem on a Secondary, whose device DRBD
-// will not open) the device still grows and the call still succeeds, the record
-// notes the grow it owes (FSGrowPending), and the next Mount from a Primary
-// pays it online; repeating the same request from the Primary finishes the job
-// as well. See growFilesystem.
+// The filesystem is grown too. The type found on the device picks the tool, and
+// the record follows it. ext4 grows mounted or not — unmounted it is checked
+// first, which is what resize2fs demands — and XFS only while mounted, having no
+// offline form. Where the filesystem cannot be grown as things stand (an
+// unmounted XFS volume, or any filesystem on a Secondary, whose device DRBD will
+// not open) the device still grows and the call still succeeds, the record notes
+// the grow it owes (FSGrowPending), and the next Mount from a Primary pays it
+// online; repeating the same request from the Primary finishes the job as well.
+// The grow is owed in the same way when the device carries neither ext4 nor XFS,
+// until it does. See growFilesystem. An ext4 or XFS volume that is mounted, but
+// covered by another mount at every path, is refused after the device half: a
+// grow at such a path would reach the filesystem on top. The repeat converges
+// once a path is clear.
 //
 // AN ENCRYPTED VOLUME follows the same rule with one more state in it. Its
 // filesystem lives on a dm-crypt mapping that Promote sized when it opened the
@@ -1221,7 +1552,10 @@ func (p *Provider) isMounted(ctx context.Context, dev string) (bool, error) {
 // The resource must be up. Extending the backing device of a resource that is
 // down leaves DRBD's internal metadata stranded away from the end of the device
 // with no drbdadm resize available to follow it, so this refuses with
-// ErrNotAttached before anything is extended.
+// ErrNotAttached before anything is extended. A role that is neither Primary nor
+// Secondary is refused there too, with ErrRoleUnknown: only a Secondary defers
+// the filesystem's grow. Both are errors as well when they show only after the
+// device grew; the record then stays as it was, and the repeat converges.
 //
 // Shrinking is refused. DRBD can shrink online, but the filesystem above it has
 // to be shrunk first and this provider has no way to know whether that has
@@ -1241,19 +1575,25 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newSize int64) error {
 	meta := *metaPtr
 	if newSize <= 0 {
-		return fmt.Errorf("%w: size must be positive, got %d", common.ErrInvalidArgument, newSize)
+		return &common.ArgumentError{
+			Name:   "newSize",
+			Reason: fmt.Sprintf("size must be positive, got %d", newSize),
+		}
 	}
 	if newSize < meta.SizeBytes {
-		return fmt.Errorf("%w: volume %q is %d bytes and this provider does not shrink", common.ErrUnsupported, meta.Name, meta.SizeBytes)
+		return &VolumeError{
+			Op:     opResize,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q is %d bytes and this provider does not shrink", meta.Name, meta.SizeBytes),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 	// An equal size is not a no-op: every step is idempotent and the repeat finishes a partial resize.
 
 	// The resource must be up, or extending the LV strands DRBD's metadata; ErrNotAttached otherwise.
-	if _, up, roleErr := p.localRole(ctx, meta.Name); roleErr != nil {
+	// So must its role be known: an unknown one can be a Primary, whose grow is not to be deferred.
+	if _, roleErr := p.knownRole(ctx, opResize, meta.Name, "its backing device cannot be extended safely"); roleErr != nil {
 		return roleErr
-	} else if !up {
-		return fmt.Errorf("volume %q: the resource is not up, so its backing device cannot be extended safely: %w",
-			meta.Name, common.ErrNotAttached)
 	}
 
 	// Recompute the backing target and skip steps already done, so a retried resize converges.
@@ -1263,12 +1603,19 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	}
 	entry, ok := findLV(lvs, meta.LV)
 	if !ok {
-		return fmt.Errorf("volume %q: backing logical volume %q is missing", meta.Name, p.lvRef(meta.LV))
+		return &VolumeError{
+			Op:     opResize,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: backing logical volume %q is missing", meta.Name, p.lvRef(meta.LV)),
+		}
 	}
 	// Refuse sizes whose extent-rounded backing would overflow int64.
 	if limit := maxDataBytes(entry.extentSizeBytes(), p.cfg.Encrypted); newSize > limit {
-		return fmt.Errorf("%w: newSize %d exceeds the largest usable capacity representable on this volume, %d (this volume group's extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
-			common.ErrInvalidArgument, newSize, limit, entry.extentSizeBytes())
+		return &common.ArgumentError{
+			Name: "newSize",
+			Reason: fmt.Sprintf("newSize %d exceeds the largest usable capacity representable on this volume, %d (this volume group's extents are %d bytes and DRBD's internal metadata, and the LUKS2 header on an encrypted provider, is added on top)",
+				newSize, limit, entry.extentSizeBytes()),
+		}
 	}
 	if target := roundUpTo(backingBytes(newSize, p.cfg.Encrypted), entry.extentSizeBytes()); entry.sizeBytes() < target {
 		if err := p.lvExtend(ctx, meta.LV, backingBytes(newSize, p.cfg.Encrypted)); err != nil {
@@ -1278,7 +1625,7 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	// drbdadm resize is idempotent: it takes the backing device's size as it
 	// finds it.
 	if err := p.drbdadm(ctx, "resize", meta.Name); err != nil {
-		return fmt.Errorf("resizing drbd resource %q: %w", meta.Name, err)
+		return &VolumeError{Op: opResizeResource, Volume: meta.Name, Err: err}
 	}
 
 	grown, growErr := p.growFilesystem(ctx, &meta)
@@ -1299,8 +1646,17 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	return nil
 }
 
-// growFilesystem grows the filesystem after the device grew and reports whether it did; false with nil means deferred (Secondary, unmounted XFS, closed container), and a stale mapping is ErrMappingStale.
+// growFilesystem grows the filesystem after the device grew and reports whether it did; false with nil means deferred
+// (Secondary, unmounted XFS, closed container, nothing on the device this package manages), and a stale mapping is
+// ErrMappingStale. It goes by the type on the device and leaves that in meta.
 func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool, error) {
+	return p.growFilesystemAt(ctx, meta, "", mountguard.UnknownID)
+}
+
+// growFilesystemAt is growFilesystem for a volume mounted at target, whose type the caller has established;
+// with an empty target it finds the type and a path itself.
+// With the ID of the mount the caller made there, the grow counts only on that mount; UnknownID means it made none.
+func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, target string, made uint32) (bool, error) {
 	if p.cfg.Encrypted {
 		open, err := p.containerIsOpen(ctx, meta)
 		if err != nil {
@@ -1322,46 +1678,132 @@ func (p *Provider) growFilesystem(ctx context.Context, meta *resourceMeta) (bool
 	}
 
 	dev := p.fsDevice(meta)
-	target, mounted, err := p.mountTarget(ctx, dev)
+	if target == "" {
+		// Before growPath: a mount over a filesystem that is not grown anyway is no error.
+		if managed, err := p.establishFSType(ctx, meta, dev); err != nil || !managed {
+			return false, err
+		}
+	}
+	path, err := p.growPath(ctx, meta, dev, target)
 	if err != nil {
 		return false, err
 	}
+	mounted := path != ""
 
 	switch meta.FSType {
 	case "ext4":
 		if !mounted {
-			// Mounted implies Primary — DRBD will not open a Secondary's
-			// device at all — so the role only has to be established here.
-			role, up, roleErr := p.localRole(ctx, meta.Name)
-			if roleErr != nil {
-				return false, roleErr
-			}
-			if !up || role != common.ReplRolePrimary {
-				return false, nil
-			}
 			if err := p.checkExtFilesystem(ctx, dev); err != nil {
 				return false, err
 			}
 		}
 		// resize2fs takes the device and finds the mount point itself.
 		if _, err := p.runner.Run(ctx, binResize2fs, dev); err != nil {
-			return false, fmt.Errorf("growing the ext4 filesystem on %q: %w", dev, err)
+			return false, &DeviceError{Op: opGrowExt4, Device: dev, Err: err}
+		}
+		// The grow is paid for the caller's own mount, so another one at the target is no success.
+		if made != mountguard.UnknownID {
+			if err := p.mountGuard().CheckMountID(ctx, dev, path, made); err != nil {
+				return false, &VolumeError{
+					Op:     opGrow,
+					Volume: meta.Name,
+					Reason: fmt.Sprintf("volume %q: the grow at %q does not count as done, because the mount made there could not be confirmed after resize2fs", meta.Name, path),
+					Err:    err,
+				}
+			}
 		}
 	case "xfs":
 		if !mounted {
 			return false, nil
 		}
-		// xfs_growfs takes the mount point; there is no offline form.
-		if _, err := p.runner.Run(ctx, binXFSGrowfs, target); err != nil {
-			return false, fmt.Errorf("growing the xfs filesystem at %q: %w", target, err)
+		// xfs_growfs takes the mount point; there is no offline form. It opens the
+		// path itself, so the grow counts only if the same mount is there before and
+		// after. A mount that lands and leaves again while the tool runs goes unseen.
+		id, err := p.xfsGrowBaseline(ctx, meta, dev, path, made)
+		if err != nil {
+			return false, err
+		}
+		if _, err := p.runner.Run(ctx, binXFSGrowfs, path); err != nil {
+			return false, &DeviceError{Op: opGrowXFS, Target: path, Err: err}
+		}
+		if err := p.mountGuard().CheckMountID(ctx, dev, path, id); err != nil {
+			return false, &VolumeError{
+				Op:     opGrow,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("volume %q: the grow at %q does not count as done, because xfs_growfs may have reached another filesystem", meta.Name, path),
+				Err:    err,
+			}
 		}
 	default:
-		// Unreachable: FSType passed validateFSType at provision time, and the
+		// Unreachable: FSType was checked against the allowlist, and the
 		// allowlist is these two. A third filesystem added there without a
 		// grow here would otherwise silently leave the filesystem short.
-		return false, fmt.Errorf("%w: no way to grow a %q filesystem", common.ErrUnsupported, meta.FSType)
+		return false, &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("no way to grow a %q filesystem", meta.FSType),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 	return true, nil
+}
+
+// establishFSType puts the type found on dev into meta and reports whether this package grows it. The recorded
+// type is no evidence: Mount leaves it as it is over a filesystem this package does not manage.
+func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev string) (bool, error) {
+	// DRBD will not open a Secondary's device at all, so there is nothing to probe there.
+	// The role is read again, because it can have changed since the device grew.
+	role, err := p.knownRole(ctx, opGrow, meta.Name, "its filesystem was not looked for")
+	if err != nil {
+		return false, err
+	}
+	if role == common.ReplRoleSecondary {
+		return false, nil
+	}
+	found, silent, err := p.probeDevice(ctx, dev)
+	if err == nil && silent {
+		found, _, err = p.confirmEmpty(ctx, dev)
+	}
+	// Nothing is formatted here, and a volume is often mounted while it grows: its type is just not known.
+	// Neither is that of a device with conflicting signatures, which either probe can report: its grow stays owed.
+	if errors.Is(err, ErrDeviceMounted) || errors.Is(err, ErrDeviceHasSignatures) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, supported := supportedFilesystems[found]; !supported {
+		return false, nil
+	}
+	meta.FSType = found
+	return true, nil
+}
+
+// xfsGrowBaseline returns the ID of the mount xfs_growfs has to reach: made when it is known,
+// because an ID first read here could be that of a mount that covered it since.
+func (p *Provider) xfsGrowBaseline(ctx context.Context, meta *resourceMeta, dev, path string, made uint32) (uint32, error) {
+	guard := p.mountGuard()
+	if made != mountguard.UnknownID {
+		if err := guard.CheckMountID(ctx, dev, path, made); err != nil {
+			return mountguard.UnknownID, &VolumeError{
+				Op:     opGrow,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because the mount made at %q could not be confirmed before xfs_growfs", meta.Name, path),
+				Err:    err,
+			}
+		}
+		return made, nil
+	}
+	id, err := guard.MountID(ctx, dev, path)
+	if err != nil {
+		return mountguard.UnknownID, &VolumeError{
+			Op:     opGrow,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: its filesystem was not grown, because its mount at %q could not be identified", meta.Name, path),
+			Err:    err,
+		}
+	}
+	return id, nil
 }
 
 // checkExtFilesystem runs e2fsck -f -p, the check resize2fs requires before an offline grow.
@@ -1373,7 +1815,7 @@ func (p *Provider) checkExtFilesystem(ctx context.Context, dev string) error {
 	if code, ok := exitCode(err); ok && code == e2fsckCorrected {
 		return nil
 	}
-	return fmt.Errorf("checking the filesystem on %q before growing it: %w", dev, err)
+	return &DeviceError{Op: opCheckFilesystem, Device: dev, Err: err}
 }
 
 // Snapshot takes an LVM snapshot of the backing device.
@@ -1407,8 +1849,7 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 		return "", err
 	}
 	if !up || role != common.ReplRolePrimary {
-		return "", fmt.Errorf("volume %q must be primary on this node to snapshot its backing device (role %s): %w",
-			meta.Name, role, common.ErrNotPrimary)
+		return "", &RoleError{Op: opSnapshot, Volume: meta.Name, Role: string(role), Err: common.ErrNotPrimary}
 	}
 
 	snapLV := snapshotLV(meta.LV, name)
@@ -1417,7 +1858,13 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 		return "", err
 	}
 	if _, exists := findLV(lvs, snapLV); exists {
-		return "", fmt.Errorf("snapshot %q of volume %q: %w", name, meta.Name, common.ErrAlreadyExists)
+		return "", &VolumeError{
+			Op:       opSnapshot,
+			Volume:   meta.Name,
+			Snapshot: name,
+			Reason:   fmt.Sprintf("snapshot %q of volume %q", name, meta.Name),
+			Err:      common.ErrAlreadyExists,
+		}
 	}
 
 	if err := p.lvCreateSnapshot(ctx, meta.LV, snapLV); err != nil {
@@ -1511,17 +1958,12 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 // removed, so its contents do not linger in the free extents LVM hands to the
 // next volume. See that field for what the wipe covers and what it does not.
 //
-// The snapshot refusal above is also what makes that wipe safe to run
-// unconditionally, and it is worth saying why rather than leaving it to
-// coincidence. Zeroing an origin that still has a snapshot is copy-on-write's
-// worst case: every block written pushes the block it replaced into the
-// snapshot's CoW area, so the wipe duplicates the very data it is destroying
-// into extents lvremove then frees. Measured by the local lane on LVM 2.03.16,
-// wiping a 64 MiB origin under one snapshot drove CoW occupancy from 0% to 100%
-// and overflowed the snapshot into an unreadable state. Because a volume with
-// snapshots never reaches the wipe here, that trap is unreachable rather than
-// merely avoided by ordering — but it becomes reachable the moment the refusal
-// is relaxed, so the two belong together.
+// The snapshot refusal above is also what makes that wipe safe. Zeroing an
+// origin that has a snapshot pushes every replaced block into the snapshot's
+// copy-on-write area: it copies the data being destroyed into extents lvremove
+// then frees, and it overflows the snapshot into an unreadable state (measured
+// on LVM 2.03.16). The refusal prevents that, and the wipe does not check for
+// snapshots itself, so the refusal must not be relaxed on its own.
 func (p *Provider) Delete(ctx context.Context, volID string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1544,7 +1986,12 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	}
 	if len(snaps) > 0 {
 		sort.Strings(snaps)
-		return fmt.Errorf("volume %q: delete %s first: %w", meta.Name, strings.Join(snaps, ", "), common.ErrHasSnapshots)
+		return &VolumeError{
+			Op:     opDelete,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q: delete %s first", meta.Name, strings.Join(snaps, ", ")),
+			Err:    common.ErrHasSnapshots,
+		}
 	}
 
 	// An up resource is torn down only when affirmatively Secondary; a resource that is not up is deletable.
@@ -1554,9 +2001,9 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	}
 	if up && role != common.ReplRoleSecondary {
 		if role == common.ReplRolePrimary {
-			return fmt.Errorf("volume %q: demote before deleting: %w", meta.Name, ErrPrimary)
+			return &RoleError{Op: opDelete, Volume: meta.Name, Role: rawRole, Err: ErrPrimary}
 		}
-		return fmt.Errorf("volume %q: drbdsetup reports role %q: %w", meta.Name, rawRole, ErrRoleUnknown)
+		return &RoleError{Op: opDelete, Volume: meta.Name, Role: rawRole, Err: ErrRoleUnknown}
 	}
 
 	if up {
@@ -1591,10 +2038,10 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 		}
 	}
 	if err := os.Remove(p.resPath(meta.Name)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing resource file for %q: %w", meta.Name, err)
+		return &StateError{Op: opRemoveResource, Volume: meta.Name, Err: err}
 	}
 	if err := os.Remove(p.metaPath(meta.Name)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing state for %q: %w", meta.Name, err)
+		return &StateError{Op: opRemoveState, Volume: meta.Name, Err: err}
 	}
 	return nil
 }
@@ -1607,7 +2054,12 @@ func (p *Provider) wipe(ctx context.Context, lv string, wasActive bool) error {
 		}
 	}
 	if err := p.blockDevices.ZeroOut(ctx, p.lvPath(lv), 0); err != nil {
-		wipeErr := fmt.Errorf("wiping %s before deleting it: %w", p.lvRef(lv), err)
+		wipeErr := &VolumeError{
+			Op:     opDelete,
+			Volume: lv,
+			Reason: "wiping " + p.lvRef(lv) + " before deleting it",
+			Err:    err,
+		}
 		if wasActive {
 			return wipeErr
 		}
@@ -1685,7 +2137,12 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 		if dev.Size > 0 {
 			usable, sizeErr := usableBytes(dev.Size*statusSizeUnit, p.cfg.Encrypted)
 			if sizeErr != nil {
-				return common.VolumeStatus{}, fmt.Errorf("volume %q: %w", meta.Name, sizeErr)
+				return common.VolumeStatus{}, &VolumeError{
+					Op:     opStatus,
+					Volume: meta.Name,
+					Reason: fmt.Sprintf("volume %q", meta.Name),
+					Err:    sizeErr,
+				}
 			}
 			status.SizeBytes = usable
 		}
@@ -1759,7 +2216,7 @@ func (p *Provider) Promote(ctx context.Context, volID string) error {
 	}
 
 	if err := p.drbdadm(ctx, "primary", meta.Name); err != nil {
-		return fmt.Errorf("promoting volume %q: %w", meta.Name, err)
+		return &VolumeError{Op: opPromote, Volume: meta.Name, Err: err}
 	}
 
 	// Open the container after the role change; a no-op for an unencrypted volume.
@@ -1771,7 +2228,12 @@ func (p *Provider) Promote(ctx context.Context, volID string) error {
 		cleanupCtx, cancel := cleanupContext(ctx)
 		defer cancel()
 		if demoteErr := p.drbdadm(cleanupCtx, "secondary", meta.Name); demoteErr != nil {
-			return errors.Join(err, fmt.Errorf("demoting volume %q after a failed unlock: %w", meta.Name, demoteErr))
+			return errors.Join(err, &VolumeError{
+				Op:     opDemote,
+				Volume: meta.Name,
+				Reason: fmt.Sprintf("demoting volume %q after a failed unlock", meta.Name),
+				Err:    demoteErr,
+			})
 		}
 		return err
 	}
@@ -1801,7 +2263,7 @@ func (p *Provider) Demote(ctx context.Context, volID string) error {
 
 	if err := p.drbdadm(ctx, "secondary", meta.Name); err != nil {
 		// The mapping is not re-opened; the next Promote opens one.
-		return fmt.Errorf("demoting volume %q: %w", meta.Name, err)
+		return &VolumeError{Op: opDemote, Volume: meta.Name, Err: err}
 	}
 	return nil
 }
@@ -1836,7 +2298,12 @@ func (p *Provider) ReplicationState(ctx context.Context, volID string) (common.R
 	}
 	state, ok := rs.replState()
 	if !ok {
-		return common.ReplState{}, fmt.Errorf("volume %q has no peer connection: %w", meta.Name, common.ErrNotReplicated)
+		return common.ReplState{}, &VolumeError{
+			Op:     opReplication,
+			Volume: meta.Name,
+			Reason: fmt.Sprintf("volume %q has no peer connection", meta.Name),
+			Err:    common.ErrNotReplicated,
+		}
 	}
 	return state, nil
 }
@@ -1852,7 +2319,7 @@ func (p *Provider) lookup(volID string) (resourceMeta, error) {
 		// An id that could never have been provisioned names no volume, which
 		// is what ErrNotFound says; the validation detail rides along for a
 		// caller that wants to know why.
-		return resourceMeta{}, fmt.Errorf("%w: %w", common.ErrNotFound, err)
+		return resourceMeta{}, &VolumeError{Op: opLookup, Volume: volID, Kind: common.ErrNotFound, Err: err}
 	}
 	return p.loadMeta(volID)
 }
@@ -1860,7 +2327,7 @@ func (p *Provider) lookup(volID string) (resourceMeta, error) {
 // lookupAny is lookup without the completeness filter, so Delete can clean up a half-provisioned volume.
 func (p *Provider) lookupAny(volID string) (resourceMeta, error) {
 	if err := validateName("volume id", volID); err != nil {
-		return resourceMeta{}, fmt.Errorf("%w: %w", common.ErrNotFound, err)
+		return resourceMeta{}, &VolumeError{Op: opLookup, Volume: volID, Kind: common.ErrNotFound, Err: err}
 	}
 	return p.readMeta(volID)
 }
@@ -1871,10 +2338,15 @@ func (p *Provider) requireLocalNode(node common.NodeID) error {
 	case p.cfg.NodeName:
 		return nil
 	case p.cfg.PeerNode:
-		return fmt.Errorf("%w: this provider drives the local node %q; %q is served by its own provider",
-			common.ErrUnsupported, p.cfg.NodeName, node)
+		return &VolumeError{
+			Op:     opSelectNode,
+			Reason: fmt.Sprintf("this provider drives the local node %q; %q is served by its own provider", p.cfg.NodeName, node),
+			Kind:   common.ErrUnsupported,
+		}
 	default:
-		return fmt.Errorf("%w: node %q is not part of this volume's resource (its hosts are %q and %q)",
-			common.ErrInvalidArgument, node, p.cfg.NodeName, p.cfg.PeerNode)
+		return &common.ArgumentError{
+			Name:   "node",
+			Reason: fmt.Sprintf("node %q is not part of this volume's resource (its hosts are %q and %q)", node, p.cfg.NodeName, p.cfg.PeerNode),
+		}
 	}
 }

@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"sort"
@@ -54,6 +53,10 @@ type Provider struct {
 	mountPropagation   MountPropagationPolicy
 	bootID             func() (string, error)
 	liveness           LivenessOracle
+
+	// deviceNumber fails for a path that is no block device. It is a field because the tests use paths that the host
+	// does not have.
+	deviceNumber func(path string) (major, minor uint32, err error)
 
 	// preflightChecked is the capabilities the startup checks covered for this
 	// configuration, kept so Posture can name them rather than reporting that
@@ -116,6 +119,11 @@ type Mounter = mount.Mounter
 // read is the reason Mounter is one: the answer comes from the running kernel,
 // so a test that cannot substitute it can only run on a host that happens to
 // have the right things mounted.
+//
+// A table reports a missing device with an *fs.PathError that wraps fs.ErrNotExist
+// and whose Path is the device path it was given, as os.Stat returns it. One with that
+// Path and another cause means that the path is no usable device. Any other error means
+// that the table could not be read.
 type MountTable = mountinfo.Table
 
 // MountPropagationReader is the optional half of the mount-table seam: the
@@ -126,6 +134,11 @@ type MountTable = mountinfo.Table
 // rather than being quietly waved through. It is separate from MountTable so
 // that a caller injecting its own table is not forced to implement a method for
 // a guard it never turns on.
+//
+// It also gives the ID that tells two mounts of one volume apart. Without it,
+// Resize refuses to grow a mounted XFS filesystem; ext4 does not need it. Mount
+// refuses without it when a LUKS key file is set, because a mount that exposes
+// the key could not be removed.
 type MountPropagationReader = mountinfo.PropagationReader
 
 // LivenessOracle is the seam through which the provider asks whether an
@@ -179,6 +192,10 @@ type Options struct {
 
 	// MountTable answers what is mounted. It defaults to reading
 	// /proc/self/mountinfo; tests substitute a fake.
+	//
+	// A table that does not implement MountPropagationReader gives no mount IDs.
+	// Resize then refuses to grow a mounted XFS filesystem, and Mount refuses
+	// every volume when a LUKS key file is set.
 	MountTable MountTable
 
 	// BlockDevices copies and zeroes block devices. It defaults to the real
@@ -209,14 +226,15 @@ type Options struct {
 	// It is reachable only through Options and has no settings key. Settings are
 	// a map of strings and an oracle is an implementation; a key that named one
 	// would have to select from a fixed list this package shipped, which is the
-	// deployment coupling the seam exists to avoid. KeyProvider is configured
-	// the same way and for the same reason.
+	// deployment coupling the seam exists to avoid. A KeyProvider of the caller's
+	// own is reachable only here for the same reason; settings can name no more
+	// than a key file.
 	LivenessOracle LivenessOracle
 
 	// Encrypted provisions new volumes as LUKS2 containers. It requires
-	// KeyProvider. Volumes already on disk are detected by probing rather than
-	// by this flag, so a provider with Encrypted false still attaches and
-	// mounts an encrypted volume as long as KeyProvider is set.
+	// LUKSKeyFile or KeyProvider. Volumes already on disk are detected by
+	// probing rather than by this flag, so a provider with Encrypted false still
+	// attaches and mounts an encrypted volume as long as one of the two is set.
 	//
 	// The container is LUKS2 with every cryptographic parameter pinned:
 	// PBKDF2-SHA-512, AES-256-XTS, and a 512-bit key. Nothing is left to the
@@ -248,11 +266,20 @@ type Options struct {
 	// caller's.
 	Encrypted bool
 
-	// luksKeyFile is the path SettingLUKSKeyFile named, when the KeyProvider was built from it; used to keep it out of workload paths.
-	luksKeyFile string
+	// LUKSKeyFile is the absolute, clean path to a file holding the LUKS passphrase, for a
+	// provider without a KeyProvider of its own: New reads it with
+	// FileKeyProvider. New refuses it together with KeyProvider, because it
+	// cannot tell whether the two agree.
+	//
+	// It is the only way to have the path checked: Mount and Attach refuse when
+	// the file is inside a volume. A KeyProvider is a function and names no path.
+	LUKSKeyFile string
 
-	// KeyProvider supplies LUKS passphrases. It is required when Encrypted is
-	// set and when operating on volumes that are already encrypted.
+	// KeyProvider supplies LUKS passphrases. It or LUKSKeyFile is required when
+	// Encrypted is set and when operating on volumes that are already encrypted.
+	//
+	// A path given only to FileKeyProvider is not checked against the volumes;
+	// set LUKSKeyFile instead to have it checked.
 	KeyProvider KeyProvider
 
 	// SnapshotCoWPercent sizes a snapshot's copy-on-write area as a percentage
@@ -302,11 +329,12 @@ type Options struct {
 	// ONE LIMIT WORTH KNOWING BEFORE RELYING ON THIS: a volume that has been
 	// snapshotted keeps some of its history in the volume group even after a
 	// wiping delete. A snapshot's copy-on-write area holds the pre-snapshot
-	// copies of everything the origin has overwritten since, Delete frees those
-	// extents when it removes the snapshot, and there is no way to clear them
-	// first — writing through the snapshot device overflows the CoW area rather
-	// than clearing it, and the underlying <vg>-<snap>-cow device refuses to
-	// open for writing while the snapshot exists. Encrypted is the only complete
+	// copies of everything the origin has overwritten since, DeleteSnapshot frees
+	// those extents when it removes the snapshot, and there is no way to clear
+	// them first — writing through the snapshot device overflows the CoW area
+	// rather than clearing it, and zeroes written to the underlying
+	// <vg>-<snap>-cow device leave the data readable. See the package
+	// documentation for the measurements. Encrypted is the only complete
 	// answer for a volume with snapshots.
 	//
 	// It defaults to false, matching LVM's own behavior rather than imposing a
@@ -333,8 +361,21 @@ func New(opts Options) (*Provider, error) {
 	if err := validateName("volume group", opts.VolumeGroup); err != nil {
 		return nil, err
 	}
+	if opts.LUKSKeyFile != "" {
+		if opts.KeyProvider != nil {
+			return nil, &common.ArgumentError{
+				Name: "LUKSKeyFile",
+				Reason: "LUKSKeyFile and KeyProvider are both set, and nothing shows that they give the same key; " +
+					"set LUKSKeyFile alone for a key file, or KeyProvider alone for another source",
+			}
+		}
+		opts.KeyProvider = FileKeyProvider(opts.LUKSKeyFile)
+	}
 	if opts.Encrypted && opts.KeyProvider == nil {
-		return nil, fmt.Errorf("%w: Encrypted requires a KeyProvider", common.ErrInvalidArgument)
+		return nil, &common.ArgumentError{
+			Name:   "Encrypted",
+			Reason: "Encrypted requires a KeyProvider",
+		}
 	}
 
 	pct := opts.SnapshotCoWPercent
@@ -342,7 +383,10 @@ func New(opts Options) (*Provider, error) {
 		pct = defaultSnapshotCoWPercent
 	}
 	if pct < 1 || pct > 100 {
-		return nil, fmt.Errorf("%w: SnapshotCoWPercent %d is outside 1-100", common.ErrInvalidArgument, pct)
+		return nil, &common.ArgumentError{
+			Name:   "SnapshotCoWPercent",
+			Reason: "SnapshotCoWPercent " + strconv.Itoa(pct) + " is outside 1-100",
+		}
 	}
 
 	lockDir := opts.LockDir
@@ -382,28 +426,37 @@ func New(opts Options) (*Provider, error) {
 	if node == "" {
 		hostname, err := os.Hostname()
 		if err != nil {
-			return nil, fmt.Errorf("go-blockstore/local: determining node ID: %w", err)
+			return nil, &VolumeError{
+				Op:     opConfigure,
+				Reason: "determining node ID",
+				Err:    err,
+			}
 		}
 		node = common.NodeID(hostname)
 	}
 
-	// Last, after every argument has been validated.
 	bootID := opts.bootID
 	if bootID == nil {
 		bootID = readBootID
 	}
 
-	// Requiring propagation over a table that cannot report it is refused at startup.
-	if opts.MountPropagation == MountPropagationShared && mountTable != nil {
-		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
-			return nil, fmt.Errorf("%w: %s is %s, and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
-				common.ErrInvalidArgument, SettingMountPropagation, MountPropagationShared)
+	if !opts.MountPropagation.Valid() {
+		return nil, &common.ArgumentError{
+			Name: "MountPropagation",
+			Reason: "MountPropagation is " + opts.MountPropagation.String() +
+				", not one of " + strings.Join(mountPropagationSpellings(), ", "),
 		}
 	}
 
-	if !opts.MountPropagation.Valid() {
-		return nil, fmt.Errorf("%w: MountPropagation is %s, not one of %s",
-			common.ErrInvalidArgument, opts.MountPropagation, strings.Join(mountPropagationSpellings(), ", "))
+	// Requiring propagation over a table that cannot report it is refused at startup.
+	if opts.MountPropagation == MountPropagationShared {
+		if !(mountguard.Guard{Policy: opts.MountPropagation, Table: mountTable}).CanReport() {
+			return nil, &common.ArgumentError{
+				Name: SettingMountPropagation,
+				Reason: SettingMountPropagation + " is " + MountPropagationShared.String() +
+					", and the configured MountTable cannot report propagation (it does not implement MountPropagationReader)",
+			}
+		}
 	}
 
 	checked := requiredCapabilities(opts, opts.Preflight)
@@ -417,7 +470,7 @@ func New(opts Options) (*Provider, error) {
 		runner:             runner,
 		encrypted:          opts.Encrypted,
 		keyProvider:        opts.KeyProvider,
-		keyFile:            opts.luksKeyFile,
+		keyFile:            opts.LUKSKeyFile,
 		snapshotCoWPercent: pct,
 		wipeOnDelete:       opts.WipeOnDelete,
 		lockDir:            lockDir,
@@ -427,6 +480,7 @@ func New(opts Options) (*Provider, error) {
 		preflightChecked:   checked,
 		bootID:             bootID,
 		liveness:           opts.LivenessOracle,
+		deviceNumber:       mountinfo.DeviceNumber,
 		blockDevices:       blockDevices,
 		luks:               backend,
 		crypt: luks.NewManager(backend, opts.KeyProvider,
@@ -456,7 +510,7 @@ func (p *Provider) volumeOverhead(ctx context.Context, volID string, lv lvInfo) 
 		}()
 	}
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(volID))
 	if probeErr != nil {
 		return 0, probeErr
 	}
@@ -487,23 +541,42 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		return common.Volume{}, err
 	}
 	if spec.SizeBytes <= 0 {
-		return common.Volume{}, fmt.Errorf("%w: SizeBytes must be positive, got %d", common.ErrInvalidArgument, spec.SizeBytes)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "SizeBytes",
+			Reason: "SizeBytes must be positive, got " + strconv.FormatInt(spec.SizeBytes, 10),
+		}
 	}
 	// The backing size must not overflow int64.
 	if limit := math.MaxInt64 - p.newVolumeOverhead(); spec.SizeBytes > limit {
-		return common.Volume{}, fmt.Errorf("%w: SizeBytes %d exceeds the largest usable capacity this provider can back, %d",
-			common.ErrInvalidArgument, spec.SizeBytes, limit)
+		return common.Volume{}, &common.ArgumentError{
+			Name: "SizeBytes",
+			Reason: "SizeBytes " + strconv.FormatInt(spec.SizeBytes, 10) +
+				" exceeds the largest usable capacity this provider can back, " + strconv.FormatInt(limit, 10),
+		}
 	}
 	// No storage classes or replicas here (ErrUnsupported); a negative replica count is ErrInvalidArgument.
 	if spec.StorageClass != "" {
-		return common.Volume{}, fmt.Errorf("%w: the local provider has no storage classes; volume group %q backs every volume, and StorageClass %q cannot be honored",
-			common.ErrUnsupported, p.volumeGroup, spec.StorageClass)
+		return common.Volume{}, &VolumeError{
+			Op: opProvision,
+			ID: spec.Name,
+			Reason: "the local provider has no storage classes; volume group " + strconv.Quote(p.volumeGroup) +
+				" backs every volume, and StorageClass " + strconv.Quote(spec.StorageClass) + " cannot be honored",
+			Kind: common.ErrUnsupported,
+		}
 	}
 	if spec.Replicas < 0 {
-		return common.Volume{}, fmt.Errorf("%w: Replicas must not be negative, got %d", common.ErrInvalidArgument, spec.Replicas)
+		return common.Volume{}, &common.ArgumentError{
+			Name:   "Replicas",
+			Reason: "Replicas must not be negative, got " + strconv.Itoa(spec.Replicas),
+		}
 	}
 	if spec.Replicas > 1 {
-		return common.Volume{}, fmt.Errorf("%w: the local provider does not replicate; Replicas=%d", common.ErrUnsupported, spec.Replicas)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			ID:     spec.Name,
+			Reason: "the local provider does not replicate; Replicas=" + strconv.Itoa(spec.Replicas),
+			Kind:   common.ErrUnsupported,
+		}
 	}
 	if spec.SourceSnapshotID != "" {
 		if err := validateSnapshotID(spec.SourceSnapshotID); err != nil {
@@ -511,9 +584,11 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		}
 		// A restore copies the image, so FSType is refused.
 		if spec.FSType != "" {
-			return common.Volume{}, fmt.Errorf("%w: FSType %q cannot be applied to a restore from %q; "+
-				"the restored volume carries the snapshot's filesystem",
-				common.ErrInvalidArgument, spec.FSType, spec.SourceSnapshotID)
+			return common.Volume{}, &common.ArgumentError{
+				Name: "FSType",
+				Reason: "FSType " + strconv.Quote(spec.FSType) + " cannot be applied to a restore from " +
+					strconv.Quote(string(spec.SourceSnapshotID)) + "; the restored volume carries the snapshot's filesystem",
+			}
 		}
 	}
 
@@ -534,7 +609,12 @@ func (p *Provider) Provision(ctx context.Context, spec common.VolumeSpec) (commo
 		return common.Volume{}, err
 	}
 	if _, exists := lookupLV(lvs, spec.Name); exists {
-		return common.Volume{}, fmt.Errorf("%w: volume %q", common.ErrAlreadyExists, spec.Name)
+		return common.Volume{}, &VolumeError{
+			Op:     opProvision,
+			ID:     spec.Name,
+			Reason: "volume " + strconv.Quote(spec.Name),
+			Kind:   common.ErrAlreadyExists,
+		}
 	}
 
 	if spec.SourceSnapshotID != "" {
@@ -615,11 +695,15 @@ func (p *Provider) provisionFromSnapshot(ctx context.Context, spec common.Volume
 	snapID := string(spec.SourceSnapshotID)
 	snap, ok := lookupLV(lvs, snapID)
 	if !ok || !ownsSnapshot(snap) {
-		return common.Volume{}, fmt.Errorf("%w: %q", common.ErrSnapshotNotFound, snapID)
+		return common.Volume{}, snapshotNotFound(snapID)
 	}
 	origin, ok := lookupLV(lvs, snap.Origin)
 	if !ok {
-		return common.Volume{}, fmt.Errorf("go-blockstore/local: snapshot %q names origin %q, which does not exist", snapID, snap.Origin)
+		return common.Volume{}, &VolumeError{
+			Op:     opRestore,
+			ID:     snapID,
+			Reason: "snapshot " + strconv.Quote(snapID) + " names origin " + strconv.Quote(snap.Origin) + ", which does not exist",
+		}
 	}
 
 	// The image size from the snapshot, not the origin's current size, which may have grown since.
@@ -693,8 +777,14 @@ func (p *Provider) planRestore(ctx context.Context, spec common.VolumeSpec, snap
 	// Compared in usable bytes on both sides.
 	srcUsable := usableBytes(imageSize, srcOffset)
 	if spec.SizeBytes < srcUsable {
-		return restorePlan{}, fmt.Errorf("%w: restoring %q needs at least %d bytes of usable capacity, spec asks for %d and this provider does not shrink during restore",
-			common.ErrUnsupported, snapID, srcUsable, spec.SizeBytes)
+		return restorePlan{}, &VolumeError{
+			Op: opRestore,
+			ID: snapID,
+			Reason: "restoring " + strconv.Quote(snapID) + " needs at least " + strconv.FormatInt(srcUsable, 10) +
+				" bytes of usable capacity, spec asks for " + strconv.FormatInt(spec.SizeBytes, 10) +
+				" and this provider does not shrink during restore",
+			Kind: common.ErrUnsupported,
+		}
 	}
 
 	// The restored volume's overhead and the image's offset on it.
@@ -708,9 +798,13 @@ func (p *Provider) planRestore(ctx context.Context, spec common.VolumeSpec, snap
 
 	// Guarded again against the restore's own overhead and the extent rounding.
 	if limit := maxUsableBytes(extent, overhead); spec.SizeBytes > limit {
-		return restorePlan{}, fmt.Errorf("%w: SizeBytes %d exceeds the largest usable capacity a restore of %q can hold, %d "+
-			"(this volume group's extents are %d bytes and the restored volume carries %d bytes of header)",
-			common.ErrInvalidArgument, spec.SizeBytes, snapID, limit, extent, overhead)
+		return restorePlan{}, &common.ArgumentError{
+			Name: "SizeBytes",
+			Reason: "SizeBytes " + strconv.FormatInt(spec.SizeBytes, 10) +
+				" exceeds the largest usable capacity a restore of " + strconv.Quote(snapID) + " can hold, " +
+				strconv.FormatInt(limit, 10) + " (this volume group's extents are " + strconv.FormatInt(extent, 10) +
+				" bytes and the restored volume carries " + strconv.FormatInt(overhead, 10) + " bytes of header)",
+		}
 	}
 
 	backing := spec.SizeBytes + overhead
@@ -734,7 +828,7 @@ func (p *Provider) inspectSource(ctx context.Context, destVolID, snapID string, 
 		err = errors.Join(err, p.restoreOriginActivation(ctx, origin.Name, originWasActive))
 	}()
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(snapID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(snapID))
 	if probeErr != nil {
 		return 0, probeErr
 	}
@@ -755,15 +849,20 @@ func (p *Provider) inspectSource(ctx context.Context, destVolID, snapID string, 
 // requireRestoredVolumeOpens refuses a verbatim encrypted restore unless KeyProvider's key for the new ID opens the snapshot's header.
 func (p *Provider) requireRestoredVolumeOpens(ctx context.Context, destVolID, snapID string) error {
 	if p.keyProvider == nil {
-		return fmt.Errorf("%w: snapshot %q holds an encrypted volume, and restoring it with no KeyProvider configured "+
-			"would produce a container this provider has no key for; set Options.KeyProvider",
-			common.ErrInvalidArgument, snapID)
+		return &common.ArgumentError{
+			Name: "KeyProvider",
+			Reason: "snapshot " + strconv.Quote(snapID) + " holds an encrypted volume, and restoring it with no KeyProvider " +
+				"configured would produce a container this provider has no key for; set Options.KeyProvider",
+		}
 	}
 	if err := p.luksTestPassphrase(ctx, destVolID, p.lvPath(snapID)); err != nil {
-		return fmt.Errorf("%w: restoring %q would give volume %q that snapshot's LUKS header, and the key KeyProvider "+
-			"returns for %q does not open it; a restore preserves the source's master key, so the restored volume "+
-			"needs the SOURCE's passphrase: %w",
-			common.ErrInvalidArgument, snapID, destVolID, destVolID, err)
+		return &common.ArgumentError{
+			Name: "KeyProvider",
+			Reason: "restoring " + strconv.Quote(snapID) + " would give volume " + strconv.Quote(destVolID) +
+				" that snapshot's LUKS header, and the key KeyProvider returns for " + strconv.Quote(destVolID) +
+				" does not open it; a restore preserves the source's master key, so the restored volume needs the SOURCE's passphrase",
+			Err: err,
+		}
 	}
 	return nil
 }
@@ -807,7 +906,12 @@ func (p *Provider) restoreImage(ctx context.Context, snapID string, origin lvInf
 	}
 
 	if runErr := p.blockDevices.Copy(ctx, p.lvPath(snapID), dest); runErr != nil {
-		return fmt.Errorf("go-blockstore/local: copying snapshot %q into %q: %w", snapID, volID, runErr)
+		return &VolumeError{
+			Op:     opRestore,
+			ID:     volID,
+			Reason: "copying snapshot " + strconv.Quote(snapID) + " into " + strconv.Quote(volID),
+			Err:    runErr,
+		}
 	}
 
 	// A verbatim copy of an encrypted image is tagged once it lands.
@@ -835,7 +939,12 @@ func (p *Provider) zeroTail(ctx context.Context, volID string, offset int64) (er
 	}()
 
 	if runErr := p.blockDevices.ZeroOut(ctx, p.lvPath(volID), offset); runErr != nil {
-		return fmt.Errorf("go-blockstore/local: zeroing %s past %d bytes: %w", p.lvRef(volID), offset, runErr)
+		return &VolumeError{
+			Op:     opZeroTail,
+			ID:     volID,
+			Reason: "zeroing " + p.lvRef(volID) + " past " + strconv.FormatInt(offset, 10) + " bytes",
+			Err:    runErr,
+		}
 	}
 	return nil
 }
@@ -861,14 +970,21 @@ func (p *Provider) restoreOriginActivation(ctx context.Context, origin string, w
 func (p *Provider) mkfs(ctx context.Context, fsType, device string) error {
 	binary, ok := mkfsBinaries[fsType]
 	if !ok {
-		return fmt.Errorf("%w: filesystem type %q is not supported", common.ErrInvalidArgument, fsType)
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: "filesystem type " + strconv.Quote(fsType) + " is not supported",
+		}
 	}
 	force := "-F"
 	if fsType == "xfs" {
 		force = "-f"
 	}
 	if _, err := p.runner.Run(ctx, nil, binary, force, device); err != nil {
-		return fmt.Errorf("go-blockstore/local: creating %s filesystem on %s: %w", fsType, device, err)
+		return &VolumeError{
+			Op:     opMakeFS,
+			Reason: "creating " + fsType + " filesystem on " + device,
+			Err:    err,
+		}
 	}
 	return nil
 }
@@ -884,19 +1000,11 @@ func (p *Provider) Attach(ctx context.Context, volID string, node common.NodeID)
 		return common.AttachInfo{}, err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return common.AttachInfo{}, lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return common.AttachInfo{}, err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return common.AttachInfo{}, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	wasActive := lv.active()
 	if activateErr := p.activate(ctx, volID); activateErr != nil {
@@ -922,7 +1030,7 @@ func (p *Provider) unlockForAttach(ctx context.Context, volID string, lv lvInfo,
 		return "", err
 	}
 
-	fsType, err := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err := p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return "", err
 	}
@@ -955,6 +1063,7 @@ func (p *Provider) unlockForAttach(ctx context.Context, volID string, lv lvInfo,
 
 // reconcileHeaderTag records the measured header size on a container and removes a header tag from anything else.
 // A failed write is tolerated only for a container that had no tag; every other failure is fatal.
+// fsType comes from settledFSType, since "" removes the tag.
 func (p *Provider) reconcileHeaderTag(ctx context.Context, volID string, lv lvInfo, fsType string) error {
 	existing := lv.luksHeaderTags()
 
@@ -993,9 +1102,11 @@ func (p *Provider) reconcileHeaderTag(ctx context.Context, volID string, lv lvIn
 // which the tag is the ONLY source of its capacity, and the last moment the
 // container is readable — so a wrong tag surviving here is not latent, it is
 // load-bearing on the very next Status with no probe left to contradict it. The
-// reconcile therefore happens BEFORE the deactivation, and its failure fails
-// the Detach: leaving the volume active is a better outcome than putting it
-// away misdescribed.
+// reconcile therefore happens BEFORE the deactivation, and failing to correct a
+// wrong tag fails the Detach: leaving the volume active is a better outcome than
+// putting it away misdescribed. Failing to add a tag to a container that has
+// none does not: that volume reports its backing size until a later call
+// records one.
 func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID) error {
 	if err := validateName("volume", volID); err != nil {
 		return err
@@ -1004,24 +1115,16 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, _, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 	if !lv.active() {
 		return nil
 	}
 
-	fsType, err := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err := p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return err
 	}
@@ -1037,7 +1140,7 @@ func (p *Provider) Detach(ctx context.Context, volID string, node common.NodeID)
 
 // closeIfEncrypted tears down the volume's LUKS mapping when probing finds one.
 func (p *Provider) closeIfEncrypted(ctx context.Context, volID string) error {
-	fsType, err := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err := p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return err
 	}
@@ -1087,32 +1190,33 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	if err := validateMountFlags(opts.ReadOnly, opts.Flags); err != nil {
 		return err
 	}
-
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
+	// Before anything on the host is touched: the key-file check after the mount could not undo it.
+	if err := p.requireRemovableMount(); err != nil {
+		return err
 	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+
+	release, lvs, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	device, err := p.attachedDevice(ctx, volID, lv)
 	if err != nil {
 		return err
 	}
 	if device == "" {
-		return fmt.Errorf("%w: volume %q is not attached on %q", common.ErrNotAttached, volID, p.nodeID)
+		return &VolumeError{
+			Op:     opMount,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + " is not attached on " + strconv.Quote(string(p.nodeID)),
+			Kind:   common.ErrNotAttached,
+		}
 	}
 
 	fsType := opts.FSType
 	if fsType == "" {
-		if fsType, err = p.probeFSType(ctx, device); err != nil {
+		if fsType, err = p.settledFSType(ctx, device); err != nil {
 			return err
 		}
 	}
@@ -1120,7 +1224,10 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	// way mount(8) has one. The probe above supplies it for a formatted volume,
 	// and a volume with nothing on it has nothing to mount.
 	if fsType == "" {
-		return fmt.Errorf("%w: volume %q carries no filesystem to mount", common.ErrInvalidArgument, volID)
+		return &common.ArgumentError{
+			Name:   "volume",
+			Reason: "volume " + strconv.Quote(volID) + " carries no filesystem to mount",
+		}
 	}
 
 	// The key-path guard before mount(2) may only refuse; the check after the mount decides.
@@ -1138,13 +1245,63 @@ func (p *Provider) Mount(ctx context.Context, volID, target string, opts common.
 	}
 
 	// Observe key-file containment in the mounted filesystem, before the propagation check.
-	if finding := p.checkKeyFileAgainstMountedFilesystem(ctx, target, lvs); finding != nil {
-		return p.unwindRefusedMount(ctx, device, target, finding)
+	id := mountguard.UnknownID
+	var idErr error
+	if p.keyFile != "" {
+		// Read the ID first: after the check another mount of this volume may be at the target.
+		id, idErr = p.newMountID(ctx, device, target)
+		if finding := p.checkKeyFileAgainstMountedFilesystem(ctx, target, lvs); finding != nil {
+			return p.unwindKeyFileRefusal(ctx, device, target, id, idErr, finding)
+		}
 	}
 
 	// Check the mount is visible to the workload's namespace.
-	if id, finding := p.verifyMountPropagation(ctx, device, target); finding != nil {
+	verifiedID, finding := p.verifyMountPropagation(ctx, device, target)
+	if p.keyFile == "" {
+		id = verifiedID
+	}
+	if finding != nil {
+		// After a failed first read the later ID may be another mount's, so it is not used.
+		if idErr != nil {
+			finding = errors.Join(finding, idErr)
+		}
 		return p.unwindUnverifiedMount(ctx, device, target, id, finding)
+	}
+	// These two are answers, not failed reads: the mount made here was not what is at the target.
+	if errors.Is(idErr, mountinfo.ErrNotMounted) || errors.Is(idErr, mountinfo.ErrNotVisibleThere) {
+		return &VolumeError{
+			Op:     opMount,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + ": right after the mount it was not what is visible at " + strconv.Quote(target),
+			Err:    errors.Join(mountguard.ErrTargetTakenOver, idErr),
+		}
+	}
+	// Without the ID nothing shows that the check passed for the mount made here.
+	if idErr != nil && p.mountGuard().Policy == mountguard.Shared {
+		return p.unwindUnverifiedMount(ctx, device, target, mountguard.UnknownID, &preflight.CapabilityError{
+			Capability: preflight.CapabilityMountPropagation,
+			Cause:      preflight.CauseIndeterminate,
+			Probe:      "identifying the mount of " + device + " at " + target + " right after it was made, to tell it from another mount there",
+			Err:        idErr,
+		})
+	}
+	// A check that passed without an ID may have passed for another mount; the first ID still tells whether to remove this one.
+	if id != mountguard.UnknownID && verifiedID == mountguard.UnknownID && p.mountGuard().Policy == mountguard.Shared {
+		return p.unwindUnverifiedMount(ctx, device, target, id, &preflight.CapabilityError{
+			Capability: preflight.CapabilityMountPropagation,
+			Cause:      preflight.CauseIndeterminate,
+			Probe:      "identifying the mount of " + device + " at " + target + " that passed the propagation check, to tell it from another mount there",
+			Err:        mountguard.ErrNoMountID,
+		})
+	}
+	// The check passed for the mount at the target, which has to be the one made here.
+	if id != mountguard.UnknownID && verifiedID != mountguard.UnknownID && verifiedID != id {
+		return &VolumeError{
+			Op:     opMount,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + ": another mount of it is now at " + strconv.Quote(target),
+			Err:    mountguard.ErrTargetTakenOver,
+		}
 	}
 	return nil
 }
@@ -1161,19 +1318,11 @@ func (p *Provider) Unmount(ctx context.Context, volID, target string) error {
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, _, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	device, err := p.attachedDevice(ctx, volID, lv)
 	if err != nil {
@@ -1228,8 +1377,7 @@ func (p *Provider) umount(ctx context.Context, target string) error {
 // the overhead and rounded up the same way, so repeating a request LVM has
 // already rounded is a no-op rather than a rejected shrink.
 //
-// Resize is written to converge on repetition. It grows the mapping and the
-// filesystem even when the block device is already large enough, because that
+// Resize is written to converge on repetition. It grows the filesystem even when the block device is already large enough, because that
 // is the state a previous call leaves behind when lvextend succeeded and the
 // filesystem growth after it did not; returning early there would report
 // success over a filesystem still at its old size.
@@ -1238,22 +1386,17 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 		return err
 	}
 	if newSize <= 0 {
-		return fmt.Errorf("%w: newSize must be positive, got %d", common.ErrInvalidArgument, newSize)
+		return &common.ArgumentError{
+			Name:   "newSize",
+			Reason: "newSize must be positive, got " + strconv.FormatInt(newSize, 10),
+		}
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, _, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	extent, err := p.extentSize(ctx)
 	if err != nil {
@@ -1266,15 +1409,25 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 	}
 	// A size that overflows after overhead and rounding is ErrInvalidArgument.
 	if limit := maxUsableBytes(extent, overhead); newSize > limit {
-		return fmt.Errorf("%w: newSize %d exceeds the largest usable capacity representable on this volume, %d "+
-			"(this volume group's extents are %d bytes and the volume carries %d bytes of header)",
-			common.ErrInvalidArgument, newSize, limit, extent, overhead)
+		return &common.ArgumentError{
+			Name: "newSize",
+			Reason: "newSize " + strconv.FormatInt(newSize, 10) +
+				" exceeds the largest usable capacity representable on this volume, " + strconv.FormatInt(limit, 10) +
+				" (this volume group's extents are " + strconv.FormatInt(extent, 10) +
+				" bytes and the volume carries " + strconv.FormatInt(overhead, 10) + " bytes of header)",
+		}
 	}
 	backing := newSize + overhead
 	target := roundUpToExtent(backing, extent)
 	if target < lv.SizeBytes {
-		return fmt.Errorf("%w: shrinking %q from %d to %d usable bytes", common.ErrUnsupported,
-			volID, usableBytes(lv.SizeBytes, overhead), newSize)
+		return &VolumeError{
+			Op: opResize,
+			ID: volID,
+			Reason: "shrinking " + strconv.Quote(volID) + " from " +
+				strconv.FormatInt(usableBytes(lv.SizeBytes, overhead), 10) + " to " +
+				strconv.FormatInt(newSize, 10) + " usable bytes",
+			Kind: common.ErrUnsupported,
+		}
 	}
 
 	// Resolved before anything grows, so a refusal leaves the volume untouched.
@@ -1283,18 +1436,22 @@ func (p *Provider) Resize(ctx context.Context, volID string, newSize int64) erro
 		return err
 	}
 	if device == p.cryptPath(volID) {
-		return fmt.Errorf("%w: %q is unlocked as %s, and growing that mapping in place would mean "+
-			"tearing it down and unlocking again — which loses the caller's plaintext device outright "+
-			"if the second half fails. Detach the volume and resize it again; a detached resize grows "+
-			"the filesystem inside the container and cannot lose a mapping, because it opens and closes "+
-			"its own",
-			ErrResizeWhileAttached, volID, device)
+		return &VolumeError{
+			Op: opResize,
+			ID: volID,
+			Reason: strconv.Quote(volID) + " is unlocked as " + device + ", and growing that mapping in place would mean " +
+				"tearing it down and unlocking again — which loses the caller's plaintext device outright " +
+				"if the second half fails. Detach the volume and resize it again; a detached resize grows " +
+				"the filesystem inside the container and cannot lose a mapping, because it opens and closes " +
+				"its own",
+			Kind: ErrResizeWhileAttached,
+		}
 	}
 
 	if target > lv.SizeBytes {
 		_, err = p.runner.Run(ctx, nil, "lvextend", "--size", strconv.FormatInt(backing, 10)+"b", p.lvRef(volID))
 		if err != nil {
-			return fmt.Errorf("go-blockstore/local: growing %s: %w", p.lvRef(volID), err)
+			return &LVMError{Op: opGrow, Ref: p.lvRef(volID), Err: err}
 		}
 	}
 
@@ -1313,7 +1470,7 @@ func (p *Provider) growDetachedFilesystem(ctx context.Context, volID string) (er
 		err = errors.Join(err, p.deactivate(ctx, volID))
 	}()
 
-	fsType, probeErr := p.probeFSType(ctx, p.lvPath(volID))
+	fsType, probeErr := p.settledFSType(ctx, p.lvPath(volID))
 	if probeErr != nil {
 		return probeErr
 	}
@@ -1337,38 +1494,94 @@ func (p *Provider) growDetachedEncryptedFilesystem(ctx context.Context, volID st
 
 // growFilesystem grows ext2/3/4 (online, or offline after e2fsck -f when the mount table shows it unmounted) and mounted XFS; others are left alone.
 func (p *Provider) growFilesystem(ctx context.Context, volID, device string) error {
-	fsType, err := p.probeFSType(ctx, device)
+	fsType, err := p.settledFSType(ctx, device)
 	if err != nil {
 		return err
 	}
-	if fsType == "" {
+	// For any other type no tool runs, so where it is mounted must not fail the resize.
+	switch fsType {
+	case "ext2", "ext3", "ext4", "xfs":
+	default:
 		return nil
 	}
 
-	mounts, err := p.mountpointsFor(ctx, device)
+	path, err := p.growPath(ctx, volID, device)
 	if err != nil {
 		return err
 	}
 
 	switch fsType {
 	case "ext2", "ext3", "ext4":
-		if len(mounts) == 0 {
+		if path == "" {
 			if err := p.checkExtFilesystem(ctx, device); err != nil {
 				return err
 			}
 		}
 		if _, err := p.runner.Run(ctx, nil, "resize2fs", device); err != nil {
-			return fmt.Errorf("go-blockstore/local: growing %s filesystem on %s: %w", fsType, device, err)
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "growing " + fsType + " filesystem on " + device,
+				Err:    err,
+			}
 		}
 	case "xfs":
-		if len(mounts) == 0 {
+		if path == "" {
 			return nil
 		}
-		if _, err := p.runner.Run(ctx, nil, "xfs_growfs", mounts[0]); err != nil {
-			return fmt.Errorf("go-blockstore/local: growing xfs filesystem at %s: %w", mounts[0], err)
+		// xfs_growfs opens the path itself, so the grow counts only if the same mount
+		// is there before and after. A mount that lands and leaves again while the tool
+		// runs goes unseen.
+		guard := p.mountGuard()
+		id, err := guard.MountID(ctx, device, path)
+		if err != nil {
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "the xfs filesystem at " + path + " was not grown, because its mount could not be identified",
+				Err:    err,
+			}
+		}
+		if _, err := p.runner.Run(ctx, nil, "xfs_growfs", path); err != nil {
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "growing xfs filesystem at " + path,
+				Err:    err,
+			}
+		}
+		if err := guard.CheckMountID(ctx, device, path, id); err != nil {
+			return &VolumeError{
+				Op:     opGrowFS,
+				ID:     volID,
+				Reason: "the grow at " + path + " does not count as done, because xfs_growfs may have reached another filesystem",
+				Err:    err,
+			}
 		}
 	}
 	return nil
+}
+
+// growPath returns a path to grow the filesystem on device at, or "" when the device is not mounted.
+// The path must show the device: xfs_growfs on a covered path grows the filesystem on top of it.
+func (p *Provider) growPath(ctx context.Context, volID, device string) (string, error) {
+	visible, err := p.visibleMountpointsFor(ctx, device)
+	if err != nil {
+		return "", err
+	}
+	if len(visible) > 0 {
+		return visible[0], nil
+	}
+
+	mounts, err := p.mountpointsFor(ctx, device)
+	if err != nil || len(mounts) == 0 {
+		return "", err
+	}
+	return "", &VolumeError{
+		Op:     opGrowFS,
+		ID:     volID,
+		Reason: "the filesystem on " + strconv.Quote(volID) + " was not grown, because another mount covers every path it is mounted at",
+	}
 }
 
 // e2fsckCorrected is e2fsck's "errors found and fixed" status; with 0 the filesystem may be resized.
@@ -1383,7 +1596,11 @@ func (p *Provider) checkExtFilesystem(ctx context.Context, device string) error 
 	if exitErr, ok := asExitError(err); ok && exitErr.Code == e2fsckCorrected {
 		return nil
 	}
-	return fmt.Errorf("go-blockstore/local: checking the filesystem on %s before growing it: %w", device, err)
+	return &VolumeError{
+		Op:     opCheckFS,
+		Reason: "checking the filesystem on " + device + " before growing it",
+		Err:    err,
+	}
 }
 
 // Snapshot takes a copy-on-write snapshot of the volume.
@@ -1401,22 +1618,20 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 	}
 
 	// The origin's lock covers its snapshots.
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return "", lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, _, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return "", err
 	}
-	if _, exists := lookupLV(lvs, volID); !exists {
-		return "", fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	snapLV := volID + snapSeparator + name
 	if _, exists := lookupLV(lvs, snapLV); exists {
-		return "", fmt.Errorf("%w: snapshot %q of volume %q", common.ErrAlreadyExists, name, volID)
+		return "", &VolumeError{
+			Op:     opTakeSnapshot,
+			ID:     snapLV,
+			Reason: "snapshot " + strconv.Quote(name) + " of volume " + strconv.Quote(volID),
+			Kind:   common.ErrAlreadyExists,
+		}
 	}
 
 	// lvcreate rejects --setautoactivation for snapshots; activation follows the origin.
@@ -1428,7 +1643,7 @@ func (p *Provider) Snapshot(ctx context.Context, volID, name string) (common.Sna
 		p.lvRef(volID),
 	)
 	if err != nil {
-		return "", fmt.Errorf("go-blockstore/local: snapshotting %s: %w", p.lvRef(volID), err)
+		return "", &LVMError{Op: opSnapshot, Ref: p.lvRef(volID), Err: err}
 	}
 	return common.SnapshotID(snapLV), nil
 }
@@ -1452,7 +1667,7 @@ func (p *Provider) ListSnapshots(ctx context.Context, volID string) ([]common.Sn
 		return nil, err
 	}
 	if _, exists := lookupLV(lvs, volID); !exists {
-		return nil, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+		return nil, volumeNotFound(volID)
 	}
 
 	snapshots := make([]common.SnapshotInfo, 0)
@@ -1498,7 +1713,7 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 	}
 	lv, exists := lookupLV(lvs, string(snapID))
 	if !exists || !ownsSnapshot(lv) {
-		return fmt.Errorf("%w: %q", common.ErrSnapshotNotFound, snapID)
+		return snapshotNotFound(string(snapID))
 	}
 	return p.removeLV(ctx, string(snapID))
 }
@@ -1515,14 +1730,13 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, snapID common.SnapshotID)
 // stack whose volumes are the ones people restore from. A caller that means it
 // deletes the snapshots first, which is one more call and an explicit one.
 //
-// The refusal also removes a hazard that used to need careful ordering here.
-// Zeroing an origin that still has a snapshot is copy-on-write's worst case:
-// every block written pushes the block it replaced into the snapshot's CoW
-// area, so the wipe duplicates the very data it is destroying into extents
-// lvremove then frees. Measured on LVM 2.03.16, wiping a 64 MiB origin under
-// one snapshot drove CoW occupancy from 0% to 100% and overflowed the snapshot
-// into an unreadable state. With snapshots refused outright, a wipe can no
-// longer run under one.
+// The refusal also keeps a wipe from ever running under a snapshot. Zeroing an
+// origin that still has one is copy-on-write's worst case: every block written
+// pushes the block it replaced into the snapshot's CoW area, so the wipe
+// duplicates the very data it is destroying into extents lvremove then frees.
+// Measured on LVM 2.03.16, wiping a 64 MiB origin under one snapshot drove CoW
+// occupancy from 0% to 100% and overflowed the snapshot into an unreadable
+// state.
 //
 // With Options.WipeOnDelete the volume is zero-filled first, so its contents do
 // not linger in the free extents LVM hands to the next volume. See the package
@@ -1532,19 +1746,11 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 		return err
 	}
 
-	release, lockErr := p.lockVolumes(ctx, volID)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer release()
-	lvs, err := p.listLVs(ctx)
+	release, lvs, lv, err := p.lockAndFind(ctx, volID)
 	if err != nil {
 		return err
 	}
-	lv, exists := lookupLV(lvs, volID)
-	if !exists {
-		return fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	}
+	defer release()
 
 	// Checked before any teardown: refusing after unmounting and closing the
 	// volume would leave the caller worse off than when it asked, for an
@@ -1557,8 +1763,12 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	}
 	if len(snapshots) > 0 {
 		sort.Strings(snapshots)
-		return fmt.Errorf("volume %q: delete %s first: %w",
-			volID, strings.Join(snapshots, ", "), common.ErrHasSnapshots)
+		return &VolumeError{
+			Op:     opDelete,
+			ID:     volID,
+			Reason: "volume " + strconv.Quote(volID) + ": delete " + strings.Join(snapshots, ", ") + " first",
+			Kind:   common.ErrHasSnapshots,
+		}
 	}
 
 	if lv.active() {
@@ -1576,9 +1786,14 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 		}
 		// An over-mounted mount cannot be unmounted from here; stop the delete.
 		if hidden := excluding(mounts, visible); len(hidden) > 0 {
-			return fmt.Errorf(
-				"go-blockstore/local: volume %q is mounted at %s beneath another filesystem; unmount that first: %w",
-				volID, strings.Join(hidden, ", "), ErrMountedBeneathAnother)
+			return &VolumeError{
+				Op: opDelete,
+				ID: volID,
+				Reason: "volume " + strconv.Quote(volID) + " is mounted at " + strings.Join(hidden, ", ") +
+					" beneath another filesystem",
+				Err:    ErrMountedBeneathAnother,
+				Remedy: "unmount the filesystem on top first",
+			}
 		}
 		for _, target := range deepestFirst(visible) {
 			if err := p.umount(ctx, target); err != nil {
@@ -1593,9 +1808,8 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	wasActive := lv.active()
 
 	if p.wipeOnDelete {
-		// No snapshot can exist here — Delete refused above — so the
-		// copy-on-write ordering this used to need is gone with the hazard that
-		// motivated it. See the godoc.
+		// No snapshot can exist here — Delete refused above — so the wipe needs
+		// no copy-on-write ordering. See the godoc.
 		if err := p.wipe(ctx, volID, wasActive); err != nil {
 			return err
 		}
@@ -1611,13 +1825,13 @@ func (p *Provider) Delete(ctx context.Context, volID string) error {
 	return nil
 }
 
-// wipe zero-fills the LV (not the mapping) with blkdiscard --zeroout; snapshot CoW extents are out of reach. A failure undoes its activation.
+// wipe zero-fills the whole LV (not the mapping) through blockDevices.ZeroOut; snapshot CoW extents are out of reach. A failure undoes its activation.
 func (p *Provider) wipe(ctx context.Context, volID string, wasActive bool) error {
 	if err := p.activate(ctx, volID); err != nil {
 		return err
 	}
 	if err := p.blockDevices.ZeroOut(ctx, p.lvPath(volID), 0); err != nil {
-		wipeErr := fmt.Errorf("go-blockstore/local: wiping %s: %w", p.lvRef(volID), err)
+		wipeErr := &LVMError{Op: opWipe, Ref: p.lvRef(volID), Err: err}
 		if wasActive {
 			return wipeErr
 		}
@@ -1658,7 +1872,11 @@ func (p *Provider) wipe(ctx context.Context, volID string, wasActive bool) error
 // should not outlive the one moment something could catch it. And a volume
 // provisioned before the tag existed carries none, so while detached it still
 // reports its backing size — the old behavior, now scoped to legacy volumes and
-// self-healing, since its next Attach tags it. reportedSize has the detail.
+// self-healing, since its next Attach tags it. detachedSize has the detail.
+//
+// A volume that is detached or deleted during the call takes its device with it.
+// The lookup that fails for that is answered from a second listing: a detached
+// volume, or ErrNotFound.
 func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatus, error) {
 	if err := validateName("volume", volID); err != nil {
 		return common.VolumeStatus{}, err
@@ -1670,29 +1888,34 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 	}
 	lv, exists := lookupLV(lvs, volID)
 	if !exists {
-		return common.VolumeStatus{}, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
+		return common.VolumeStatus{}, volumeNotFound(volID)
+	}
+	if !lv.active() {
+		return p.detachedStatus(volID, lv)
 	}
 
+	status, err := p.activeStatus(ctx, volID, lv)
+	if err != nil {
+		return p.movedStatus(ctx, volID, err)
+	}
+	return status, nil
+}
+
+// activeStatus is Status for a volume that was listed as active.
+func (p *Provider) activeStatus(ctx context.Context, volID string, lv lvInfo) (common.VolumeStatus, error) {
 	device, fsType, err := p.resolveDevice(ctx, volID, lv)
 	if err != nil {
 		return common.VolumeStatus{}, err
 	}
-
-	status := common.VolumeStatus{
-		ID:        volID,
-		State:     common.VolumeStateAvailable,
-		SizeBytes: lv.SizeBytes,
+	size, err := p.activeSize(ctx, volID, lv, fsType)
+	if err != nil {
+		return common.VolumeStatus{}, err
 	}
-	size, sizeErr := p.reportedSize(ctx, volID, lv, fsType)
-	if sizeErr != nil {
-		return common.VolumeStatus{}, sizeErr
-	}
-	status.SizeBytes = size
 
+	status := common.VolumeStatus{ID: volID, State: common.VolumeStateAvailable, SizeBytes: size}
 	if device == "" {
 		return status, nil
 	}
-
 	status.State = common.VolumeStateAttached
 	status.AttachedNodes = []common.NodeID{p.nodeID}
 
@@ -1706,37 +1929,47 @@ func (p *Provider) Status(ctx context.Context, volID string) (common.VolumeStatu
 	return status, nil
 }
 
-// reportedSize is the capacity Status reports: discovered when active (a disagreeing tag is an error), from the tag when detached, the backing size when detached and untagged.
-func (p *Provider) reportedSize(ctx context.Context, volID string, lv lvInfo, fsType string) (int64, error) {
-	if !lv.active() {
-		return p.detachedSize(volID, lv)
+// movedStatus answers for a volume whose lookup failed with cause. Only a volume that is still active failed for a
+// reason of its own, so the cause counts for no other.
+func (p *Provider) movedStatus(ctx context.Context, volID string, cause error) (common.VolumeStatus, error) {
+	current, exists, err := p.currentLV(ctx, volID)
+	switch {
+	case err != nil:
+		return common.VolumeStatus{}, errors.Join(cause, err)
+	case !exists:
+		return common.VolumeStatus{}, volumeNotFound(volID)
+	case current.active():
+		return common.VolumeStatus{}, cause
 	}
+	return p.detachedStatus(volID, current)
+}
 
-	tagged := len(lv.luksHeaderTags()) > 0
+// detachedStatus is Status for a volume that is listed as inactive.
+func (p *Provider) detachedStatus(volID string, lv lvInfo) (common.VolumeStatus, error) {
+	size, err := p.detachedSize(volID, lv)
+	if err != nil {
+		return common.VolumeStatus{}, err
+	}
+	return common.VolumeStatus{ID: volID, State: common.VolumeStateAvailable, SizeBytes: size}, nil
+}
 
+// activeSize is the capacity Status reports for an active volume, as its device shows it: a tag that disagrees is an
+// error.
+func (p *Provider) activeSize(ctx context.Context, volID string, lv lvInfo, fsType string) (int64, error) {
 	if fsType != fsTypeLUKS {
-		// A tag over a non-container: first rule out a concurrent detach.
-		if !tagged {
-			return lv.SizeBytes, nil
+		if tags := lv.luksHeaderTags(); len(tags) > 0 {
+			return 0, &HeaderError{Volume: p.lvRef(volID), Tags: tags, Found: describeFSType(fsType)}
 		}
-		current, exists, listErr := p.currentLV(ctx, volID)
-		switch {
-		case listErr != nil:
-			return 0, listErr
-		case !exists:
-			return 0, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-		case !current.active():
-			// It was detached underneath us. Answered by the detached path
-			// itself, not by something that resembles it.
-			return p.detachedSize(volID, current)
-		}
-		return 0, fmt.Errorf("go-blockstore/local: %s is tagged %q but carries %s, not a LUKS container; "+
-			"something rewrote it out of band or the tag was applied to the wrong volume. "+
-			"Remove the tag with `lvchange --deltag %s %s` once you have established which",
-			p.lvRef(volID), strings.Join(lv.luksHeaderTags(), ", "), describeFSType(fsType),
-			strings.Join(lv.luksHeaderTags(), " --deltag "), p.lvRef(volID))
+		return lv.SizeBytes, nil
 	}
-	return p.usableSize(ctx, volID, lv)
+	offset, err := p.luksDataOffset(ctx, p.lvPath(volID))
+	if err != nil {
+		return 0, err
+	}
+	if err := p.requireTagMatchesHeader(volID, lv, offset); err != nil {
+		return 0, err
+	}
+	return usableBytes(lv.SizeBytes, offset), nil
 }
 
 // currentLV re-reads one volume from the volume group, for the paths that have
@@ -1751,6 +1984,27 @@ func (p *Provider) currentLV(ctx context.Context, volID string) (lvInfo, bool, e
 	return lv, exists, nil
 }
 
+// lockAndFind takes the volume's lock, lists the volume group and looks the
+// volume up. On success the caller holds the lock until it calls release; on an
+// error, ErrNotFound for a missing volume included, the lock is already released.
+func (p *Provider) lockAndFind(ctx context.Context, volID string) (release func(), lvs []lvInfo, lv lvInfo, err error) {
+	release, err = p.lockVolumes(ctx, volID)
+	if err != nil {
+		return nil, nil, lvInfo{}, err
+	}
+	lvs, err = p.listLVs(ctx)
+	if err != nil {
+		release()
+		return nil, nil, lvInfo{}, err
+	}
+	lv, exists := lookupLV(lvs, volID)
+	if !exists {
+		release()
+		return nil, nil, lvInfo{}, volumeNotFound(volID)
+	}
+	return release, lvs, lv, nil
+}
+
 // describeFSType renders what blkid found for an error message, giving the
 // no-signature answer a name rather than printing an empty string.
 func describeFSType(fsType string) string {
@@ -1760,32 +2014,6 @@ func describeFSType(fsType string) string {
 	return fsType
 }
 
-// usableSize reads a just-probed container's header; on failure it re-reads the group: gone is ErrNotFound, detached goes through detachedSize, still active is an error.
-func (p *Provider) usableSize(ctx context.Context, volID string, lv lvInfo) (int64, error) {
-	offset, err := p.luksDataOffset(ctx, p.lvPath(volID))
-	if err == nil {
-		if tagErr := p.requireTagMatchesHeader(volID, lv, offset); tagErr != nil {
-			return 0, tagErr
-		}
-		return usableBytes(lv.SizeBytes, offset), nil
-	}
-
-	lvs, listErr := p.listLVs(ctx)
-	if listErr != nil {
-		return 0, errors.Join(err, listErr)
-	}
-	current, exists := lookupLV(lvs, volID)
-	switch {
-	case !exists:
-		return 0, fmt.Errorf("%w: volume %q", common.ErrNotFound, volID)
-	case !current.active():
-		// Detached underneath the header read: the detached answer.
-		return p.detachedSize(volID, current)
-	default:
-		return 0, err
-	}
-}
-
 // requireTagMatchesHeader refuses a recorded header size that disagrees with the container's; untagged volumes pass, and Attach repairs.
 func (p *Provider) requireTagMatchesHeader(volID string, lv lvInfo, offset int64) error {
 	header, tagged, err := lv.luksHeaderFromTags()
@@ -1793,14 +2021,9 @@ func (p *Provider) requireTagMatchesHeader(volID string, lv lvInfo, offset int64
 	case !tagged:
 		return nil
 	case err != nil:
-		return fmt.Errorf("go-blockstore/local: %s records its LUKS header unreadably: %w; "+
-			"its container really has a %d-byte header. Attach the volume to have it re-recorded",
-			p.lvRef(volID), err, offset)
+		return &HeaderError{Volume: p.lvRef(volID), Actual: offset, Err: err}
 	case header != offset:
-		return fmt.Errorf("go-blockstore/local: %s records a %d-byte LUKS header but its container has a "+
-			"%d-byte one; a detached read of this volume would report its capacity wrongly. "+
-			"Attach the volume to have the tag re-recorded from the container",
-			p.lvRef(volID), header, offset)
+		return &HeaderError{Volume: p.lvRef(volID), Recorded: header, Actual: offset}
 	}
 	return nil
 }
@@ -1810,9 +2033,7 @@ func (p *Provider) detachedSize(volID string, lv lvInfo) (int64, error) {
 	header, tagged, err := lv.luksHeaderFromTags()
 	switch {
 	case err != nil:
-		return 0, fmt.Errorf("go-blockstore/local: %s records its LUKS header unreadably: %w; "+
-			"attach the volume to have it re-recorded from the container itself",
-			p.lvRef(volID), err)
+		return 0, &HeaderError{Volume: p.lvRef(volID), Err: err}
 	case tagged:
 		return usableBytes(lv.SizeBytes, header), nil
 	default:
@@ -1826,13 +2047,13 @@ func (p *Provider) attachedDevice(ctx context.Context, volID string, lv lvInfo) 
 	return device, err
 }
 
-// resolveDevice is attachedDevice plus blkid's fsType for the LV ("" when inactive), so Status probes once.
+// resolveDevice is attachedDevice plus blkid's fsType for the LV ("" when inactive), so Status does not probe again.
 func (p *Provider) resolveDevice(ctx context.Context, volID string, lv lvInfo) (device, fsType string, err error) {
 	if !lv.active() {
 		return "", "", nil
 	}
 
-	fsType, err = p.probeFSType(ctx, p.lvPath(volID))
+	fsType, err = p.settledFSType(ctx, p.lvPath(volID))
 	if err != nil {
 		return "", "", err
 	}
@@ -1855,8 +2076,12 @@ func (p *Provider) checkNode(node common.NodeID) error {
 	if node == "" || node == p.nodeID {
 		return nil
 	}
-	return fmt.Errorf("%w: the local provider manages volume group %q on node %q and cannot act on node %q",
-		common.ErrUnsupported, p.volumeGroup, p.nodeID, node)
+	return &VolumeError{
+		Op: opCheckNode,
+		Reason: "the local provider manages volume group " + strconv.Quote(p.volumeGroup) + " on node " +
+			strconv.Quote(string(p.nodeID)) + " and cannot act on node " + strconv.Quote(string(node)),
+		Kind: common.ErrUnsupported,
+	}
 }
 
 // validateSnapshotID checks that an ID is one this provider composed and that
@@ -1864,7 +2089,10 @@ func (p *Provider) checkNode(node common.NodeID) error {
 func validateSnapshotID(snapID common.SnapshotID) error {
 	volID, name, ok := splitSnapshotID(string(snapID))
 	if !ok {
-		return fmt.Errorf("%w: snapshot id %q is not of the form <volume>%s<snapshot>", common.ErrInvalidArgument, snapID, snapSeparator)
+		return &common.ArgumentError{
+			Name:   "snapshot id",
+			Reason: "snapshot id " + strconv.Quote(string(snapID)) + " is not of the form <volume>" + snapSeparator + "<snapshot>",
+		}
 	}
 	if err := validateName("volume", volID); err != nil {
 		return err

@@ -18,12 +18,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 )
 
 func TestListLVsParsesTheReport(t *testing.T) {
@@ -305,6 +307,24 @@ func TestParseLVNumberRefusesUnrepresentableSizes(t *testing.T) {
 	}
 }
 
+// TestRecordMappingOwnerKeepsItsOwnTagAmongSeveral: the current record is not
+// deleted and added again in the lvchange that removes a stale one beside it.
+func TestRecordMappingOwnerKeepsItsOwnTagAmongSeveral(t *testing.T) {
+	runner := newFakeRunner().
+		withLVs(lvFixture{
+			Name: "data", SizeBytes: gib, Active: true,
+			Tags: []string{unlockedBy(thisNode, priorBoot), unlockedBy(thisNode, thisBoot)},
+		}).
+		withBlkid(map[string]string{"/dev/vg0/data": fsTypeLUKS})
+	p := newTestProvider(t, runner, withKey, onBoot(thisBoot))
+
+	if _, err := p.Attach(context.Background(), "data", "node-a"); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	assertLine(t, runner, "lvchange --deltag "+unlockedBy(thisNode, priorBoot)+
+		" --addtag "+unlockedBy(thisNode, thisBoot)+" vg0/data")
+}
+
 func TestProbeFSTypeParsesBlkidExport(t *testing.T) {
 	runner := newFakeRunner().on("blkid", func([]string, []byte) ([]byte, error) {
 		return []byte("DEVNAME=/dev/vg0/data\nUUID=6a5b\nTYPE=xfs\nUSAGE=filesystem\n"), nil
@@ -362,11 +382,24 @@ func TestProbeFSTypeTreatsNoSignatureAsEmpty(t *testing.T) {
 	}
 }
 
+// TestProbeFSTypeRefusesADeviceBlkidCouldNotOpen: the exit status is that of a raw device, and the text is not.
+func TestProbeFSTypeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
+	runner := newFakeRunner().fail("blkid", blkidNoSignature, "blkid: error: /dev/vg0/data: Permission denied")
+	p := newTestProvider(t, runner)
+
+	fsType, err := p.probeFSType(context.Background(), "/dev/vg0/data")
+	var failed *LVMError
+	if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != "/dev/vg0/data" {
+		t.Errorf("probeFSType = %q, %v, want an LVMError for /dev/vg0/data", fsType, err)
+	}
+}
+
 // TestProbeFSTypeOnlyAcceptsTheNotFoundStatus checks that "no filesystem here"
 // is read from blkid's one status that means it, not from any failure at all.
-// Exit 8 is the dangerous one: it means low-level probing found an ambivalent
-// result — two signatures on one device — and reporting that as a raw device
-// would let Attach hand back an encrypted volume as though it were plain.
+// Exit 8 is what the manual page gives for an ambivalent result of the low-level
+// probe, such as two signatures on one device. util-linux 2.41 exits with 2 there
+// and says nothing, so settledFSType asks wipefs as well; a version that does
+// exit with 8 must not have it read as a raw device.
 func TestProbeFSTypeOnlyAcceptsTheNotFoundStatus(t *testing.T) {
 	for _, code := range []int{1, 4, 8} {
 		runner := newFakeRunner()
@@ -457,12 +490,22 @@ func TestMountpointsForOnAnEmptyDevice(t *testing.T) {
 	runner := newFakeRunner().withMounts(map[string][]string{"/dev/vg0/data": {"/mnt/data"}})
 	p := newTestProvider(t, runner)
 
-	mounts, err := p.mountpointsFor(context.Background(), "")
-	if err != nil {
-		t.Fatalf("mountpointsFor: %v", err)
-	}
-	if len(mounts) != 0 {
-		t.Fatalf("mountpointsFor = %v, want none", mounts)
+	for name, lookup := range map[string]func(context.Context, string) ([]string, error){
+		"mountpointsFor":        p.mountpointsFor,
+		"visibleMountpointsFor": p.visibleMountpointsFor,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mounts, err := lookup(context.Background(), "")
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if mounts == nil {
+				t.Fatalf("%s = nil, want an empty slice", name)
+			}
+			if len(mounts) != 0 {
+				t.Fatalf("%s = %v, want none", name, mounts)
+			}
+		})
 	}
 }
 
@@ -590,6 +633,77 @@ func TestXFSGrowFailurePropagates(t *testing.T) {
 
 	if err := p.Resize(context.Background(), "data", 2*gib); err == nil {
 		t.Fatal("Resize succeeded despite a failing xfs_growfs")
+	}
+}
+
+// TestResizeGrowsOnlyWhereTheVolumeIsVisible: a covered path belongs to the
+// filesystem on top of it, so Resize takes a visible path or refuses.
+func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {
+	const device = "/dev/vg0/data"
+	for name, tc := range map[string]struct {
+		fsType  string
+		mounts  []string
+		wantRan string
+	}{
+		"xfs with a visible path":   {fsType: "xfs", mounts: []string{"/mnt/covered", "/mnt/data"}, wantRan: "xfs_growfs /mnt/data"},
+		"ext4 with a visible path":  {fsType: "ext4", mounts: []string{"/mnt/covered", "/mnt/data"}, wantRan: "resize2fs " + device},
+		"xfs with no visible path":  {fsType: "xfs", mounts: []string{"/mnt/covered"}},
+		"ext4 with no visible path": {fsType: "ext4", mounts: []string{"/mnt/covered"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{device: tc.fsType}).
+				withMounts(map[string][]string{device: tc.mounts}).
+				overMount("/mnt/covered", "/dev/other")
+			p := newTestProvider(t, runner)
+
+			err := p.Resize(context.Background(), "data", 2*gib)
+			if tc.wantRan != "" {
+				if err != nil {
+					t.Fatalf("Resize: %v", err)
+				}
+				assertLine(t, runner, tc.wantRan)
+				return
+			}
+
+			var refused *VolumeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("Resize = %v, want a *VolumeError refusing the grow", err)
+			}
+			runner.mustNotRun(t, "xfs_growfs")
+			runner.mustNotRun(t, "resize2fs")
+			runner.mustNotRun(t, "e2fsck")
+		})
+	}
+}
+
+// TestResizeLeavesAFilesystemItCannotGrowAlone: with no tool to run, where the volume is mounted
+// does not matter, so neither a covered path nor an unreadable mount table fails the Resize.
+func TestResizeLeavesAFilesystemItCannotGrowAlone(t *testing.T) {
+	const device = "/dev/vg0/data"
+	for name, prepare := range map[string]func(*fakeRunner){
+		"the only mount is covered": func(r *fakeRunner) {
+			r.withMounts(map[string][]string{device: {"/mnt/covered"}}).overMount("/mnt/covered", "/dev/other")
+		},
+		"the mount table cannot be read": func(r *fakeRunner) {
+			r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().
+				withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
+				withBlkid(map[string]string{device: "f2fs"})
+			prepare(runner)
+			p := newTestProvider(t, runner)
+
+			if err := p.Resize(context.Background(), "data", 2*gib); err != nil {
+				t.Fatalf("Resize = %v, want nil: this driver grows no f2fs", err)
+			}
+			for _, tool := range []string{"xfs_growfs", "resize2fs", "e2fsck"} {
+				runner.mustNotRun(t, tool)
+			}
+		})
 	}
 }
 

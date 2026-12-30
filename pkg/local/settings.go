@@ -21,6 +21,7 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
 // Settings keys accepted by NewFromSettings.
@@ -127,7 +128,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		return nil, fmt.Errorf("%w: unrecognized setting(s) %s", common.ErrInvalidArgument, strings.Join(unknown, ", "))
+		return nil, &common.ArgumentError{
+			Name:   unknown[0],
+			Reason: "unrecognized setting(s) " + strings.Join(unknown, ", "),
+		}
 	}
 
 	opts := Options{
@@ -139,7 +143,10 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingEncrypted]; ok && raw != "" {
 		encrypted, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s=%q is not a boolean", common.ErrInvalidArgument, SettingEncrypted, raw)
+			return nil, &common.ArgumentError{
+				Name:   SettingEncrypted,
+				Reason: fmt.Sprintf("%s=%q is not a boolean", SettingEncrypted, raw),
+			}
 		}
 		opts.Encrypted = encrypted
 	}
@@ -147,45 +154,55 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	if raw, ok := settings[SettingWipeOnDelete]; ok && raw != "" {
 		wipe, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s=%q is not a boolean", common.ErrInvalidArgument, SettingWipeOnDelete, raw)
+			return nil, &common.ArgumentError{
+				Name:   SettingWipeOnDelete,
+				Reason: fmt.Sprintf("%s=%q is not a boolean", SettingWipeOnDelete, raw),
+			}
 		}
 		opts.WipeOnDelete = wipe
 	}
 
 	if raw, ok := settings[SettingPreflight]; ok && raw != "" {
-		mode, known := preflightModeNames[raw]
+		mode, known := preflight.ParseMode(raw)
 		if !known {
-			return nil, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflightModeSpellings(), ", "))
+			return nil, &common.ArgumentError{
+				Name:   SettingPreflight,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", ")),
+			}
 		}
-		opts.Preflight = mode
+		opts.Preflight = PreflightMode(mode)
 	}
 
 	if raw, ok := settings[SettingMountPropagation]; ok && raw != "" {
 		policy, known := mountguard.Parse(raw)
 		if !known {
-			return nil, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingMountPropagation, raw, strings.Join(mountPropagationSpellings(), ", "))
+			return nil, &common.ArgumentError{
+				Name:   SettingMountPropagation,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingMountPropagation, raw, strings.Join(mountPropagationSpellings(), ", ")),
+			}
 		}
 		opts.MountPropagation = policy
 	}
 
 	if path := settings[SettingLUKSKeyFile]; path != "" {
-		opts.KeyProvider = FileKeyProvider(path)
-		// Kept so the provider can prove the key file is outside the paths it
-		// hands to a workload. The KeyProvider closes over the path and cannot
-		// be asked for it afterwards.
-		opts.luksKeyFile = path
+		// As a path and not as a KeyProvider, so that New can check where the file is.
+		opts.LUKSKeyFile = path
 	}
 
 	if raw, ok := settings[SettingSnapshotCoWPercent]; ok && raw != "" {
 		pct, err := strconv.Atoi(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s=%q is not an integer", common.ErrInvalidArgument, SettingSnapshotCoWPercent, raw)
+			return nil, &common.ArgumentError{
+				Name:   SettingSnapshotCoWPercent,
+				Reason: fmt.Sprintf("%s=%q is not an integer", SettingSnapshotCoWPercent, raw),
+			}
 		}
 		// An explicit 0 is out of range here; in Options zero means the default.
 		if pct < 1 || pct > 100 {
-			return nil, fmt.Errorf("%w: %s=%d is outside 1-100", common.ErrInvalidArgument, SettingSnapshotCoWPercent, pct)
+			return nil, &common.ArgumentError{
+				Name:   SettingSnapshotCoWPercent,
+				Reason: fmt.Sprintf("%s=%d is outside 1-100", SettingSnapshotCoWPercent, pct),
+			}
 		}
 		opts.SnapshotCoWPercent = pct
 	}

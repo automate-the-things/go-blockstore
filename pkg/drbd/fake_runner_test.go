@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	enclave "github.com/jeremyhahn/go-enclave"
 
@@ -46,6 +47,8 @@ type fakeRunner struct {
 	mu        sync.Mutex
 	responses map[string]*fakeResponse
 	calls     []fakeCall
+	// signals are closed the first time their command runs; see ranSignal.
+	signals map[string]chan struct{}
 
 	// The kernel mount table this provider sees: device path to the paths it
 	// is mounted at, and the error to report instead of an answer.
@@ -57,11 +60,16 @@ type fakeRunner struct {
 	// resolves a device to its major:minor by stat(2) BEFORE reading the
 	// table, so a path that is not there is a *mountinfo.DeviceError wrapping
 	// ENOENT, not an empty answer — and a plaintext mapping that is closed is
-	// exactly such a path. A fake that answered "not mounted" for any string
-	// masked that (#69 review).
+	// exactly such a path. A fake that answers "not mounted" for any string
+	// masks that.
 	absentDevices map[string]bool
 	tableLookups  int
 	tableHook     func()
+
+	// numbers and numberErrs are the device numbers of paths that do not have the default one, and the failures to
+	// read one.
+	numbers    map[string][2]uint32
+	numberErrs map[string]error
 
 	// The propagation half of the mount table: what the kernel would report
 	// for a mount, the identity it would give that mount, and a hook that runs
@@ -170,6 +178,72 @@ func (r *fakeResponse) then(hook func()) *fakeResponse {
 	return r
 }
 
+// ranSignal returns a channel that is closed the next time this exact command
+// runs, once the call is in the log. Ask for it before starting whatever might
+// run the command: a run that has already happened is not reported.
+func (f *fakeRunner) ranSignal(name string, args ...string) <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := runnerKey(name, args...)
+	if ran, waiting := f.signals[key]; waiting {
+		return ran
+	}
+	if f.signals == nil {
+		f.signals = make(map[string]chan struct{})
+	}
+	ran := make(chan struct{})
+	f.signals[key] = ran
+	return ran
+}
+
+// lockDeadline bounds the wait for a competitor; it is reached only when the test is broken.
+const lockDeadline = 10 * time.Second
+
+// contendedLocker is a provider lock that signals the first caller it keeps waiting.
+type contendedLocker struct {
+	mu        sync.Mutex
+	once      sync.Once
+	contended chan struct{}
+}
+
+// watchLock replaces the provider's lock. Call it before any goroutine uses the provider.
+func watchLock(p *Provider) *contendedLocker {
+	l := &contendedLocker{contended: make(chan struct{})}
+	p.mu = l
+	return l
+}
+
+func (l *contendedLocker) Lock() {
+	if l.mu.TryLock() {
+		return
+	}
+	l.once.Do(func() { close(l.contended) })
+	l.mu.Lock()
+}
+
+func (l *contendedLocker) Unlock() { l.mu.Unlock() }
+
+// keptOut waits until a competitor is waiting for the lock, and returns "" then. It returns broken
+// when the competitor's step ran instead, and says so when the competitor did neither.
+func (l *contendedLocker) keptOut(ran <-chan struct{}, broken string) string {
+	deadline := time.NewTimer(lockDeadline)
+	defer deadline.Stop()
+	select {
+	case <-ran:
+		return broken
+	case <-l.contended:
+	case <-deadline.C:
+		return "the competitor neither ran nor reached the lock within " + lockDeadline.String()
+	}
+	// A step taken before the lock leaves both signals set, and select picks either.
+	select {
+	case <-ran:
+		return broken
+	default:
+		return ""
+	}
+}
+
 func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -178,7 +252,12 @@ func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]by
 	f.mu.Lock()
 	call := fakeCall{Name: name, Args: append([]string(nil), args...)}
 	f.calls = append(f.calls, call)
-	r, ok := f.responses[runnerKey(name, args...)]
+	key := runnerKey(name, args...)
+	if ran, waiting := f.signals[key]; waiting {
+		close(ran)
+		delete(f.signals, key)
+	}
+	r, ok := f.responses[key]
 	if ok {
 		r.count++
 	}
@@ -253,6 +332,39 @@ func (f *fakeRunner) devicePresent(device string) *fakeRunner {
 	defer f.mu.Unlock()
 	delete(f.absentDevices, device)
 	return f
+}
+
+// deviceNumber stands in for mountinfo.DeviceNumber: the host does not have the paths of these tests.
+func (f *fakeRunner) deviceNumber(device string) (major, minor uint32, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.numberErrs[device]; err != nil {
+		return 0, 0, &mountinfo.DeviceError{Path: device, Err: err}
+	}
+	if number, ok := f.numbers[device]; ok {
+		return number[0], number[1], nil
+	}
+	return 147, 0, nil
+}
+
+// replaceDevice puts another device behind the path.
+func (f *fakeRunner) replaceDevice(device string, major, minor uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.numbers == nil {
+		f.numbers = make(map[string][2]uint32)
+	}
+	f.numbers[device] = [2]uint32{major, minor}
+}
+
+// failDeviceNumber makes the number of the path unreadable; nil makes it readable again.
+func (f *fakeRunner) failDeviceNumber(device string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.numberErrs == nil {
+		f.numberErrs = make(map[string]error)
+	}
+	f.numberErrs[device] = err
 }
 
 // MountPointsFor returns where the device is mounted.
@@ -579,9 +691,9 @@ func testSettings(t *testing.T) map[string]string {
 		SettingConfigDir:   filepath.Join(dir, "drbd.d"),
 		SettingStateDir:    filepath.Join(dir, "state"),
 		SettingNodeName:    testNode,
-		SettingNodeAddress: "10.10.0.1",
+		SettingNodeAddress: "192.0.2.1",
 		SettingPeerNode:    testPeer,
-		SettingPeerAddress: "10.10.0.2",
+		SettingPeerAddress: "192.0.2.2",
 
 		// The startup privilege checks are off across the unit suite because
 		// these tests are about CONFIGURATION, RESOURCE RENDERING and the
@@ -635,6 +747,7 @@ func newTestProviderWith(t *testing.T, tweak func(map[string]string)) (*Provider
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	p.deviceNumber = r.deviceNumber
 	return p, r, m
 }
 
@@ -712,6 +825,14 @@ func (f *fakeRunner) scriptMount(dev, target string) {
 		return
 	}
 	f.mounted[dev] = []string{target}
+}
+
+// scriptMounts mounts a device at several targets, oldest first.
+func (f *fakeRunner) scriptMounts(dev string, targets ...string) {
+	f.scriptMount(dev, "")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mounted[dev] = targets
 }
 
 // scriptStatus scripts the one drbdsetup invocation this package makes.

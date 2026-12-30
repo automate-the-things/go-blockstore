@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -26,10 +27,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jeremyhahn/go-blockstore/internal/blkdev"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
@@ -710,6 +711,7 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 	p, r := newTestProvider(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	inWindow := make(chan struct{})
 	release := make(chan struct{})
@@ -725,6 +727,8 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
 	r.on(binDRBDAdm, "up", testVolume).returns("")
 
+	broughtUp := r.ranSignal(binDRBDAdm, "up", testVolume)
+
 	deleteErr := make(chan error, 1)
 	go func() { deleteErr <- p.Delete(context.Background(), testVolume) }()
 	<-inWindow
@@ -735,13 +739,9 @@ func TestAttachCannotLandInsideDeletesWindow(t *testing.T) {
 		attachErr <- err
 	}()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "drbdadm up vol1") >= 0 {
-			close(release)
-			t.Fatalf("the resource was brought up while a delete sat between its status probe "+
-				"and its lvremove:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if why := lock.keptOut(broughtUp, "the resource was brought up while a delete sat between its status probe and its lvremove"); why != "" {
+		close(release)
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -802,6 +802,7 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	p, r := newTestProvider(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	inWindow := make(chan struct{})
 	release := make(chan struct{})
@@ -817,6 +818,8 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	r.on(binDRBDAdm, "down", testVolume).returns("")
 	r.on(binDRBDAdm, "primary", testVolume).returns("")
 
+	promoted := r.ranSignal(binDRBDAdm, "primary", testVolume)
+
 	detachErr := make(chan error, 1)
 	go func() { detachErr <- p.Detach(context.Background(), testVolume, testNode) }()
 	<-inWindow
@@ -824,13 +827,9 @@ func TestPromoteCannotLandInsideDetachsWindow(t *testing.T) {
 	promoteErr := make(chan error, 1)
 	go func() { promoteErr <- p.Promote(context.Background(), testVolume) }()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "drbdadm primary vol1") >= 0 {
-			close(release)
-			t.Fatalf("the volume was promoted while a detach sat between its role check "+
-				"and its teardown:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if why := lock.keptOut(promoted, "the volume was promoted while a detach sat between its role check and its teardown"); why != "" {
+		close(release)
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -875,7 +874,7 @@ func TestMountFormatsAnEmptyDevice(t *testing.T) {
 	r.reset()
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
-	r.on(binBlkid, "-p", "-o", "export", "/dev/drbd0").fails(blkidNoSig, "")
+	r.blkidEmpty("/dev/drbd0")
 	r.on("mkfs.ext4", "-q", "/dev/drbd0").returns("")
 
 	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{Flags: []string{"noatime"}}); err != nil {
@@ -915,6 +914,265 @@ func TestMountDoesNotFormatWhenProbingFails(t *testing.T) {
 	}
 	r.assertNotRan(t, "mkfs")
 	assertNoMount(t, m)
+}
+
+// TestMountDoesNotFormatADeviceBlkidCouldNotOpen: that failure has the exit status of an empty device.
+func TestMountDoesNotFormatADeviceBlkidCouldNotOpen(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidCannotOpen(devicePath(0))
+	r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+	assertFailedOpen(t, p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}))
+	r.assertNotRan(t, "mkfs")
+	assertNoMount(t, m)
+}
+
+// TestMountFormatsNoDeviceItDidNotSee: blkid is as silent about a missing device as about an empty one.
+func TestMountFormatsNoDeviceItDidNotSee(t *testing.T) {
+	for name, unseen := range unseenDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			unseen.script(r, devicePath(0))
+			r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			assertUnseen(t, err, devicePath(0), unseen.cause)
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestMountFormatsNoMountedDevice: a mounted device carries a filesystem, also one that blkid does not know.
+func TestMountFormatsNoMountedDevice(t *testing.T) {
+	for name, script := range mountedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			script(r, devicePath(0))
+			r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "xfs"})
+			assertMountedRefusal(t, err, devicePath(0))
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != "ext4" {
+				t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestMountFormatsNoDeviceWithSignatures: blkid is as silent about conflicting signatures as about an empty device.
+func TestMountFormatsNoDeviceWithSignatures(t *testing.T) {
+	for name, signed := range signedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			signed.script(r, devicePath(0))
+			r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "xfs"})
+			signed.check(t, err, devicePath(0))
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != "ext4" {
+				t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestMountFormatsNoDeviceThatChanged: another device behind the path is not the one that was found empty.
+func TestMountFormatsNoDeviceThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		for _, readOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read-only %v", name, readOnly), func(t *testing.T) {
+				p, r, m := newTestProviderWithMounter(t)
+				provision(t, p, r, defaultSpec())
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				changed.script(r, devicePath(0))
+				r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "xfs", ReadOnly: readOnly})
+				assertChangedRefusal(t, err, devicePath(0), changed.cause)
+				r.assertNotRan(t, "mkfs")
+				assertNoMount(t, m)
+				meta, err := p.loadMeta(testVolume)
+				if err != nil {
+					t.Fatalf("loadMeta: %v", err)
+				}
+				if meta.FSType != "ext4" {
+					t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+				}
+			})
+		}
+	}
+}
+
+// TestAChangedDeviceKeepsTheEarlierAnswers: what the checks found is still said first, so callers that tell those
+// answers apart see no other one.
+func TestAChangedDeviceKeepsTheEarlierAnswers(t *testing.T) {
+	dev := devicePath(0)
+	replaced := func(r *fakeRunner) func() { return func() { r.replaceDevice(dev, 147, 9) } }
+	for name, tc := range map[string]struct {
+		script func(r *fakeRunner)
+		check  func(t *testing.T, err error)
+	}{
+		"gone": {
+			script: func(r *fakeRunner) {
+				r.wipefsLists(dev).returns("").then(func() {
+					r.deviceAbsent(dev)
+					r.failDeviceNumber(dev, os.ErrNotExist)
+				})
+			},
+			check: func(t *testing.T, err error) { assertUnseen(t, err, dev, os.ErrNotExist) },
+		},
+		"mounted": {
+			script: func(r *fakeRunner) {
+				r.wipefsLists(dev).returns("").then(func() {
+					replaced(r)()
+					r.scriptMount(dev, "/mnt/elsewhere")
+				})
+			},
+			check: func(t *testing.T, err error) { assertMountedRefusal(t, err, dev) },
+		},
+		"signed": {
+			script: func(r *fakeRunner) { r.wipefsLists(dev).returns("drbd0 0x8000 jfs\n").then(replaced(r)) },
+			check:  func(t *testing.T, err error) { assertSignedRefusal(t, err, dev) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidEmpty(dev)
+			tc.script(r)
+
+			tc.check(t, p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}))
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestNewReadsTheDeviceNumberOfTheHost: every other test replaces the function that New sets.
+func TestNewReadsTheDeviceNumberOfTheHost(t *testing.T) {
+	p, err := New(testSettings(t), WithRunner(newFakeRunner(t)), WithSecretProvider(testSecretProvider))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	dir := t.TempDir()
+	var failed *mountinfo.DeviceError
+	if _, _, err := p.deviceNumber(dir); !errors.As(err, &failed) || failed.Path != dir {
+		t.Errorf("the device number of a directory = %v, want a mountinfo.DeviceError for %s", err, dir)
+	}
+}
+
+// TestMountListsSignaturesLastBeforeTheFormat: what lands on the device after the listing is formatted over, so only
+// the second lookup of the mount table comes between them.
+func TestMountListsSignaturesLastBeforeTheFormat(t *testing.T) {
+	p, r, _ := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidEmpty(devicePath(0))
+	lookups := 0
+	r.wipefsLists(devicePath(0)).returns("").then(func() { lookups = r.mountLookups() })
+	r.on("mkfs.ext4", "-q", devicePath(0)).returns("").then(func() {
+		if got := r.mountLookups(); lookups != 1 || got != 2 {
+			t.Errorf("mount table lookups: %d before wipefs and %d before mkfs, want 1 and 2", lookups, got)
+		}
+	})
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	assertOrder(t, r,
+		"blkid -p -o export "+devicePath(0),
+		"blkid -p -o export "+devicePath(0),
+		"wipefs --no-act --noheadings "+devicePath(0),
+		"mkfs.ext4 -q "+devicePath(0),
+	)
+}
+
+// TestMountReadsAMountedDeviceTheRepeatRecognizes: a mount stops only the format, and there is none to stop.
+func TestMountReadsAMountedDeviceTheRepeatRecognizes(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidAppears(devicePath(0), "xfs")
+	r.scriptMount(devicePath(0), "/mnt/elsewhere")
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	r.assertNotRan(t, "mkfs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "xfs", 0, "")
+}
+
+// TestMountReadsADeviceThatAppearsAfterTheProbe: the silence was about its absence, so its filesystem is mounted.
+func TestMountReadsADeviceThatAppearsAfterTheProbe(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidAppears(devicePath(0), "xfs")
+	r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	r.assertNotRan(t, "mkfs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "xfs", 0, "")
+}
+
+// TestMountOfAFilesystemNeedsNoMountTable: only a format needs to know that the device was there.
+func TestMountOfAFilesystemNeedsNoMountTable(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
+	r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	if got := r.mountLookups(); got != 0 {
+		t.Errorf("the mount table was consulted %d times for a device with a filesystem", got)
+	}
+	assertMounted(t, m, devicePath(0), testMountPoint, "ext4", 0, "")
 }
 
 func TestMountReadOnly(t *testing.T) {
@@ -1071,6 +1329,60 @@ func TestUnmountFailsClosedWhenTheMountTableItselfIsMissing(t *testing.T) {
 	assertNoUnmount(t, m)
 }
 
+// outsideTable is a MountTable as a caller outside this module can write it; lookup answers for the device
+// it is given.
+type outsideTable struct {
+	lookup func(device string) error
+}
+
+func (o outsideTable) MountPointsFor(_ context.Context, device string) ([]string, error) {
+	return nil, o.lookup(device)
+}
+
+func (o outsideTable) VisibleMountPointsFor(_ context.Context, device string) ([]string, error) {
+	return nil, o.lookup(device)
+}
+
+// TestATableFromOutsideReportsAMissingDevice: a path error that names the device means that it is not
+// mounted; any other missing file means that nothing was looked up.
+func TestATableFromOutsideReportsAMissingDevice(t *testing.T) {
+	missing := func(path string) error {
+		return &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+	}
+	for name, tc := range map[string]struct {
+		lookup  func(device string) error
+		refuses bool
+	}{
+		"a path error of the device": {lookup: missing},
+		"the same, wrapped once more": {
+			lookup: func(device string) error { return fmt.Errorf("looking up mounts: %w", missing(device)) },
+		},
+		"a path error of the mount table": {
+			lookup: func(string) error { return missing("/proc/self/mountinfo") }, refuses: true,
+		},
+		"a bare os.ErrNotExist": {
+			lookup: func(string) error { return os.ErrNotExist }, refuses: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			p.mountTable = outsideTable{tc.lookup}
+
+			err := p.Unmount(context.Background(), testVolume, testMountPoint)
+			var failed *DeviceError
+			switch {
+			case !tc.refuses && err != nil:
+				t.Errorf("Unmount with the device gone = %v, want nil", err)
+			case tc.refuses && (!errors.As(err, &failed) || failed.Op != opLookupMounts || !errors.Is(err, os.ErrNotExist)):
+				t.Errorf("Unmount = %v, want the failed lookup with its cause", err)
+			}
+			assertNoUnmount(t, m)
+		})
+	}
+}
+
 // TestUnmountLeavesAnOverMountedTargetAlone: a target over-mounted by something else is not unmounted.
 func TestUnmountLeavesAnOverMountedTargetAlone(t *testing.T) {
 	p, r, m := newTestProviderWithMounter(t)
@@ -1114,6 +1426,7 @@ func TestResize(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	newSize := testSize * 2
 	r.scriptLVS(lvsJSON(lvEntry{
@@ -1173,6 +1486,7 @@ func TestResizeRepeatFinishesTheFilesystem(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	// The device is already at the recorded size — the state a first attempt
 	// leaves when its filesystem grow failed.
@@ -1246,6 +1560,7 @@ func TestResizeAttemptsTheLargestRepresentableSize(t *testing.T) {
 	limit := maxDataBytes(testExtentSize, false)
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 	r.scriptLVS(lvsJSON(lvEntry{
 		Name: testVolume, VG: testVG,
 		Size:       strconv.FormatInt(roundUpTo(backingBytes(testSize, false), testExtentSize), 10),
@@ -2110,6 +2425,7 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 	p, r := newTestProvider(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	inWindow := make(chan struct{})
 	release := make(chan struct{})
@@ -2128,6 +2444,8 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 		"--extents", "20%ORIGIN", "vg0/vol1").returns("")
 	r.on(binDRBDAdm, "secondary", testVolume).returns("")
 
+	demoted := r.ranSignal(binDRBDAdm, "secondary", testVolume)
+
 	snapErr := make(chan error, 1)
 	go func() {
 		_, err := p.Snapshot(context.Background(), testVolume, "nightly")
@@ -2138,17 +2456,11 @@ func TestDemoteCannotLandInsideSnapshotsWindow(t *testing.T) {
 	demoteErr := make(chan error, 1)
 	go func() { demoteErr <- p.Demote(context.Background(), testVolume) }()
 
-	// The demotion is now racing a snapshot that is parked mid-window. Held
-	// off by the lock it cannot reach drbdadm at all; unserialized it gets
-	// there as soon as the goroutine is scheduled, which is far inside this
-	// window — that asymmetry is what makes removing the lock fail the test.
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if i := indexOfCommand(r.commands(), "drbdadm secondary vol1"); i >= 0 {
-			close(release)
-			t.Fatalf("the volume was demoted while a snapshot sat between its Primary check "+
-				"and its lvcreate:\n  %s", strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	// The demotion is now racing a snapshot that is parked mid-window: it either
+	// waits for the lock or reaches drbdadm.
+	if why := lock.keptOut(demoted, "the volume was demoted while a snapshot sat between its Primary check and its lvcreate"); why != "" {
+		close(release)
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -2559,6 +2871,7 @@ func TestNonPrefixedLabelsPassThrough(t *testing.T) {
 // TestProvisionDoesNotPublishUntilComplete: lock-free readers see no volume mid-provision, and Attach waits for it.
 func TestProvisionDoesNotPublishUntilComplete(t *testing.T) {
 	p, r := newTestProvider(t)
+	lock := watchLock(p)
 	r.scriptProvision(testVolume, testSize)
 	// Provision leaves the resource up, so the waiting Attach converges.
 	r.scriptStatus(secondaryStatus(testVolume, 0))
@@ -2582,13 +2895,10 @@ func TestProvisionDoesNotPublishUntilComplete(t *testing.T) {
 				_, attachErr = p.Attach(context.Background(), testVolume, testNode)
 				close(attachDone)
 			}()
-			// Long enough for that goroutine to reach the lock. It must not get
-			// past it while this hook — and so the provision — is still running.
-			time.Sleep(50 * time.Millisecond)
-			select {
-			case <-attachDone:
-				t.Errorf("Attach completed with %v while the provision still held the lock", attachErr)
-			default:
+			// It must not get past the lock while this hook — and so the
+			// provision — is still running.
+			if why := lock.keptOut(attachDone, "Attach completed while the provision was still running"); why != "" {
+				t.Error(why)
 			}
 		})
 
@@ -2743,6 +3053,7 @@ func TestResizeConvergesAfterAPartialFailure(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	newSize := testSize * 2
 	// The backing volume is already at the target; only the record is behind.
@@ -2796,7 +3107,7 @@ func TestMountReadOnlyDoesNotFormat(t *testing.T) {
 	r.reset()
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
-	r.on(binBlkid, "-p", "-o", "export", "/dev/drbd0").fails(blkidNoSig, "")
+	r.blkidEmpty("/dev/drbd0")
 
 	err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true})
 	if !errors.Is(err, common.ErrInvalidArgument) {
@@ -2804,6 +3115,80 @@ func TestMountReadOnlyDoesNotFormat(t *testing.T) {
 	}
 	r.assertNotRan(t, "mkfs")
 	assertNoMount(t, m)
+}
+
+// TestMountReadOnlyCallsNoDeviceEmptyOnSilence: the advice to mount it read-write once would have a device formatted
+// or fail again, so only a device that is confirmed empty gets it.
+func TestMountReadOnlyCallsNoDeviceEmptyOnSilence(t *testing.T) {
+	type refusal struct {
+		script func(r *fakeRunner, dev string)
+		check  func(t *testing.T, err error, dev string)
+	}
+	tests := map[string]refusal{}
+	for name, unseen := range unseenDevices {
+		tests["unseen: "+name] = refusal{unseen.script, func(t *testing.T, err error, dev string) {
+			t.Helper()
+			assertUnseen(t, err, dev, unseen.cause)
+		}}
+	}
+	for name, script := range mountedDevices {
+		tests["mounted: "+name] = refusal{script, assertMountedRefusal}
+	}
+	for name, signed := range signedDevices {
+		tests["signed: "+name] = refusal{signed.script, signed.check}
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			tc.script(r, devicePath(0))
+			r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true})
+			tc.check(t, err, devicePath(0))
+			if errors.Is(err, common.ErrInvalidArgument) || strings.Contains(err.Error(), "read-write") {
+				t.Errorf("err = %v, want no advice to mount the volume read-write", err)
+			}
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestMountReadOnlyReadsADeviceThatAppearsAfterTheProbe: the silence was about its absence, so its filesystem is mounted.
+func TestMountReadOnlyReadsADeviceThatAppearsAfterTheProbe(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidAppears(devicePath(0), "xfs")
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("read-only Mount: %v", err)
+	}
+	r.assertNotRan(t, "mkfs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "xfs", mount.ReadOnly, "")
+}
+
+// TestMountReadOnlyOfAFilesystemNeedsNoMountTable: a type that the first probe finds leaves nothing to confirm.
+func TestMountReadOnlyOfAFilesystemNeedsNoMountTable(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
+	r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("read-only Mount: %v", err)
+	}
+	r.assertNotRan(t, "wipefs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "ext4", mount.ReadOnly, "")
 }
 
 // TestResizeGrowsTheFilesystem covers the half of a resize that a caller
@@ -2890,6 +3275,7 @@ func TestResizeGrowsTheFilesystem(t *testing.T) {
 			r.on(binDRBDAdm, "resize", testVolume).returns("")
 			if tc.fsType != "" {
 				r.scriptMount("/dev/drbd0", tc.mounted)
+				r.blkidReports(devicePath(0), tc.fsType)
 			}
 			if tc.script != nil {
 				tc.script(r)
@@ -2931,6 +3317,7 @@ func TestResizeFailsWhenTheFilesystemGrowFails(t *testing.T) {
 
 	// Resize refuses a resource that is down, so every case here has one up.
 	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
 
 	newSize := testSize * 2
 	r.scriptLVS(lvsJSON(lvEntry{
@@ -2991,7 +3378,7 @@ func TestMountRecordsTheFilesystemItCreates(t *testing.T) {
 				fsType = tc.provisioned
 			}
 			r.scriptStatus(primaryStatus(testVolume, 0))
-			r.on(binBlkid, "-p", "-o", "export", "/dev/drbd0").fails(blkidNoSig, "")
+			r.blkidEmpty("/dev/drbd0")
 			r.on("mkfs."+fsType, "-q", "/dev/drbd0").returns("")
 
 			err := p.Mount(context.Background(), testVolume, testMountPoint,
@@ -3237,6 +3624,7 @@ func TestOfflineExtGrowStopsOnAnUnfixableCheck(t *testing.T) {
 
 			// Resize refuses a resource that is down, so every case here has one up.
 			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "ext4")
 
 			newSize := testSize * 2
 			r.scriptLVS(lvsJSON(lvEntry{
@@ -3359,11 +3747,14 @@ func TestMountRejectsABadTargetBeforeFormatting(t *testing.T) {
 
 			// A device with nothing on it — the case where Mount would format.
 			r.scriptStatus(primaryStatus(testVolume, 0))
-			r.on(binBlkid, "-p", "-o", "export", "/dev/drbd0").fails(blkidNoSig, "")
+			r.blkidEmpty("/dev/drbd0")
 
 			err := p.Mount(context.Background(), testVolume, target, common.MountOptions{})
 			if !errors.Is(err, common.ErrInvalidArgument) {
 				t.Fatalf("Mount = %v, want ErrInvalidArgument", err)
+			}
+			if n := strings.Count(err.Error(), common.ErrInvalidArgument.Error()); n != 1 {
+				t.Errorf("Mount = %q says %q %d times, want once", err, common.ErrInvalidArgument, n)
 			}
 			r.assertNotRan(t, "mkfs")
 			assertNoMount(t, m)
@@ -3481,7 +3872,7 @@ func TestMountRefusesASymlinkedParent(t *testing.T) {
 
 	r.scriptStatus(primaryStatus(testVolume, 0))
 	// An unformatted device: if the guard misses, mkfs runs.
-	r.on(binBlkid, "-p", "-o", "export", "/dev/drbd0").fails(blkidNoSig, "")
+	r.blkidEmpty("/dev/drbd0")
 
 	err = p.Mount(context.Background(), testVolume, target, common.MountOptions{})
 	if err == nil {
@@ -3562,7 +3953,7 @@ func TestConcurrentFirstMountsFormatOnce(t *testing.T) {
 
 	const dev = "/dev/drbd0"
 	r.scriptStatus(primaryStatus(testVolume, 0))
-	r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+	r.blkidEmpty(dev)
 	r.on("mkfs.ext4", "-q", dev).returns("").then(func() {
 		// The device now carries a filesystem, so the probe must stop saying
 		// it is empty.
@@ -3609,6 +4000,7 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 		t.Fatalf("loadMeta: %v", err)
 	}
 	r.reset()
+	lock := watchLock(p)
 
 	const dev = "/dev/drbd0"
 	var once sync.Once
@@ -3627,13 +4019,14 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 		})
 	// The device reads as empty, so the stale call would format whatever it is
 	// pointed at. That is the destructive step this is about.
-	r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+	r.blkidEmpty(dev)
 	r.on("mkfs.ext4", "-q", dev).returns("")
 
 	// vol1's teardown and a replacement pinned onto the minor it frees.
 	r.scriptLVS(lvsJSON(lvEntry{Name: "vol1", VG: testVG, Size: strconv.FormatInt(testSize, 10)}))
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
 	r.scriptProvision("vol2", testSize)
+	removed := r.ranSignal(binLVRemove, "--force", "vg0/vol1")
 
 	mountErr := make(chan error, 1)
 	go func() {
@@ -3661,13 +4054,9 @@ func TestMountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	}()
 
 	// Nothing may recycle the minor while the mount is parked on it.
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "lvremove --force vg0/vol1") >= 0 {
-			close(release)
-			t.Fatalf("vol1 was torn down while a mount sat between its lookup and its probe:\n  %s",
-				strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if why := lock.keptOut(removed, "vol1 was torn down while a mount sat between its lookup and its probe"); why != "" {
+		close(release)
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -3708,6 +4097,7 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	p, r, m := newTestProviderWithMounter(t)
 	provision(t, p, r, defaultSpec())
 	r.reset()
+	lock := watchLock(p)
 
 	const dev = "/dev/drbd0"
 	var once sync.Once
@@ -3726,6 +4116,7 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	r.scriptStatus(emptyStatus)
 	r.scriptLVS(lvsJSON(lvEntry{Name: "vol1", VG: testVG, Size: strconv.FormatInt(testSize, 10)}))
 	r.on(binLVRemove, "--force", "vg0/vol1").returns("")
+	removed := r.ranSignal(binLVRemove, "--force", "vg0/vol1")
 
 	unmountErr := make(chan error, 1)
 	go func() {
@@ -3736,13 +4127,9 @@ func TestUnmountCannotActOnAMinorThatWasRecycledUnderIt(t *testing.T) {
 	deleted := make(chan error, 1)
 	go func() { deleted <- p.Delete(context.Background(), testVolume) }()
 
-	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-		if indexOfCommand(r.commands(), "lvremove --force vg0/vol1") >= 0 {
-			close(release)
-			t.Fatalf("vol1 was removed while an unmount was still resolving its target:\n  %s",
-				strings.Join(r.commands(), "\n  "))
-		}
-		time.Sleep(time.Millisecond)
+	if why := lock.keptOut(removed, "vol1 was removed while an unmount was still resolving its target"); why != "" {
+		close(release)
+		t.Fatalf("%s:\n  %s", why, strings.Join(r.commands(), "\n  "))
 	}
 
 	close(release)
@@ -3847,6 +4234,1199 @@ func TestMountUsesTheFilesystemActuallyOnTheDevice(t *testing.T) {
 	}
 }
 
+// oweGrow marks the test volume's record as owing a filesystem grow.
+func oweGrow(t *testing.T, p *Provider) {
+	t.Helper()
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	meta.FSGrowPending = true
+	if err := p.writeMeta(&meta); err != nil {
+		t.Fatalf("writeMeta: %v", err)
+	}
+}
+
+// TestMountPaysADeferredGrowForTheFilesystemOnTheDevice: the grow uses the tool for the type on the device, not the one recorded before the mount.
+func TestMountPaysADeferredGrowForTheFilesystemOnTheDevice(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  common.MountOptions
+		probe func(r *fakeRunner)
+	}{
+		{"formatted by this mount", common.MountOptions{FSType: "xfs"}, func(r *fakeRunner) {
+			r.blkidEmpty(devicePath(0))
+			r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+		}},
+		{"already on the device", common.MountOptions{}, func(r *fakeRunner) {
+			r.blkidReports(devicePath(0), "xfs")
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			// Recorded as ext4.
+			provision(t, p, r, defaultSpec())
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			tc.probe(r)
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binResize2fs, devicePath(0)).fails(1, "resize2fs: Bad magic number in super-block")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, tc.opts); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			r.assertRan(t, "xfs_growfs "+testMountPoint)
+			r.assertNotRan(t, "resize2fs")
+			assertNoUnmount(t, m)
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSGrowPending {
+				t.Error("Mount grew the filesystem and left the record owing a grow")
+			}
+			if meta.FSType != "xfs" {
+				t.Errorf("recorded FSType = %q, want the xfs that is on the device", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestMountGrowsOnlyAFilesystemItEstablished: the type a caller asks for is a guess about
+// the device, so it neither picks the grow tool nor reaches the record.
+func TestMountGrowsOnlyAFilesystemItEstablished(t *testing.T) {
+	for name, tc := range map[string]struct {
+		probe string
+		grows bool
+	}{
+		"a filesystem this package does not manage": {probe: "TYPE=ext3\n"},
+		"no name in the probe's answer":             {probe: "TYPE=\n"},
+		"ext4 recorded as xfs":                      {probe: "TYPE=ext4\n", grows: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = "xfs"
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.on(binBlkid, "-p", "-o", "export", devicePath(0)).returns(tc.probe)
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "ext4"}); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			assertMounted(t, m, devicePath(0), testMountPoint, "ext4", 0, "")
+			assertNoUnmount(t, m)
+			r.assertNotRan(t, "mkfs")
+			r.assertNotRan(t, "xfs_growfs")
+
+			wantRecord := "xfs"
+			if tc.grows {
+				wantRecord = "ext4"
+				r.assertRan(t, "resize2fs "+devicePath(0))
+			} else {
+				r.assertNotRan(t, "resize2fs")
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSGrowPending == tc.grows {
+				t.Errorf("grow owed = %v, want %v", meta.FSGrowPending, !tc.grows)
+			}
+			if meta.FSType != wantRecord {
+				t.Errorf("recorded FSType = %q, want %q", meta.FSType, wantRecord)
+			}
+			if tc.grows {
+				return
+			}
+
+			// The record is as untrue as before, so an equal-size Resize must not go by it either.
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+			if err = p.Resize(context.Background(), testVolume, spec.SizeBytes); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			for _, tool := range []string{"xfs_growfs", "resize2fs", "e2fsck"} {
+				r.assertNotRan(t, tool)
+			}
+			after, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if !after.FSGrowPending {
+				t.Error("Resize cleared the debt although no tool ran")
+			}
+			if after.FSType != wantRecord {
+				t.Errorf("recorded FSType after Resize = %q, want %q", after.FSType, wantRecord)
+			}
+		})
+	}
+}
+
+// TestResizeGoesByTheFilesystemOnTheDevice: the record may be untrue, so the device picks the tool.
+func TestResizeGoesByTheFilesystemOnTheDevice(t *testing.T) {
+	const covered = "/mnt/covered"
+	newSize := testSize * 2
+	found := func(answer string) func(*fakeResponse) {
+		return func(probe *fakeResponse) { probe.returns(answer) }
+	}
+	for name, tc := range map[string]struct {
+		recorded   string
+		probe      func(*fakeResponse) // nil: the device must not be probed
+		unsigned   bool                // wipefs lists nothing; otherwise it must not run
+		secondary  bool
+		mounts     []string
+		wantRan    string // the one grow tool that runs; empty for none
+		wantRecord string
+		wantErr    bool
+	}{
+		"ext4 recorded as xfs": {
+			recorded: "xfs", probe: found("TYPE=ext4\n"), mounts: []string{testMountPoint},
+			wantRan: "resize2fs " + devicePath(0), wantRecord: "ext4",
+		},
+		"xfs recorded as ext4": {
+			recorded: "ext4", probe: found("TYPE=xfs\n"), mounts: []string{testMountPoint},
+			wantRan: "xfs_growfs " + testMountPoint, wantRecord: "xfs",
+		},
+		"xfs recorded as ext4, not mounted": {
+			recorded: "ext4", probe: found("TYPE=xfs\n"), wantRecord: "xfs",
+		},
+		"ext3 recorded as ext4, not mounted": {
+			recorded: "ext4", probe: found("TYPE=ext3\n"), wantRecord: "ext4",
+		},
+		"ext3 under another mount": {
+			recorded: "xfs", probe: found("TYPE=ext3\n"), mounts: []string{covered}, wantRecord: "xfs",
+		},
+		"no type named": {
+			recorded: "ext4", probe: found("PTTYPE=dos\n"), mounts: []string{testMountPoint}, wantRecord: "ext4",
+		},
+		"an empty device": {
+			recorded: "ext4", probe: func(probe *fakeResponse) { probe.fails(blkidNoSig, "") }, unsigned: true, wantRecord: "ext4",
+		},
+		"a failed probe": {
+			recorded: "ext4", probe: func(probe *fakeResponse) { probe.fails(4, "cannot open") },
+			mounts: []string{testMountPoint}, wantRecord: "ext4", wantErr: true,
+		},
+		"a secondary": {recorded: "ext4", secondary: true, wantRecord: "ext4"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			spec := defaultSpec()
+			spec.FSType = tc.recorded
+			provision(t, p, r, spec)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			if tc.secondary {
+				r.scriptStatus(secondaryStatus(testVolume, 0))
+			}
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			if tc.probe != nil {
+				tc.probe(r.on(binBlkid, "-p", "-o", "export", devicePath(0)))
+			}
+			if tc.unsigned {
+				r.wipefsLists(devicePath(0)).returns("")
+			}
+			r.scriptMounts(devicePath(0), tc.mounts...)
+			r.overMount(covered, "/dev/other")
+			tools := []string{
+				"e2fsck -f -p " + devicePath(0),
+				"resize2fs " + devicePath(0),
+				"xfs_growfs " + testMountPoint,
+				"xfs_growfs " + covered,
+			}
+			r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binXFSGrowfs, covered).returns("")
+
+			err := p.Resize(context.Background(), testVolume, newSize)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Resize = %v, want an error: %v", err, tc.wantErr)
+			}
+			var failed *DeviceError
+			if tc.wantErr && (!errors.As(err, &failed) || failed.Op != opProbe) {
+				t.Errorf("Resize = %v, want the failure of the probe", err)
+			}
+			for _, tool := range tools {
+				if tool == tc.wantRan {
+					r.assertRan(t, tool)
+				} else {
+					r.assertNotRan(t, tool)
+				}
+			}
+			if tc.probe == nil {
+				r.assertNotRan(t, "blkid")
+			}
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != tc.wantRecord {
+				t.Errorf("recorded FSType = %q, want %q", meta.FSType, tc.wantRecord)
+			}
+			wantSize, wantOwed := newSize, tc.wantRan == ""
+			if tc.wantErr {
+				wantSize, wantOwed = testSize, false
+			}
+			if meta.SizeBytes != wantSize {
+				t.Errorf("recorded size = %d, want %d", meta.SizeBytes, wantSize)
+			}
+			if meta.FSGrowPending != wantOwed {
+				t.Errorf("grow owed = %v, want %v", meta.FSGrowPending, wantOwed)
+			}
+		})
+	}
+}
+
+// TestResizeTellsAMissingDeviceFromAnEmptyOne: blkid gives one answer for both, and only the empty device
+// may be recorded as resized.
+func TestResizeTellsAMissingDeviceFromAnEmptyOne(t *testing.T) {
+	newSize := testSize * 2
+	for _, fsType := range []string{"ext4", "xfs"} {
+		for name, owed := range map[string]bool{"nothing owed": false, "a grow owed": true} {
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, r := newTestProvider(t)
+				spec := defaultSpec()
+				spec.FSType = fsType
+				provision(t, p, r, spec)
+				before, err := p.loadMeta(testVolume)
+				if err != nil {
+					t.Fatalf("loadMeta: %v", err)
+				}
+				before.FSGrowPending = owed
+				if writeErr := p.writeMeta(&before); writeErr != nil {
+					t.Fatalf("writeMeta: %v", writeErr)
+				}
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				r.scriptLVS(lvsJSON(lvEntry{
+					Name: testVolume, VG: testVG,
+					Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+				}))
+				r.on(binDRBDAdm, "resize", testVolume).returns("")
+				r.blkidEmpty(devicePath(0))
+				r.deviceAbsent(devicePath(0))
+
+				resizeAndLoad := func() (resourceMeta, error) {
+					t.Helper()
+					resizeErr := p.Resize(context.Background(), testVolume, newSize)
+					for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs} {
+						r.assertNotRan(t, tool)
+					}
+					meta, loadErr := p.loadMeta(testVolume)
+					if loadErr != nil {
+						t.Fatalf("loadMeta: %v", loadErr)
+					}
+					return meta, resizeErr
+				}
+
+				meta, err := resizeAndLoad()
+				var failed *DeviceError
+				if !errors.As(err, &failed) || failed.Device != devicePath(0) || !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("Resize without a device node = %v, want a DeviceError for %s with os.ErrNotExist", err, devicePath(0))
+				}
+				if meta.SizeBytes != testSize || meta.FSGrowPending != owed || meta.FSType != fsType {
+					t.Errorf("record after the failure: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+						meta.SizeBytes, meta.FSGrowPending, meta.FSType, testSize, owed, fsType)
+				}
+
+				// The same call with the device there and no signature on it.
+				r.devicePresent(devicePath(0))
+				meta, err = resizeAndLoad()
+				if err != nil {
+					t.Errorf("Resize of a device without a signature = %v, want nil", err)
+				}
+				if meta.SizeBytes != newSize || !meta.FSGrowPending || meta.FSType != fsType {
+					t.Errorf("record of a device without a signature: size %d, grow owed %v, type %q; want %d, true, %q",
+						meta.SizeBytes, meta.FSGrowPending, meta.FSType, newSize, fsType)
+				}
+			})
+		}
+	}
+}
+
+// TestResizeOfAMountedDeviceOfAnUnknownTypeOwesTheGrow: only a format is stopped by a mount, and Resize formats nothing.
+func TestResizeOfAMountedDeviceOfAnUnknownTypeOwesTheGrow(t *testing.T) {
+	newSize := testSize * 2
+	for name, script := range mountedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			script(r, devicePath(0))
+
+			if err := p.Resize(context.Background(), testVolume, newSize); err != nil {
+				t.Fatalf("Resize: %v", err)
+			}
+			for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs, "mkfs"} {
+				r.assertNotRan(t, tool)
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.SizeBytes != newSize || !meta.FSGrowPending || meta.FSType != "ext4" {
+				t.Errorf("record: size %d, grow owed %v, type %q; want %d, true, ext4",
+					meta.SizeBytes, meta.FSGrowPending, meta.FSType, newSize)
+			}
+		})
+	}
+}
+
+// TestResizeOfADeviceWithSignatures: with conflicting ones the type is not known and the grow stays owed; when a tool
+// fails nothing is known, and the record stays as it was.
+func TestResizeOfADeviceWithSignatures(t *testing.T) {
+	newSize := testSize * 2
+	for name, signed := range signedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			signed.script(r, devicePath(0))
+
+			err := p.Resize(context.Background(), testVolume, newSize)
+			wantSize := testSize
+			if signed.owed {
+				wantSize = newSize
+				if err != nil {
+					t.Fatalf("Resize: %v", err)
+				}
+			} else {
+				signed.check(t, err, devicePath(0))
+			}
+			for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs, "mkfs"} {
+				r.assertNotRan(t, tool)
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.SizeBytes != wantSize || meta.FSGrowPending != signed.owed || meta.FSType != "ext4" {
+				t.Errorf("record: size %d, grow owed %v, type %q; want %d, %v, ext4",
+					meta.SizeBytes, meta.FSGrowPending, meta.FSType, wantSize, signed.owed)
+			}
+		})
+	}
+}
+
+// TestResizeOfADeviceThatChanged: nothing is known of the filesystem on the device that is there now.
+func TestResizeOfADeviceThatChanged(t *testing.T) {
+	newSize := testSize * 2
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			changed.script(r, devicePath(0))
+
+			assertChangedRefusal(t, p.Resize(context.Background(), testVolume, newSize), devicePath(0), changed.cause)
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.SizeBytes != testSize || meta.FSGrowPending {
+				t.Errorf("record after the failure: size %d, grow owed %v; want it as it was: %d, false",
+					meta.SizeBytes, meta.FSGrowPending, testSize)
+			}
+		})
+	}
+}
+
+// TestResizeRetriesOverAnAmbivalentDevice: the grow is owed until the conflict is gone, and no retry fails for it.
+func TestResizeRetriesOverAnAmbivalentDevice(t *testing.T) {
+	newSize := testSize * 2
+	for name, mounts := range map[string][]string{"not mounted": nil, "mounted": {testMountPoint}} {
+		for _, probe := range []string{"blkid calls it ambivalent", "blkid calls it ambivalent at the second probe"} {
+			t.Run(name+"/"+probe, func(t *testing.T) {
+				p, r := newTestProvider(t)
+				provision(t, p, r, defaultSpec())
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				r.scriptLVS(lvsJSON(lvEntry{
+					Name: testVolume, VG: testVG,
+					Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+				}))
+				r.on(binDRBDAdm, "resize", testVolume).returns("")
+				r.scriptMounts(devicePath(0), mounts...)
+
+				resize := func(wantOwed bool) {
+					t.Helper()
+					if err := p.Resize(context.Background(), testVolume, newSize); err != nil {
+						t.Fatalf("Resize: %v", err)
+					}
+					meta, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					if meta.SizeBytes != newSize || meta.FSGrowPending != wantOwed || meta.FSType != "ext4" {
+						t.Errorf("record: size %d, grow owed %v, type %q; want %d, %v, ext4",
+							meta.SizeBytes, meta.FSGrowPending, meta.FSType, newSize, wantOwed)
+					}
+				}
+				for range 2 {
+					signedDevices[probe].script(r, devicePath(0))
+					resize(true)
+				}
+				for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs, "mkfs"} {
+					r.assertNotRan(t, tool)
+				}
+
+				r.blkidReports(devicePath(0), "ext4")
+				r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+				r.on(binResize2fs, devicePath(0)).returns("")
+				resize(false)
+				r.assertRan(t, "resize2fs "+devicePath(0))
+			})
+		}
+	}
+}
+
+// TestResizeRefusesADeviceBlkidCouldNotOpen: blkid exits as for an empty device, and only its text shows the failure.
+func TestResizeRefusesADeviceBlkidCouldNotOpen(t *testing.T) {
+	p, r := newTestProvider(t)
+	provision(t, p, r, defaultSpec())
+	before, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	r.reset()
+
+	newSize := testSize * 2
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.scriptLVS(lvsJSON(lvEntry{
+		Name: testVolume, VG: testVG,
+		Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+	}))
+	r.on(binDRBDAdm, "resize", testVolume).returns("")
+	r.blkidCannotOpen(devicePath(0))
+
+	assertFailedOpen(t, p.Resize(context.Background(), testVolume, newSize))
+	for _, tool := range []string{binE2fsck, binResize2fs, binXFSGrowfs} {
+		r.assertNotRan(t, tool)
+	}
+	after, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	if after.SizeBytes != before.SizeBytes || after.FSGrowPending != before.FSGrowPending || after.FSType != before.FSType {
+		t.Errorf("record after the failure: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+			after.SizeBytes, after.FSGrowPending, after.FSType, before.SizeBytes, before.FSGrowPending, before.FSType)
+	}
+}
+
+// TestResizeGrowsADeviceThatAppearsAfterTheProbe: its filesystem must not be passed over as if there were none.
+func TestResizeGrowsADeviceThatAppearsAfterTheProbe(t *testing.T) {
+	p, r := newTestProvider(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	newSize := testSize * 2
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.scriptLVS(lvsJSON(lvEntry{
+		Name: testVolume, VG: testVG,
+		Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+	}))
+	r.on(binDRBDAdm, "resize", testVolume).returns("")
+	r.blkidAppears(devicePath(0), "ext4")
+	r.on(binE2fsck, "-f", "-p", devicePath(0)).returns("")
+	r.on(binResize2fs, devicePath(0)).returns("")
+
+	if err := p.Resize(context.Background(), testVolume, newSize); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	r.assertRan(t, binResize2fs+" "+devicePath(0))
+}
+
+// TestMountReadOnlyLeavesTheDeferredGrowOwed: a filesystem mounted read-only cannot be grown, so the next writable mount pays.
+func TestMountReadOnlyLeavesTheDeferredGrowOwed(t *testing.T) {
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), fsType)
+			r.on(binResize2fs, devicePath(0)).fails(1, "resize2fs: Read-only file system")
+			r.on(binXFSGrowfs, testMountPoint).fails(1, "xfs_growfs: XFS_IOC_FSGROWFSDATA xfsctl failed: Read-only file system")
+			m.OnMount(func() { r.scriptMount(devicePath(0), testMountPoint) })
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatalf("read-only Mount with a grow owed: %v", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoUnmount(t, m)
+
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if !meta.FSGrowPending {
+				t.Error("a read-only mount cleared the grow the record owes")
+			}
+		})
+	}
+}
+
+// growIsOwed reports whether the test volume's record owes a filesystem grow.
+func growIsOwed(t *testing.T, p *Provider) bool {
+	t.Helper()
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	return meta.FSGrowPending
+}
+
+// TestMountPaysADeferredGrowAtItsOwnTarget: an older path of the volume is
+// covered by another filesystem, and xfs_growfs there would grow that one.
+func TestMountPaysADeferredGrowAtItsOwnTarget(t *testing.T) {
+	const older = "/mnt/older"
+	p, r, m := newTestProviderWithMounter(t)
+	spec := defaultSpec()
+	spec.FSType = "xfs"
+	provision(t, p, r, spec)
+	oweGrow(t, p)
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "xfs")
+	r.on(binXFSGrowfs, testMountPoint).returns("")
+	r.on(binXFSGrowfs, older).returns("")
+	r.scriptMounts(devicePath(0), older)
+	r.overMount(older, "/dev/other")
+	m.OnMount(func() { r.scriptMounts(devicePath(0), older, testMountPoint) })
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	r.assertRan(t, "xfs_growfs "+testMountPoint)
+	r.assertNotRan(t, "xfs_growfs "+older)
+	assertNoUnmount(t, m)
+	if growIsOwed(t, p) {
+		t.Error("Mount grew the filesystem and left the record owing a grow")
+	}
+}
+
+// TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered: another filesystem
+// lands on the target before the grow. It is neither grown nor unmounted, and
+// the volume still owes its grow, also when an older path of it is visible.
+func TestMountKeepsTheDeferredGrowWhenItsTargetIsCovered(t *testing.T) {
+	const older = "/mnt/older"
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), fsType)
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binXFSGrowfs, older).returns("")
+			m.OnMount(func() {
+				r.scriptMounts(devicePath(0), older, testMountPoint)
+				r.overMount(testMountPoint, "/dev/other")
+			})
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			var refused *VolumeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("Mount = %v, want a *VolumeError refusing the grow", err)
+			}
+			if !errors.Is(err, mountguard.ErrTargetTakenOver) {
+				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoUnmount(t, m)
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although the volume did not grow")
+			}
+		})
+	}
+}
+
+// xfsGrowCase is what happens to the volume's mount while xfs_growfs runs.
+type xfsGrowCase struct {
+	during func(r *fakeRunner)
+	plain  bool  // the mount table cannot report an ID, so the tool does not run
+	cause  error // what the error wraps; nil when the grow counts
+}
+
+var errGrowTableUnreadable = errors.New("the mount table went away")
+
+// xfsGrowCases: the grow counts only when the same mount is there before and after the tool.
+func xfsGrowCases() map[string]xfsGrowCase {
+	covered := func(r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") }
+	return map[string]xfsGrowCase{
+		"nothing changes":              {during: func(*fakeRunner) {}},
+		"nothing changes, no ID":       {during: func(*fakeRunner) {}, plain: true, cause: mountguard.ErrNoMountID},
+		"another device covers it":     {during: covered, cause: mountinfo.ErrNotVisibleThere},
+		"another device covers, no ID": {during: covered, plain: true, cause: mountguard.ErrNoMountID},
+		"another mount of the volume": {
+			during: func(r *fakeRunner) { r.restack(devicePath(0), testMountPoint) },
+			cause:  mountguard.ErrMountReplaced,
+		},
+		"the table cannot be read": {
+			during: func(r *fakeRunner) { r.failMountTable(errGrowTableUnreadable) },
+			cause:  errGrowTableUnreadable,
+		},
+	}
+}
+
+// plainMountTable hides the optional propagation half of the fake's mount table.
+type plainMountTable struct{ MountTable }
+
+// TestResizeCountsAnXFSGrowOnlyOnTheSameMount: xfs_growfs opens the path by
+// itself, so a mount that landed there meanwhile may be what it grew.
+func TestResizeCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
+	for name, tc := range xfsGrowCases() {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = "xfs"
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "xfs")
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: "vol1", VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			r.scriptMounts(devicePath(0), testMountPoint)
+			if tc.plain {
+				p.mountTable = plainMountTable{r}
+			}
+			r.on(binXFSGrowfs, testMountPoint).returns("").then(func() { tc.during(r) })
+
+			checkXFSGrow(t, p, r, tc, p.Resize(context.Background(), testVolume, spec.SizeBytes))
+			assertNoUnmount(t, m)
+		})
+	}
+}
+
+// TestMountCountsAnXFSGrowOnlyOnTheSameMount: the same for the grow a Mount pays.
+// A mount that is not the one this Mount made stays.
+func TestMountCountsAnXFSGrowOnlyOnTheSameMount(t *testing.T) {
+	for name, tc := range xfsGrowCases() {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = "xfs"
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "xfs")
+			m.OnMount(func() { r.scriptMounts(devicePath(0), testMountPoint) })
+			if tc.plain {
+				p.mountTable = plainMountTable{r}
+			}
+			r.on(binXFSGrowfs, testMountPoint).returns("").then(func() { tc.during(r) })
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			checkXFSGrow(t, p, r, tc, err)
+			replaced := errors.Is(tc.cause, mountinfo.ErrNotVisibleThere) || errors.Is(tc.cause, mountguard.ErrMountReplaced)
+			if replaced && !errors.Is(err, mountguard.ErrTargetTakenOver) {
+				t.Errorf("Mount = %v, want it to say that the mount was left in place", err)
+			}
+			if tc.plain {
+				// Refused before the mount, so no mount was left in place.
+				if errors.Is(err, mountguard.ErrMountUnidentified) {
+					t.Errorf("Mount = %v, which says that a mount was left in place", err)
+				}
+				assertNoMount(t, m)
+			}
+			assertNoUnmount(t, m)
+		})
+	}
+}
+
+// growOwedProvider owes the test volume a grow and mounts it at testMountPoint.
+// While the grow tool runs, during is called, and the tool then fails with toolErr if set.
+func growOwedProvider(t *testing.T, fsType string, toolErr bool, during func(p *Provider, r *fakeRunner)) (*Provider, *fakeRunner, *mount.Fake) {
+	t.Helper()
+	p, r, m := newTestProviderWithMounter(t)
+	spec := defaultSpec()
+	spec.FSType = fsType
+	provision(t, p, r, spec)
+	oweGrow(t, p)
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), fsType)
+	m.OnMount(func() { r.scriptMounts(devicePath(0), testMountPoint) })
+	for _, tool := range []*fakeResponse{r.on(binResize2fs, devicePath(0)), r.on(binXFSGrowfs, testMountPoint)} {
+		if toolErr {
+			tool.fails(1, "the grow failed")
+		} else {
+			tool.returns("")
+		}
+		tool.then(func() { during(p, r) })
+	}
+	return p, r, m
+}
+
+// TestMountRollsBackAFailedGrowOnlyFromItsOwnMount: the rollback goes by the ID of
+// the mount this Mount made, so it never detaches one that took the target since.
+func TestMountRollsBackAFailedGrowOnlyFromItsOwnMount(t *testing.T) {
+	restack := func(_ *Provider, r *fakeRunner) { r.restack(devicePath(0), testMountPoint) }
+	// The record cannot be written once its directory is gone.
+	breakRecord := func(p *Provider, _ *fakeRunner) {
+		if err := os.Rename(p.cfg.StateDir, p.cfg.StateDir+".away"); err != nil {
+			t.Errorf("moving the state directory: %v", err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		toolErr   bool
+		during    func(p *Provider, r *fakeRunner)
+		takenOver bool
+	}{
+		"the tool fails": {toolErr: true, during: func(*Provider, *fakeRunner) {}},
+		"the tool fails after another mount of the volume took the target": {toolErr: true, during: restack, takenOver: true},
+		"the tool fails after another device covered the target": {
+			toolErr: true, takenOver: true,
+			during: func(_ *Provider, r *fakeRunner) { r.overMount(testMountPoint, "/dev/other") },
+		},
+		"the record cannot be written": {during: breakRecord},
+		// The next lookup by ID confirms the grow, so the other mount lands just before the write.
+		"the record cannot be written after another mount took the target": {
+			takenOver: true,
+			during: func(p *Provider, r *fakeRunner) {
+				r.onPropagationLookup(func() { restack(p, r) })
+				breakRecord(p, r)
+			},
+		},
+	} {
+		for _, fsType := range []string{"ext4", "xfs"} {
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, _, m := growOwedProvider(t, fsType, tc.toolErr, tc.during)
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+				if err == nil {
+					t.Fatal("Mount succeeded over a grow that failed")
+				}
+				if got := errors.Is(err, mountguard.ErrTargetTakenOver); got != tc.takenOver {
+					t.Errorf("Mount = %v; reports a target taken over: %v, want %v", err, got, tc.takenOver)
+				}
+				if tc.takenOver {
+					assertNoUnmount(t, m)
+				} else {
+					assertUnmounted(t, m, testMountPoint)
+				}
+				if _, statErr := os.Stat(p.cfg.StateDir + ".away"); statErr == nil {
+					if err := os.Rename(p.cfg.StateDir+".away", p.cfg.StateDir); err != nil {
+						t.Fatalf("moving the state directory back: %v", err)
+					}
+				}
+				if !growIsOwed(t, p) {
+					t.Error("the debt was cleared although Mount failed")
+				}
+			})
+		}
+	}
+}
+
+// TestMountCountsAGrowOnlyOnTheMountItMade: another mount of the same device takes the target
+// after this Mount identified its own, and nothing about it counts for this Mount.
+func TestMountCountsAGrowOnlyOnTheMountItMade(t *testing.T) {
+	restack := func(r *fakeRunner) { r.restack(devicePath(0), testMountPoint) }
+	for name, tc := range map[string]struct {
+		before bool // the other mount lands before the tool runs, not while it runs
+		fsType string
+		ran    string // the tool that ran; empty when none may
+	}{
+		"ext4/before the tool runs": {before: true, fsType: "ext4", ran: "resize2fs " + devicePath(0)},
+		"ext4/while the tool runs":  {fsType: "ext4", ran: "resize2fs " + devicePath(0)},
+		"xfs/before the tool runs":  {before: true, fsType: "xfs"},
+		"xfs/while the tool runs":   {fsType: "xfs", ran: "xfs_growfs " + testMountPoint},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := growOwedProvider(t, tc.fsType, false, func(_ *Provider, r *fakeRunner) {
+				if !tc.before {
+					restack(r)
+				}
+			})
+			if tc.before {
+				// The first lookup by ID is the one that identifies the mount just made.
+				r.onPropagationLookup(func() { restack(r) })
+			}
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			var refused *VolumeError
+			if !errors.As(err, &refused) || refused.Op != opGrow {
+				t.Fatalf("Mount = %v, want a *VolumeError of the grow", err)
+			}
+			for _, want := range []error{mountguard.ErrMountReplaced, mountguard.ErrTargetTakenOver} {
+				if !errors.Is(err, want) {
+					t.Errorf("Mount = %v, want it to report %v", err, want)
+				}
+			}
+			if tc.ran == "" {
+				r.assertNotRan(t, "xfs_growfs")
+			} else {
+				r.assertRan(t, tc.ran)
+			}
+			assertNoUnmount(t, m)
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared on a mount this Mount did not make")
+			}
+		})
+	}
+}
+
+// noIDTable can report propagation and answers without a mount ID.
+type noIDTable struct{ *fakeRunner }
+
+func (n noIDTable) PropagationOf(ctx context.Context, device, target string) (uint32, bool, string, error) {
+	_, shared, spelling, err := n.fakeRunner.PropagationOf(ctx, device, target)
+	return mountguard.UnknownID, shared, spelling, err
+}
+
+// TestMountDoesNotGrowAMountItCannotIdentify: a rollback could not tell the mount from
+// another one, so the grow is not tried and the mount stays.
+func TestMountDoesNotGrowAMountItCannotIdentify(t *testing.T) {
+	for _, fsType := range []string{"ext4", "xfs"} {
+		for name, tc := range map[string]struct {
+			table func(r *fakeRunner) MountTable
+			cause error
+		}{
+			"a table that answers without an ID": {func(r *fakeRunner) MountTable { return noIDTable{r} }, mountguard.ErrNoMountID},
+			"a failed read": {func(r *fakeRunner) MountTable {
+				return &onceUnreadableTable{fakeRunner: r, err: errGrowTableUnreadable}
+			}, errGrowTableUnreadable},
+		} {
+			t.Run(fsType+"/"+name, func(t *testing.T) {
+				p, r, m := growOwedProvider(t, fsType, false, func(*Provider, *fakeRunner) {})
+				p.mountTable = tc.table(r)
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+				var refused *VolumeError
+				if !errors.As(err, &refused) || !errors.Is(err, tc.cause) || !errors.Is(err, mountguard.ErrMountUnidentified) {
+					t.Fatalf("Mount = %v, want a *VolumeError with %v and ErrMountUnidentified", err, tc.cause)
+				}
+				r.assertNotRan(t, "resize2fs")
+				r.assertNotRan(t, "xfs_growfs")
+				assertNoUnmount(t, m)
+				if !growIsOwed(t, p) {
+					t.Error("the debt was cleared although nothing grew")
+				}
+			})
+		}
+	}
+}
+
+// TestMountRefusesAGrowItCanNeverIdentify: that the grow would be done is known from the probe,
+// so the refusal comes before the format and the mount, and leaves the record alone.
+func TestMountRefusesAGrowItCanNeverIdentify(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fsType string
+		found  string // what blkid finds, when it is not what the record says
+		blank  bool
+	}{
+		"ext4":                 {fsType: "ext4"},
+		"xfs":                  {fsType: "xfs"},
+		"ext4 recorded as xfs": {fsType: "xfs", found: "ext4"},
+		"nothing on it yet":    {fsType: "xfs", blank: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := growOwedProvider(t, tc.fsType, false, func(*Provider, *fakeRunner) {})
+			p.mountTable = plainMountTable{r}
+			if tc.found != "" {
+				r.blkidReports(devicePath(0), tc.found)
+			}
+			if tc.blank {
+				r.blkidEmpty(devicePath(0))
+				r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+			}
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			var refused *VolumeError
+			if !errors.As(err, &refused) || refused.Op != opGrow || !errors.Is(err, mountguard.ErrNoMountID) {
+				t.Fatalf("Mount = %v, want a *VolumeError of the grow with ErrNoMountID", err)
+			}
+			if errors.Is(err, mountguard.ErrMountUnidentified) {
+				t.Errorf("Mount = %v, which says that a mount was left in place", err)
+			}
+			for _, want := range []string{"nothing was mounted", "read-only mount still works"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Mount = %v, want it to say %q", err, want)
+				}
+			}
+			r.assertNotRan(t, "mkfs")
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "xfs_growfs")
+			assertNoMount(t, m)
+			assertNoUnmount(t, m)
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although nothing grew")
+			}
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.FSType != tc.fsType {
+				t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+			}
+		})
+	}
+}
+
+// TestATableWithoutIDsStillMountsWhatNeedsNoGrow: only the grow needs the mount's ID.
+func TestATableWithoutIDsStillMountsWhatNeedsNoGrow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		owed bool
+		opts common.MountOptions
+	}{
+		"read-only with a grow owed": {owed: true, opts: common.MountOptions{ReadOnly: true}},
+		"writable with nothing owed": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			if tc.owed {
+				oweGrow(t, p)
+			}
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), "ext4")
+			m.OnMount(func() { r.scriptMounts(devicePath(0), testMountPoint) })
+			p.mountTable = plainMountTable{r}
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, tc.opts); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			if got := m.MountCalls(); len(got) != 1 {
+				t.Errorf("mount calls = %+v, want exactly one", got)
+			}
+			assertNoUnmount(t, m)
+			if got := growIsOwed(t, p); got != tc.owed {
+				t.Errorf("grow owed = %v, want %v", got, tc.owed)
+			}
+		})
+	}
+}
+
+// TestATableWithoutIDsMountsAFilesystemThatIsNotGrown: the grow is skipped for such a filesystem, so nothing needs the mount's ID.
+func TestATableWithoutIDsMountsAFilesystemThatIsNotGrown(t *testing.T) {
+	for name, script := range map[string]func(r *fakeRunner){
+		"ext3":          func(r *fakeRunner) { r.blkidReports(devicePath(0), "ext3") },
+		"no type named": func(r *fakeRunner) { r.on(binBlkid, "-p", "-o", "export", devicePath(0)).returns("PTTYPE=dos\n") },
+		"ext3 that appears after the probe": func(r *fakeRunner) {
+			r.blkidAppears(devicePath(0), "ext3")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := growOwedProvider(t, "ext4", false, func(*Provider, *fakeRunner) {})
+			p.mountTable = plainMountTable{r}
+			script(r)
+
+			if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}); err != nil {
+				t.Fatalf("Mount: %v", err)
+			}
+			assertMounted(t, m, devicePath(0), testMountPoint, "ext4", 0, "")
+			assertNoUnmount(t, m)
+			for _, tool := range []string{"mkfs", "resize2fs", "xfs_growfs"} {
+				r.assertNotRan(t, tool)
+			}
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although nothing grew")
+			}
+		})
+	}
+}
+
+// TestMountUnwindsAGrowTheCallerGaveUpOn: the mount is identified on a context of its
+// own, so a caller who left right after it still gets it removed.
+func TestMountUnwindsAGrowTheCallerGaveUpOn(t *testing.T) {
+	p, r, m := growOwedProvider(t, "ext4", true, func(*Provider, *fakeRunner) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	m.OnMount(func() {
+		r.scriptMounts(devicePath(0), testMountPoint)
+		cancel()
+	})
+
+	if err := p.Mount(ctx, testVolume, testMountPoint, common.MountOptions{}); err == nil {
+		t.Fatal("Mount succeeded over a grow that failed")
+	}
+	assertUnmounted(t, m, testMountPoint)
+}
+
+// checkXFSGrow: the tool ran if the mount had an ID, and the debt is cleared only by a grow that counts.
+func checkXFSGrow(t *testing.T, p *Provider, r *fakeRunner, tc xfsGrowCase, err error) {
+	t.Helper()
+	want := "may have reached another filesystem"
+	if tc.plain {
+		want = "could not be identified"
+		r.assertNotRan(t, "xfs_growfs")
+	} else {
+		r.assertRan(t, "xfs_growfs "+testMountPoint)
+	}
+	if tc.cause == nil {
+		if err != nil {
+			t.Fatalf("err = %v, want the grow to count", err)
+		}
+		if growIsOwed(t, p) {
+			t.Error("the filesystem grew and the record still owes the grow")
+		}
+		return
+	}
+	var refused *VolumeError
+	if !errors.As(err, &refused) || refused.Op != opGrow {
+		t.Fatalf("err = %v, want a *VolumeError of the grow", err)
+	}
+	if !errors.Is(err, tc.cause) {
+		t.Errorf("err = %v, want it to wrap %v", err, tc.cause)
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %v, want it to say %q", err, want)
+	}
+	if !growIsOwed(t, p) {
+		t.Error("the debt was cleared by a grow that may have reached another filesystem")
+	}
+}
+
+// TestAnXFSGrowNeedsTheMountsIdentity: without an identity before the tool there
+// is nothing to compare with after it, so the tool does not run.
+func TestAnXFSGrowNeedsTheMountsIdentity(t *testing.T) {
+	p, r, _ := newTestProviderWithMounter(t)
+	spec := defaultSpec()
+	spec.FSType = "xfs"
+	provision(t, p, r, spec)
+	r.reset()
+	r.scriptMounts(devicePath(0), testMountPoint)
+	p.mountTable = &onceUnreadableTable{fakeRunner: r, err: errGrowTableUnreadable}
+
+	meta, err := p.loadMeta(testVolume)
+	if err != nil {
+		t.Fatalf("loadMeta: %v", err)
+	}
+	grown, err := p.growFilesystemAt(context.Background(), &meta, testMountPoint, mountguard.UnknownID)
+	var refused *VolumeError
+	if grown || !errors.As(err, &refused) || !errors.Is(err, errGrowTableUnreadable) {
+		t.Fatalf("growFilesystemAt = %v, %v; want a *VolumeError wrapping the failed read", grown, err)
+	}
+	r.assertNotRan(t, "xfs_growfs")
+}
+
+// TestResizeGrowsOnlyWhereTheVolumeIsVisible: a covered path belongs to the
+// filesystem on top of it, so Resize takes a visible path or refuses.
+func TestResizeGrowsOnlyWhereTheVolumeIsVisible(t *testing.T) {
+	const covered = "/mnt/covered"
+	for name, tc := range map[string]struct {
+		fsType  string
+		mounts  []string
+		wantRan string
+	}{
+		"xfs with a visible path":   {fsType: "xfs", mounts: []string{covered, testMountPoint}, wantRan: "xfs_growfs " + testMountPoint},
+		"ext4 with a visible path":  {fsType: "ext4", mounts: []string{covered, testMountPoint}, wantRan: "resize2fs " + devicePath(0)},
+		"xfs with no visible path":  {fsType: "xfs", mounts: []string{covered}},
+		"ext4 with no visible path": {fsType: "ext4", mounts: []string{covered}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newTestProviderWithMounter(t)
+			spec := defaultSpec()
+			spec.FSType = tc.fsType
+			provision(t, p, r, spec)
+			oweGrow(t, p)
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidReports(devicePath(0), tc.fsType)
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: "vol1", VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(spec.SizeBytes, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			r.on(binResize2fs, devicePath(0)).returns("")
+			r.on(binXFSGrowfs, testMountPoint).returns("")
+			r.on(binXFSGrowfs, covered).returns("")
+			r.scriptMounts(devicePath(0), tc.mounts...)
+			r.overMount(covered, "/dev/other")
+
+			err := p.Resize(context.Background(), testVolume, spec.SizeBytes)
+			r.assertNotRan(t, "xfs_growfs "+covered)
+			if tc.wantRan != "" {
+				if err != nil {
+					t.Fatalf("Resize: %v", err)
+				}
+				r.assertRan(t, tc.wantRan)
+				if growIsOwed(t, p) {
+					t.Error("Resize grew the filesystem and left the record owing a grow")
+				}
+				return
+			}
+
+			var refused *VolumeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("Resize = %v, want a *VolumeError refusing the grow", err)
+			}
+			r.assertNotRan(t, "resize2fs")
+			r.assertNotRan(t, "e2fsck")
+			if !growIsOwed(t, p) {
+				t.Error("the debt was cleared although the volume did not grow")
+			}
+		})
+	}
+}
+
 // TestMountUsesTheCallersTypeForAnUnsupportedFilesystem pins the other branch:
 // a device carrying something this provider does not manage leaves both the
 // record and the caller's choice alone, rather than reaching for a filesystem
@@ -3930,6 +5510,84 @@ func TestResizeRefusesADetachedResource(t *testing.T) {
 	}
 	if meta.SizeBytes != testSize {
 		t.Errorf("recorded size = %d, want the unchanged %d", meta.SizeBytes, testSize)
+	}
+}
+
+// TestResizeRefusesAnUnprovableRole: only a Secondary defers the grow. A role that is not known, or a resource that
+// went down, may be a Primary that owes it, at the read before the extension and at the one after it.
+func TestResizeRefusesAnUnprovableRole(t *testing.T) {
+	newSize := testSize * 2
+	status := func(role string) string {
+		return statusJSON(testVolume, 0, role, "Connected", "Established", "UpToDate")
+	}
+	for name, tc := range map[string]struct {
+		status string
+		role   string // as reported
+		down   bool
+	}{
+		"no role":            {status: strings.Replace(status(""), `"role": "",`, "", 1)},
+		"Unknown":            {status: status("Unknown"), role: "Unknown"},
+		"a role of no DRBD":  {status: status("Tertiary"), role: "Tertiary"},
+		"a resource is down": {status: emptyStatus, down: true},
+	} {
+		for _, second := range []bool{false, true} {
+			for _, owed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/second read %v/owed %v", name, second, owed), func(t *testing.T) {
+					p, r := newTestProvider(t)
+					provision(t, p, r, defaultSpec())
+					before, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					before.FSGrowPending = owed
+					if err = p.writeMeta(&before); err != nil {
+						t.Fatalf("writeMeta: %v", err)
+					}
+					r.reset()
+
+					// Everything the resize would run is scripted, so that only the refusal stops it.
+					r.scriptLVS(lvsJSON(lvEntry{
+						Name: testVolume, VG: testVG,
+						Size: strconv.FormatInt(roundUpTo(backingBytes(testSize, false), testExtentSize), 10),
+					}))
+					r.on(binLVExtend, "--size", strconv.FormatInt(backingBytes(newSize, false), 10)+"b", "vg0/vol1").returns("")
+					resized := r.on(binDRBDAdm, "resize", testVolume).returns("")
+					r.scriptStatus(tc.status)
+					if second {
+						r.scriptStatus(primaryStatus(testVolume, 0))
+						resized.then(func() { r.scriptStatus(tc.status) })
+					}
+
+					err = p.Resize(context.Background(), testVolume, newSize)
+					var refused *RoleError
+					var down *VolumeError
+					switch {
+					case tc.down:
+						if !errors.As(err, &down) || down.Volume != testVolume || !errors.Is(err, common.ErrNotAttached) {
+							t.Errorf("Resize = %v, want a VolumeError for %s with ErrNotAttached", err, testVolume)
+						}
+					case !errors.As(err, &refused) || refused.Volume != testVolume || refused.Role != tc.role || !errors.Is(err, ErrRoleUnknown):
+						t.Errorf("Resize = %v, want a RoleError for %s with the role %q and ErrRoleUnknown", err, testVolume, tc.role)
+					}
+
+					if second {
+						r.assertRan(t, "drbdadm resize vol1")
+					} else {
+						r.assertNotRan(t, "lvextend")
+						r.assertNotRan(t, "drbdadm resize")
+					}
+					r.assertNotRan(t, "blkid")
+					after, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					if after.SizeBytes != testSize || after.FSGrowPending != owed || after.FSType != before.FSType {
+						t.Errorf("record after the refusal: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+							after.SizeBytes, after.FSGrowPending, after.FSType, testSize, owed, before.FSType)
+					}
+				})
+			}
+		}
 	}
 }
 

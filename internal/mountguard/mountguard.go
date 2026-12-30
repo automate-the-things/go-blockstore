@@ -54,12 +54,48 @@ var ErrTableCannotReport = errors.New(
 // ErrTargetTakenOver reports a rollback that did not happen because the mount at
 // the target stopped being the one this call made.
 //
-// It covers both shapes, because umount(2) cannot tell them apart either:
-// another DEVICE mounted over the target, and a second mount of the SAME device
-// stacked on it. In both, the thing that would be detached is somebody else's,
-// and the refused mount stays underneath it.
+// Unwind reports it for a second mount of the SAME device stacked on the target,
+// and pkg/local's key-file rollback and pkg/drbd's deferred grow for a target
+// where the volume is no longer visible. When another DEVICE is mounted over the
+// target, Unwind reports the
+// mount table's own error instead, mountinfo.ErrNotVisibleThere from the
+// kernel's table. In each case the path is not unmounted, because umount(2)
+// would detach somebody else's mount.
 var ErrTargetTakenOver = errors.New(
 	"the refused mount was left in place: the mount visible at the target is no longer the one this call made, and unmounting the path would detach that one instead")
+
+// ErrMountUnidentified reports a rollback that did not happen because the
+// refused mount could not be identified: its ID was never read, or the table gave
+// none for the mount at the target when the rollback looked. pkg/drbd also reports
+// it for a deferred grow it did not try, because it could not have rolled it back.
+//
+// Nothing read later can supply it: a mount that took the place of the refused
+// one looks the same. The mount may still be there, so an operator has to look.
+var ErrMountUnidentified = errors.New(
+	"nothing was unmounted, because the refused mount could not be identified: the filesystem may still be mounted at the target; check what is mounted there and unmount it by hand")
+
+// ErrMountReplaced reports that the mount at the target is not the one that was
+// there before: another mount of the same device has taken its place.
+var ErrMountReplaced = errors.New(
+	"another mount of the volume has taken the place of the one that was at the target")
+
+// ErrNoMountID reports a mount table that gives no ID for a mount, because it does
+// not implement PropagationOf or answered without one.
+var ErrNoMountID error = noMountIDError{}
+
+// noMountIDError is the type of ErrNoMountID, so that pkg/preflight can recognize it without importing this package.
+type noMountIDError struct{}
+
+func (noMountIDError) Error() string {
+	return "the mount table reports no ID for the mount at the target"
+}
+
+// LacksMountID marks the error for preflight.CapabilityError.Remedy.
+func (noMountIDError) LacksMountID() bool { return true }
+
+// UnknownID is the identity Verify returns when it could not read one. Unwind
+// unmounts nothing for it.
+const UnknownID uint32 = 0
 
 // Policy selects whether a provider verifies that the mount it just made can be
 // seen outside this mount namespace.
@@ -68,12 +104,13 @@ type Policy int
 const (
 	// Unchecked does not verify propagation after mounting.
 	//
-	// It is the zero value, and deliberately so: a mount is PRIVATE by default
-	// on an ordinary host, which is correct there and is what every
-	// non-containerized caller of this library has. Requiring propagation by
-	// default would refuse those deployments for a property they have no reason
-	// to want — the guard would be rejecting a correct environment, which is
-	// the failure mode a guard is least forgiven for.
+	// It is the zero value, and deliberately so: a mount takes its parent's
+	// propagation, which is SHARED on some hosts and PRIVATE on others, and
+	// either is correct for a caller whose mounts nobody outside its own mount
+	// namespace consumes. Requiring propagation by default would refuse the
+	// private ones for a property they have no reason to want — the guard would
+	// be rejecting a correct environment, which is the failure mode a guard is
+	// least forgiven for.
 	Unchecked Policy = iota
 
 	// Shared requires each mount to be SHARED, and refuses with a typed error
@@ -163,16 +200,13 @@ type Guard struct {
 // error over a filesystem it left mounted. Providers ask this at construction so
 // it is a startup refusal instead.
 func (g Guard) CanReport() bool {
-	if g.Table == nil {
-		return false
-	}
-	_, ok := g.Table.(mountinfo.PropagationReader)
+	_, ok := g.reader()
 	return ok
 }
 
 // Verify checks that the mount of device at target propagates, and is what turns
 // the silent failure into a refusal. It returns the kernel's identity for the
-// mount, which Unwind needs.
+// mount, which Unwind needs, or UnknownID when that identity was not read.
 //
 // It runs AFTER the mount rather than before, because propagation is a property
 // of the mount itself: it is inherited from the parent at the moment mount(2) is
@@ -188,13 +222,13 @@ func (g Guard) CanReport() bool {
 // is relying on it.
 func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error) {
 	if g.Policy != Shared {
-		return 0, nil
+		return UnknownID, nil
 	}
 
 	// A table without propagation support is refused when the guard is on.
 	reader, ok := g.reader()
 	if !ok {
-		return 0, &preflight.CapabilityError{
+		return UnknownID, &preflight.CapabilityError{
 			Capability: preflight.CapabilityMountPropagation,
 			Cause:      preflight.CauseIndeterminate,
 			Probe:      "asking the configured mount table for the propagation of " + target,
@@ -209,7 +243,7 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 	// Ask about this device at the path, so a mount landing on top cannot make the guard pass.
 	id, propagates, spelling, err := reader.PropagationOf(lookupCtx, device, target)
 	if err != nil {
-		return 0, &preflight.CapabilityError{
+		return UnknownID, &preflight.CapabilityError{
 			Capability: preflight.CapabilityMountPropagation,
 			Cause:      preflight.CauseIndeterminate,
 			Probe:      "reading the propagation of " + device + " at " + target + " from the kernel's mount table",
@@ -250,9 +284,14 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 // mount succeeding and the guard refusing it is small and it is not closed by a
 // provider's lock: anything on the host can mount over the target in it, and
 // umount(2) would then detach that filesystem instead — somebody else's, over a
-// rollback of our own. Unmount already refuses that case; a rollback that
-// reached past the same check would be the hazard reintroduced by the path that
-// exists to tidy up.
+// rollback of our own. The providers' Unmount already leaves that mount alone; a
+// rollback that reached past the same check would be the hazard reintroduced by
+// the path that exists to tidy up.
+//
+// With UnknownID there is nothing to compare, so it unmounts nothing and reports
+// ErrMountUnidentified. An identity read here would be that of whatever mount is
+// at the path by now, which can be another mount of the same device. The same
+// holds when the table gives no ID here: that does not show a takeover.
 //
 // The guard's finding is what the caller gets back either way. A failure to
 // unwind — the check, the unmount, or a target that is no longer ours — is
@@ -260,6 +299,10 @@ func (g Guard) Verify(ctx context.Context, device, target string) (uint32, error
 // finding, and what happened to the cleanup is a second fact about the same
 // event, and an operator needs both.
 func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, finding error, umount func(context.Context, string) error) error {
+	if id == UnknownID {
+		return errors.Join(finding, ErrMountUnidentified)
+	}
+
 	ctx, cancel := UnwindContext(ctx)
 	defer cancel()
 
@@ -273,6 +316,9 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 	if err != nil {
 		return errors.Join(finding, err)
 	}
+	if current == UnknownID {
+		return errors.Join(finding, ErrMountUnidentified)
+	}
 	if current != id {
 		return errors.Join(finding, ErrTargetTakenOver)
 	}
@@ -280,6 +326,45 @@ func (g Guard) Unwind(ctx context.Context, device, target string, id uint32, fin
 		return errors.Join(finding, err)
 	}
 	return finding
+}
+
+// MountID returns the kernel's ID of the mount of device that is visible at
+// target, for CheckMountID to compare with later.
+//
+// The ID is never UnknownID without an error. A table that reports no IDs is
+// ErrNoMountID: that the device is visible does not tell its mounts apart.
+func (g Guard) MountID(ctx context.Context, device, target string) (uint32, error) {
+	if g.Table == nil {
+		return UnknownID, ErrTableCannotReport
+	}
+	reader, ok := g.reader()
+	if !ok {
+		return UnknownID, ErrNoMountID
+	}
+	id, _, _, err := reader.PropagationOf(ctx, device, target)
+	if err != nil {
+		return UnknownID, err
+	}
+	if id == UnknownID {
+		return UnknownID, ErrNoMountID
+	}
+	return id, nil
+}
+
+// CheckMountID confirms that the mount of device at target is still the one
+// MountID returned want for. UnknownID matches nothing, not even itself.
+func (g Guard) CheckMountID(ctx context.Context, device, target string, want uint32) error {
+	if want == UnknownID {
+		return ErrNoMountID
+	}
+	current, err := g.MountID(ctx, device, target)
+	if err != nil {
+		return err
+	}
+	if current != want {
+		return ErrMountReplaced
+	}
+	return nil
 }
 
 // reader narrows the table to its optional propagation half.

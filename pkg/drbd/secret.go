@@ -18,9 +18,9 @@ package drbd
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
+	"strconv"
 
 	enclave "github.com/jeremyhahn/go-enclave"
 
@@ -55,8 +55,10 @@ import (
 type SecretProvider func(ctx context.Context, resource string) (enclave.ByteAccess, error)
 
 // FileSecretProvider returns a SecretProvider that reads the secret from a
-// file, re-reading it on each call so a rotated file takes effect without
-// restarting the process. The file's bytes are the secret, minus trailing
+// file, re-reading it on each call, so a changed file is used for the next
+// resource file generated, without restarting the process. Only Provision
+// generates one: a volume that already exists keeps the secret in its resource
+// file until that file is regenerated and adjusted on both nodes. The file's bytes are the secret, minus trailing
 // newline: an operator writing one with a text editor gets a newline they did
 // not intend, and unlike a LUKS key file — where the bytes are the passphrase
 // and cryptsetup says so — DRBD's shared secret is a string in a config file
@@ -68,29 +70,29 @@ func FileSecretProvider(path string) SecretProvider {
 	return func(_ context.Context, _ string) (enclave.ByteAccess, error) {
 		f, err := os.Open(path) // #nosec G304 -- path is operator configuration, not caller input
 		if err != nil {
-			return nil, fmt.Errorf("reading the replication secret file: %w", err)
+			return nil, &SecretError{Op: opSecretRead, Err: err}
 		}
 		defer func() { _ = f.Close() }()
 
 		info, err := f.Stat()
 		if err != nil {
-			return nil, fmt.Errorf("sizing the replication secret file: %w", err)
+			return nil, &SecretError{Op: opSecretSize, Err: err}
 		}
 		size := info.Size()
 		if size <= 0 {
-			return nil, errors.New("the replication secret file is empty")
+			return nil, &SecretError{Op: opSecretSize, Size: size, Limit: maxSecretFileBytes}
 		}
 		if size > maxSecretFileBytes {
-			return nil, fmt.Errorf("the replication secret file is %d bytes, over the %d-byte limit", size, maxSecretFileBytes)
+			return nil, &SecretError{Op: opSecretSize, Size: size, Limit: maxSecretFileBytes}
 		}
 
 		enc, err := enclave.NewMemorySized(int(size))
 		if err != nil {
-			return nil, fmt.Errorf("locking memory for the replication secret: %w", err)
+			return nil, &SecretError{Op: opSecretLock, Size: size, Err: err}
 		}
 		if err := enc.WithBytes(func(buf []byte) error {
 			if _, readErr := io.ReadFull(f, buf); readErr != nil {
-				return fmt.Errorf("reading the replication secret file: %w", readErr)
+				return &SecretError{Op: opSecretRead, Size: size, Err: readErr}
 			}
 			return nil
 		}); err != nil {
@@ -106,32 +108,45 @@ const maxSecretFileBytes = 4096
 // maxSharedSecretBytes is DRBD's limit on a shared secret.
 const maxSharedSecretBytes = 64
 
+// argSharedSecret names the secret in an ArgumentError.
+const argSharedSecret = "replication secret" // #nosec G101 -- the name of the argument, not a credential
+
 // validateSharedSecret allows printable ASCII without space, quote or backslash, within DRBD's length limit, so the secret cannot leave its quotes.
 func validateSharedSecret(secret []byte) error {
 	if len(secret) == 0 {
-		return fmt.Errorf("%w: the replication secret is empty", common.ErrInvalidArgument)
+		return &common.ArgumentError{Name: argSharedSecret, Reason: "the replication secret is empty"}
 	}
 	if len(secret) > maxSharedSecretBytes {
-		return fmt.Errorf("%w: the replication secret is %d bytes, over DRBD's %d-byte limit",
-			common.ErrInvalidArgument, len(secret), maxSharedSecretBytes)
+		return &common.ArgumentError{
+			Name: argSharedSecret,
+			Reason: "the replication secret is " + strconv.Itoa(len(secret)) + " bytes, over DRBD's " +
+				strconv.Itoa(maxSharedSecretBytes) + "-byte limit",
+		}
 	}
+	// The error names the class and the offset only: errors are logged, and the byte is part of the secret.
 	for i, b := range secret {
 		switch {
 		case b == '"' || b == '\\':
-			return fmt.Errorf("%w: the replication secret contains %q at byte %d, which would end or escape the quoted string it is written into",
-				common.ErrInvalidArgument, string(b), i)
+			return &common.ArgumentError{
+				Name: argSharedSecret,
+				Reason: "the replication secret contains a quote or a backslash at offset " + strconv.Itoa(i) +
+					", which would end or escape the quoted string it is written into",
+			}
 		case b < 0x21 || b > 0x7e:
 			// Everything outside printable ASCII, space included. A space is
 			// legal inside the quotes but invites a secret whose leading or
 			// trailing whitespace nobody can see in a config file.
-			return fmt.Errorf("%w: the replication secret contains a byte outside printable ASCII (%#02x at byte %d); it is written into a text configuration file drbdadm parses",
-				common.ErrInvalidArgument, b, i)
+			return &common.ArgumentError{
+				Name: argSharedSecret,
+				Reason: "the replication secret contains a space or a byte outside printable ASCII at offset " + strconv.Itoa(i) +
+					"; it is written into a text configuration file drbdadm parses",
+			}
 		}
 	}
 	return nil
 }
 
-// trimSecretFileNewline removes one trailing newline only.
+// trimSecretFileNewline removes one trailing LF, then one trailing CR, so a CR is removed with or without an LF after it.
 func trimSecretFileNewline(b []byte) []byte {
 	b = trimSuffixByte(b, '\n')
 	return trimSuffixByte(b, '\r')
@@ -152,10 +167,10 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 
 	enc, err := p.secrets(ctx, resource)
 	if err != nil {
-		return fmt.Errorf("obtaining the replication secret for %q: %w", resource, err)
+		return &SecretError{Op: opSecretObtain, Resource: resource, Err: err}
 	}
 	if enc == nil {
-		return fmt.Errorf("the secret provider returned no secret for %q", resource)
+		return &SecretError{Op: opSecretObtain, Resource: resource}
 	}
 
 	borrowErr := enc.WithBytes(func(buf []byte) error {
@@ -164,7 +179,7 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 			return err
 		}
 		if _, writeErr := w.Write(secret); writeErr != nil {
-			return fmt.Errorf("writing the replication secret for %q: %w", resource, writeErr)
+			return &SecretError{Op: opSecretWrite, Resource: resource, Err: writeErr}
 		}
 		return nil
 	})
@@ -173,9 +188,9 @@ func (p *Provider) writeSharedSecret(ctx context.Context, resource string, w io.
 	return errors.Join(borrowErr, enc.Destroy())
 }
 
-// errNoSecretProvider marks a provider configured without a way to obtain a
-// shared secret. It is internal: callers see it wrapped by the check in
-// Provision, which explains what to set.
+// errNoSecretProvider is a defensive guard in writeSharedSecret. New refuses a
+// provider without a secret source unless unauthenticated peers are allowed, and
+// writeResourceFile then writes no secret, so callers do not see this error.
 var errNoSecretProvider = errors.New("no replication secret provider is configured")
 
 // sharedSecretHash is the peer-authentication HMAC: SHA-256, FIPS-approved, not configurable.

@@ -114,10 +114,13 @@ func TestPostureNamesTheOrphanInspection(t *testing.T) {
 	if !strings.Contains(rendered, "orphaned dm-crypt mappings") {
 		t.Errorf("the posture does not mention the orphan inspection:\n%s", rendered)
 	}
-	for _, want := range []string{"REPORTED, NEVER REMOVED", "#41"} {
+	for _, want := range []string{"REPORTED, NEVER REMOVED", "set Options.LivenessOracle to have the question asked"} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("the posture does not say %q:\n%s", want, rendered)
 		}
+	}
+	if strings.Contains(rendered, "issue #") {
+		t.Errorf("the posture sends an operator to an issue number:\n%s", rendered)
 	}
 }
 
@@ -132,8 +135,7 @@ func TestPostureDistinguishesAnUncheckableKeyPath(t *testing.T) {
 	}
 
 	checked := newTestProvider(t, newFakeRunner(), func(o *Options) {
-		o.KeyProvider = FileKeyProvider("/etc/keys/v.key")
-		o.luksKeyFile = "/etc/keys/v.key"
+		o.LUKSKeyFile = "/etc/keys/v.key"
 	}).Posture().String()
 	if !strings.Contains(checked, "key-path containment: checked") {
 		t.Errorf("a checkable key path is not reported as checked:\n%s", checked)

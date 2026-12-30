@@ -15,7 +15,9 @@ package local
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
@@ -37,10 +39,16 @@ var reservedNamePrefixes = []string{"snapshot", "pvmove"}
 // validateName accepts an ASCII letter or digit followed by letters, digits and hyphens: safe as an LVM argument, dm name and path element.
 func validateName(kind, name string) error {
 	if name == "" {
-		return fmt.Errorf("%w: %s name is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind + " name",
+			Reason: fmt.Sprintf("%s name is empty", kind),
+		}
 	}
 	if len(name) > maxNameLen {
-		return fmt.Errorf("%w: %s name %q exceeds %d characters", common.ErrInvalidArgument, kind, name, maxNameLen)
+		return &common.ArgumentError{
+			Name:   kind + " name",
+			Reason: fmt.Sprintf("%s name %q exceeds %d characters", kind, name, maxNameLen),
+		}
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
@@ -48,12 +56,18 @@ func validateName(kind, name string) error {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
 		case c == '-' && i > 0:
 		default:
-			return fmt.Errorf("%w: %s name %q contains %q; permitted: letters, digits and hyphen, not leading", common.ErrInvalidArgument, kind, name, string(c))
+			return &common.ArgumentError{
+				Name:   kind + " name",
+				Reason: fmt.Sprintf("%s name %q contains %q; permitted: letters, digits and hyphen, not leading", kind, name, string(c)),
+			}
 		}
 	}
 	for _, p := range reservedNamePrefixes {
 		if strings.HasPrefix(name, p) {
-			return fmt.Errorf("%w: %s name %q starts with LVM-reserved word %q", common.ErrInvalidArgument, kind, name, p)
+			return &common.ArgumentError{
+				Name:   kind + " name",
+				Reason: fmt.Sprintf("%s name %q starts with LVM-reserved word %q", kind, name, p),
+			}
 		}
 	}
 	return nil
@@ -74,7 +88,10 @@ func validateFSType(fsType string) error {
 		return nil
 	}
 	if _, ok := mkfsBinaries[fsType]; !ok {
-		return fmt.Errorf("%w: filesystem type %q is not supported; permitted: %s", common.ErrInvalidArgument, fsType, strings.Join(sortedFSTypes(), ", "))
+		return &common.ArgumentError{
+			Name:   "filesystem type",
+			Reason: fmt.Sprintf("filesystem type %q is not supported; permitted: %s", fsType, strings.Join(sortedFSTypes(), ", ")),
+		}
 	}
 	return nil
 }
@@ -82,17 +99,23 @@ func validateFSType(fsType string) error {
 // sortedFSTypes returns the supported filesystem types in a stable order for
 // error messages.
 func sortedFSTypes() []string {
-	return []string{"ext2", "ext3", "ext4", "xfs"}
+	return slices.Sorted(maps.Keys(mkfsBinaries))
 }
 
 // validateMountFlags checks every flag against the allowlist and rejects "rw" alongside a read-only request.
 func validateMountFlags(readOnly bool, flags []string) error {
 	for _, f := range flags {
 		if _, ok := mount.Lookup(f); !ok {
-			return fmt.Errorf("%w: mount flag %q is not permitted", common.ErrInvalidArgument, f)
+			return &common.ArgumentError{
+				Name:   "mount flag",
+				Reason: fmt.Sprintf("mount flag %q is not permitted", f),
+			}
 		}
 		if readOnly && f == "rw" {
-			return fmt.Errorf("%w: mount flag %q contradicts MountOptions.ReadOnly", common.ErrInvalidArgument, f)
+			return &common.ArgumentError{
+				Name:   "mount flag",
+				Reason: fmt.Sprintf("mount flag %q contradicts MountOptions.ReadOnly", f),
+			}
 		}
 	}
 	return nil
@@ -107,26 +130,44 @@ func validateTarget(target string) error {
 // provider accepts from configuration or from a caller.
 func validateAbsPath(kind, target string) error {
 	if target == "" {
-		return fmt.Errorf("%w: %s is empty", common.ErrInvalidArgument, kind)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s is empty", kind),
+		}
 	}
 	// Control characters are refused; a space is allowed and round-trips through mountinfo.
 	for i := 0; i < len(target); i++ {
 		if c := target[i]; c < 0x20 || c == 0x7f {
-			return fmt.Errorf("%w: %s %q contains control character %#x", common.ErrInvalidArgument, kind, target, c)
+			return &common.ArgumentError{
+				Name:   kind,
+				Reason: fmt.Sprintf("%s %q contains control character %#x", kind, target, c),
+			}
 		}
 	}
 	if !filepath.IsAbs(target) {
-		return fmt.Errorf("%w: %s %q is not absolute", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is not absolute", kind, target),
+		}
 	}
 	if filepath.Clean(target) != target {
-		return fmt.Errorf("%w: %s %q is not a clean path", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is not a clean path", kind, target),
+		}
 	}
 	// Leading or trailing whitespace is refused: it cannot be matched against the mount table afterwards.
 	if strings.TrimSpace(target) != target {
-		return fmt.Errorf("%w: %s %q has leading or trailing whitespace", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q has leading or trailing whitespace", kind, target),
+		}
 	}
 	if target == "/" {
-		return fmt.Errorf("%w: %s %q is the root filesystem", common.ErrInvalidArgument, kind, target)
+		return &common.ArgumentError{
+			Name:   kind,
+			Reason: fmt.Sprintf("%s %q is the root filesystem", kind, target),
+		}
 	}
 	return nil
 }

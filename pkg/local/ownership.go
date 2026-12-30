@@ -16,7 +16,6 @@ package local
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 
@@ -67,15 +66,9 @@ func tagSafe(value string) bool {
 	return true
 }
 
-// parseMappingOwner reads the record off a volume's tags: none is unattributable, one is the answer, more or malformed is an error.
+// mappingOwner reads the record off a volume's tags: none is unattributable, one is the answer, more or malformed is an error.
 func (l lvInfo) mappingOwner() (owner mappingOwner, recorded bool, err error) {
-	var found []string
-	for _, t := range l.Tags {
-		if strings.HasPrefix(t, unlockedByTagPrefix) {
-			found = append(found, t)
-		}
-	}
-
+	found := l.unlockedByTags()
 	switch len(found) {
 	case 0:
 		return mappingOwner{}, false, nil
@@ -84,24 +77,17 @@ func (l lvInfo) mappingOwner() (owner mappingOwner, recorded bool, err error) {
 		node, boot, ok := strings.Cut(raw, unlockedByTagSeparator)
 		// Both halves must be exactly what this code writes.
 		if !ok || !tagSafe(node) || !tagSafe(boot) {
-			return mappingOwner{}, true, fmt.Errorf("%w: %q", errUnreadableOwnerTag, found[0])
+			return mappingOwner{}, true, &TagError{Tags: found, Err: errUnreadableOwnerTag}
 		}
 		return mappingOwner{Node: node, Boot: boot}, true, nil
 	default:
-		return mappingOwner{}, true, fmt.Errorf("%w: the volume carries %d of them: %s",
-			errUnreadableOwnerTag, len(found), strings.Join(found, ", "))
+		return mappingOwner{}, true, &TagError{Tags: found, Reason: "of them", Err: errUnreadableOwnerTag}
 	}
 }
 
 // unlockedByTags returns every ownership tag on the volume, for removal.
 func (l lvInfo) unlockedByTags() []string {
-	var found []string
-	for _, t := range l.Tags {
-		if strings.HasPrefix(t, unlockedByTagPrefix) {
-			found = append(found, t)
-		}
-	}
-	return found
+	return l.tagsWithPrefix(unlockedByTagPrefix)
 }
 
 // bootIDPath is where Linux publishes an identifier regenerated on every boot.
@@ -111,11 +97,11 @@ const bootIDPath = "/proc/sys/kernel/random/boot_id"
 func readBootID() (string, error) {
 	raw, err := os.ReadFile(bootIDPath)
 	if err != nil {
-		return "", fmt.Errorf("go-blockstore/local: reading %s: %w", bootIDPath, err)
+		return "", &LVMError{Op: opRead, Ref: bootIDPath, Err: err}
 	}
 	id := strings.TrimSpace(string(raw))
 	if !tagSafe(id) {
-		return "", fmt.Errorf("go-blockstore/local: %s holds %q, which cannot be recorded", bootIDPath, id)
+		return "", &TagValueError{Source: bootIDPath, Value: id}
 	}
 	return id, nil
 }
@@ -128,8 +114,7 @@ func (p *Provider) owner() (mappingOwner, error) {
 	}
 	node := string(p.nodeID)
 	if !tagSafe(node) {
-		return mappingOwner{}, fmt.Errorf("%w: node ID %q cannot be recorded on a volume, so a mapping made here could not be attributed to it",
-			common.ErrInvalidArgument, node)
+		return mappingOwner{}, &TagValueError{Source: "node ID", Value: node, Err: common.ErrInvalidArgument}
 	}
 	return mappingOwner{Node: node, Boot: boot}, nil
 }
@@ -145,18 +130,11 @@ func (p *Provider) recordMappingOwner(ctx context.Context, volID string, lv lvIn
 	}
 
 	// Replace any existing record in one lvchange, so the volume never carries two.
-	args := make([]string, 0, 2*len(lv.unlockedByTags())+3)
-	for _, stale := range lv.unlockedByTags() {
-		args = append(args, "--deltag", stale)
-	}
-	args = append(args, "--addtag", owner.tag(), p.lvRef(volID))
-
-	// Discarded deliberately: see the doc comment. A record that cannot be
+	//
+	// The error is not returned: see the doc comment. A record that cannot be
 	// written costs a mapping the reaper reports and never removes, which is
 	// strictly safer than refusing to attach.
-	//nolint:errcheck // best effort by design; the failure mode is documented above
-	_, writeErr := p.runner.Run(ctx, nil, "lvchange", args...)
-	return writeErr == nil
+	return p.retagLUKSHeader(ctx, volID, lv.unlockedByTags(), owner.tag()) == nil
 }
 
 // clearMappingOwner removes the record after the mapping is closed.

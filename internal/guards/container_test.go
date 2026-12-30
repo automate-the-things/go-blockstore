@@ -312,7 +312,7 @@ func hostMake(t *testing.T) string {
 	t.Helper()
 	found := gnuMake(t, os.Getenv("PATH"))
 	if found == "" {
-		ciWeaker(t, "this host has no GNU make, so nothing shows how the container suite starts", "install GNU make, as gmake or make")
+		ciWeaker(t, "this host has no GNU make, so nothing shows how a target of the Makefile runs", "install GNU make, as gmake or make")
 	}
 	return found
 }

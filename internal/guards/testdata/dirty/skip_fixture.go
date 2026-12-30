@@ -3,10 +3,10 @@
 // is wired up.
 //
 // There is one function per (receiver, method) pair the scanner recognizes, so
-// dropping any single entry from skipMethods or skipReceivers fails the golden
-// test. A fixture with several violations and a test asserting only "something
-// was found" would pass on the strength of the others — measured: removing
-// "Skip" from skipMethods left the first version of that test green.
+// dropping any single entry from skipMethods fails the golden test. A fixture
+// with several violations and a test asserting only "something
+// was found" would pass on the strength of the others — measured: with
+// "Skip" removed from skipMethods, a test of that kind stays green.
 //
 // It is not a _test.go file on purpose: the scanner must find a skip wherever
 // it is, and naming it _test.go inside testdata would make it look like a test

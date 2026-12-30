@@ -17,16 +17,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
+	"strings"
 )
 
 // ErrNoScanners reports a sweep with nothing to sweep.
 //
 // It is the top of the same fail-closed chain as ErrScanFoundNothingToExamine,
 // one level up: a sweep over zero scanners produces zero findings and exits 0,
-// which is byte-for-byte what a clean tree produces. That is not a theoretical
-// confusion — it is the observation that opened #47. A guard sweep over this
-// repository printed nothing, and the nothing meant "there are no guards".
+// which is byte-for-byte what a clean tree produces. The error keeps "there are
+// no guards" from reading as "the tree is clean".
 var ErrNoScanners = errors.New("guards: the sweep had no scanners to run, so its silence means nothing")
 
 // ErrFindings reports that the tree violates at least one guard.
@@ -60,6 +61,7 @@ func Report(out io.Writer, root string, scanners []Scanner) error {
 	results, err := Run(root, scanners)
 	if err != nil {
 		fmt.Fprintf(out, "FAIL: the scan itself did not run, which is not the same as passing:\n  %v\n", err)
+		writeFindings(out, scanners, results)
 		return err
 	}
 
@@ -86,23 +88,24 @@ func Report(out io.Writer, root string, scanners []Scanner) error {
 		return nil
 	}
 
-	// The findings themselves come last and grouped, in the file:line:message
-	// shape an editor jumps to, with the rule restated so the remedy does not
-	// depend on the reader already knowing which guard is which.
-	byName := make(map[string]Scanner, len(scanners))
-	for _, scanner := range scanners {
-		byName[scanner.Name] = scanner
-	}
-	for _, name := range names {
-		result := results[name]
-		if len(result.Findings) == 0 {
+	writeFindings(out, scanners, results)
+	fmt.Fprintf(out, "\nFAIL: %d finding(s) across %d scanner(s)\n", total, len(names))
+	return ErrFindings
+}
+
+// writeFindings lists the findings grouped by scanner, in the file:line:message
+// shape an editor jumps to, with the rule restated so the remedy does not
+// depend on the reader already knowing which guard is which.
+func writeFindings(out io.Writer, scanners []Scanner, results map[string]Result) {
+	ordered := slices.SortedFunc(slices.Values(scanners), func(a, b Scanner) int { return strings.Compare(a.Name, b.Name) })
+	for _, scanner := range ordered {
+		findings := results[scanner.Name].Findings
+		if len(findings) == 0 {
 			continue
 		}
-		fmt.Fprintf(out, "\n%s — %s\n", name, byName[name].What)
-		for _, finding := range result.Findings {
+		fmt.Fprintf(out, "\n%s — %s\n", scanner.Name, scanner.What)
+		for _, finding := range findings {
 			fmt.Fprintf(out, "  %s\n", finding)
 		}
 	}
-	fmt.Fprintf(out, "\nFAIL: %d finding(s) across %d scanner(s)\n", total, len(names))
-	return ErrFindings
 }

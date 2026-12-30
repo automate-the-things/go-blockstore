@@ -15,7 +15,6 @@ package local
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,25 +59,25 @@ func (p *Provider) lockVolumes(ctx context.Context, volIDs ...string) (func(), e
 // to stop.
 func (p *Provider) acquireVolumeLock(ctx context.Context, volID string) (*os.File, error) {
 	if err := os.MkdirAll(p.lockDir, 0o700); err != nil {
-		return nil, fmt.Errorf("go-blockstore/local: preparing the lock directory %q: %w", p.lockDir, err)
+		return nil, &LockError{Op: opPrepareLockDir, Dir: p.lockDir, Err: err}
 	}
 
 	path := filepath.Join(p.lockDir, p.lockFileName(volID))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- lockDir is operator configuration and volID is allowlist-validated
 	if err != nil {
-		return nil, fmt.Errorf("go-blockstore/local: opening the lock for %s: %w", p.lvRef(volID), err)
+		return nil, &LockError{Op: opOpenLock, Volume: p.lvRef(volID), Err: err}
 	}
 
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("go-blockstore/local: waiting for the lock on %s: %w", p.lvRef(volID), err)
+			return nil, &LockError{Op: opWaitLock, Volume: p.lvRef(volID), Err: err}
 		}
 
 		locked, err := tryLockFile(f)
 		if err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("go-blockstore/local: locking %s: %w", p.lvRef(volID), err)
+			return nil, &LockError{Op: opLock, Volume: p.lvRef(volID), Err: err}
 		}
 		if locked {
 			return f, nil
@@ -89,7 +88,7 @@ func (p *Provider) acquireVolumeLock(ctx context.Context, volID string) (*os.Fil
 		case <-ctx.Done():
 			timer.Stop()
 			_ = f.Close()
-			return nil, fmt.Errorf("go-blockstore/local: waiting for the lock on %s: %w", p.lvRef(volID), ctx.Err())
+			return nil, &LockError{Op: opWaitLock, Volume: p.lvRef(volID), Err: ctx.Err()}
 		case <-timer.C:
 		}
 	}

@@ -25,9 +25,10 @@ import (
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountguard"
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
+	"github.com/jeremyhahn/go-blockstore/pkg/preflight"
 )
 
-// Setting keys accepted by New, snake_case and shared with pkg/local; any other key is rejected.
+// Setting keys accepted by New, in snake_case; any other key is rejected. Some are spelled as in pkg/local, but node_id is not the same setting: there it names the host, here it is DRBD's numeric node id.
 const (
 	SettingVolumeGroup         = "volume_group"
 	SettingConfigDir           = "config_dir"
@@ -49,8 +50,10 @@ const (
 	// value it names is a path, and the secret itself never appears in source.
 	SettingReplicationSecretFile = "replication_secret_file"
 
-	// SettingAllowUnauthenticatedPeers ("true") provisions resources with no
-	// peer authentication at all.
+	// SettingAllowUnauthenticatedPeers ("true") lets resources be provisioned
+	// with no peer authentication at all. It is refused alongside
+	// SettingReplicationSecretFile, and has no effect when a SecretProvider is
+	// injected: the injected secret is used.
 	//
 	// It exists for lab bring-up and is named so that nobody sets it by
 	// accident or mistakes it for a tuning knob. Absent — the default — a
@@ -78,9 +81,11 @@ const (
 	SettingEncrypted = "encrypted"
 
 	// SettingLUKSKeyFile is the path to a file holding the LUKS passphrase. It
-	// is read on every operation that needs one, so a rotated file takes effect
-	// without restarting the process; the file's bytes are the passphrase,
-	// trailing newline included.
+	// is read on every operation that needs one, so a changed file is presented
+	// from the next operation on, without restarting the process. Changing the
+	// file does not re-key a container that already exists: it still opens only
+	// with the passphrase its keyslot holds. The file's bytes are the
+	// passphrase, trailing newline included.
 	//
 	// It must be an absolute path in cleaned form, and it must NOT be the file
 	// named by SettingReplicationSecretFile: that secret authenticates the peer
@@ -152,9 +157,12 @@ type Config struct {
 	// the management one. The per-resource port is appended to it.
 	NodeAddress net.IP
 
-	// NodeID is the local DRBD node id. Left unset, it and PeerNodeID are
-	// derived from the two node names so that both hosts reach the same
-	// assignment; see resolveNodeIDs.
+	// NodeID is the local DRBD node id. In a Config that ParseConfig made it is
+	// always resolved: with neither node_id nor peer_node_id set, it and
+	// PeerNodeID are derived from the two node names, so that both hosts reach
+	// the same assignment; see resolveNodeIDs. In a Config built in Go nothing
+	// is derived: a field left at zero is node id 0, which is a valid id and
+	// not a mark for "unset".
 	NodeID int
 
 	// PeerNode, PeerAddress and PeerNodeID are the same three values for the
@@ -179,8 +187,9 @@ type Config struct {
 	// WithSecretProvider instead.
 	ReplicationSecretFile string
 
-	// AllowUnauthenticatedPeers provisions resources with no peer
-	// authentication. It is off unless explicitly set.
+	// AllowUnauthenticatedPeers lets resources be provisioned with no peer
+	// authentication when no secret is configured or injected. It is off unless
+	// explicitly set.
 	AllowUnauthenticatedPeers bool
 
 	// WipeOnDelete zero-fills a volume's backing logical volume before removing
@@ -250,7 +259,7 @@ type Config struct {
 	// exposes no table reload, so a resize grows the device and the mapping
 	// follows only when it is next opened. Resize therefore completes while
 	// the container is closed (a Secondary), recording the grow the
-	// filesystem is owed for the next Mount to perform online; grows the
+	// filesystem is owed for the next writable Mount to perform online; grows the
 	// filesystem through an open mapping that still covers the device; and
 	// REFUSES, with ErrMappingStale, to grow one into a mapping the device
 	// has outgrown — naming the demote/promote cycle that reopens it — rather
@@ -281,9 +290,10 @@ type Config struct {
 
 // ParseConfig validates a settings map and fills in defaults.
 //
-// Required: vg, node-address, peer-node, peer-address. node-name defaults to
-// the host's name, which is what DRBD will match anyway; every other setting
-// has a default above.
+// Required: volume_group, node_address, peer_node, peer_address. node_name
+// defaults to the host's name, which is what DRBD will match anyway, and the
+// two node ids are derived from the node names; every other setting is
+// optional, with a default above or its zero value.
 func ParseConfig(settings map[string]string) (Config, error) {
 	known := map[string]struct{}{
 		SettingVolumeGroup: {}, SettingConfigDir: {}, SettingStateDir: {},
@@ -297,7 +307,10 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 	for k := range settings {
 		if _, ok := known[k]; !ok {
-			return Config{}, fmt.Errorf("%w: unknown setting %q (known: %s)", common.ErrInvalidArgument, k, sortedKeys(known))
+			return Config{}, &common.ArgumentError{
+				Name:   k,
+				Reason: fmt.Sprintf("unknown setting %q (known: %s)", k, sortedKeys(known)),
+			}
 		}
 	}
 
@@ -322,15 +335,19 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		cfg.StateDir = v
 	}
 	for key, dir := range map[string]string{SettingConfigDir: cfg.ConfigDir, SettingStateDir: cfg.StateDir} {
-		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, key, dir)
+		if pathErr := validateCleanAbsPath(key, dir); pathErr != nil {
+			return Config{}, pathErr
 		}
 	}
 
 	if v := settings[SettingNodeName]; v != "" {
 		cfg.NodeName = v
 	} else if cfg.NodeName, err = os.Hostname(); err != nil {
-		return Config{}, fmt.Errorf("%w: %s not given and the local hostname is unavailable: %w", common.ErrInvalidArgument, SettingNodeName, err)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingNodeName,
+			Reason: fmt.Sprintf("%s not given and the local hostname is unavailable", SettingNodeName),
+			Err:    err,
+		}
 	}
 	if hostErr := validateHostname(SettingNodeName, cfg.NodeName); hostErr != nil {
 		return Config{}, hostErr
@@ -343,7 +360,10 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, hostErr
 	}
 	if cfg.PeerNode == cfg.NodeName {
-		return Config{}, fmt.Errorf("%w: %s %q is the local node: a resource needs two distinct hosts", common.ErrInvalidArgument, SettingPeerNode, cfg.PeerNode)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingPeerNode,
+			Reason: fmt.Sprintf("%s %q is the local node: a resource needs two distinct hosts", SettingPeerNode, cfg.PeerNode),
+		}
 	}
 
 	if cfg.NodeAddress, err = requiredIP(settings, SettingNodeAddress); err != nil {
@@ -353,12 +373,18 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.NodeAddress.Equal(cfg.PeerAddress) {
-		return Config{}, fmt.Errorf("%w: %s and %s are the same address %s", common.ErrInvalidArgument, SettingNodeAddress, SettingPeerAddress, cfg.NodeAddress)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingNodeAddress,
+			Reason: fmt.Sprintf("%s and %s are the same address %s", SettingNodeAddress, SettingPeerAddress, cfg.NodeAddress),
+		}
 	}
 	// A resource writes both addresses into one config file, and DRBD cannot
 	// span address families within a connection.
 	if (cfg.NodeAddress.To4() == nil) != (cfg.PeerAddress.To4() == nil) {
-		return Config{}, fmt.Errorf("%w: %s and %s must be the same address family", common.ErrInvalidArgument, SettingNodeAddress, SettingPeerAddress)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingNodeAddress,
+			Reason: fmt.Sprintf("%s and %s must be the same address family", SettingNodeAddress, SettingPeerAddress),
+		}
 	}
 
 	if cfg.NodeID, cfg.PeerNodeID, err = resolveNodeIDs(settings, cfg.NodeName, cfg.PeerNode); err != nil {
@@ -376,8 +402,8 @@ func ParseConfig(settings map[string]string) (Config, error) {
 	}
 
 	if v := settings[SettingReplicationSecretFile]; v != "" {
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, SettingReplicationSecretFile, v)
+		if pathErr := validateCleanAbsPath(SettingReplicationSecretFile, v); pathErr != nil {
+			return Config{}, pathErr
 		}
 		cfg.ReplicationSecretFile = v
 	}
@@ -385,18 +411,22 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if raw, ok := settings[SettingPreflight]; ok && raw != "" {
-		mode, known := preflightModeNames[raw]
+		mode, known := preflight.ParseMode(raw)
 		if !known {
-			return Config{}, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingPreflight, raw, strings.Join(preflightModeSpellings(), ", "))
+			return Config{}, &common.ArgumentError{
+				Name:   SettingPreflight,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingPreflight, raw, strings.Join(preflight.ModeSpellings(), ", ")),
+			}
 		}
-		cfg.Preflight = mode
+		cfg.Preflight = PreflightMode(mode)
 	}
 	if raw, ok := settings[SettingMountPropagation]; ok && raw != "" {
 		policy, known := mountguard.Parse(raw)
 		if !known {
-			return Config{}, fmt.Errorf("%w: %s=%q is not one of %s",
-				common.ErrInvalidArgument, SettingMountPropagation, raw, strings.Join(mountguard.Spellings(), ", "))
+			return Config{}, &common.ArgumentError{
+				Name:   SettingMountPropagation,
+				Reason: fmt.Sprintf("%s=%q is not one of %s", SettingMountPropagation, raw, strings.Join(mountguard.Spellings(), ", ")),
+			}
 		}
 		cfg.MountPropagation = policy
 	}
@@ -408,36 +438,42 @@ func ParseConfig(settings map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	if v := settings[SettingLUKSKeyFile]; v != "" {
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
-			return Config{}, fmt.Errorf("%w: %s %q must be an absolute path in cleaned form", common.ErrInvalidArgument, SettingLUKSKeyFile, v)
+		if pathErr := validateCleanAbsPath(SettingLUKSKeyFile, v); pathErr != nil {
+			return Config{}, pathErr
 		}
 		cfg.LUKSKeyFile = v
 	}
 	// One file cannot hold both secrets: the replication secret is shared with the peer.
 	if cfg.LUKSKeyFile != "" && cfg.LUKSKeyFile == cfg.ReplicationSecretFile {
-		return Config{}, fmt.Errorf("%w: %s and %s name the same file %q: the peer-authentication secret must not also be the volume passphrase",
-			common.ErrInvalidArgument, SettingLUKSKeyFile, SettingReplicationSecretFile, cfg.LUKSKeyFile)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingLUKSKeyFile,
+			Reason: fmt.Sprintf("%s and %s name the same file %q: the peer-authentication secret must not also be the volume passphrase", SettingLUKSKeyFile, SettingReplicationSecretFile, cfg.LUKSKeyFile),
+		}
 	}
 	// Setting both says two contradictory things about the same resource. The
 	// secret would win, since it is what gets written, so the override would be
 	// a line in a config file asserting something untrue about the deployment.
 	if cfg.ReplicationSecretFile != "" && cfg.AllowUnauthenticatedPeers {
-		return Config{}, fmt.Errorf("%w: %s and %s contradict each other; remove one",
-			common.ErrInvalidArgument, SettingReplicationSecretFile, SettingAllowUnauthenticatedPeers)
+		return Config{}, &common.ArgumentError{
+			Name:   SettingReplicationSecretFile,
+			Reason: fmt.Sprintf("%s and %s contradict each other; remove one", SettingReplicationSecretFile, SettingAllowUnauthenticatedPeers),
+		}
 	}
 
 	return cfg, nil
 }
 
-// resolveNodeIDs assigns DRBD node IDs; with neither given, the lexicographically smaller name takes 0, and giving only one is refused.
+// resolveNodeIDs assigns DRBD node IDs; with neither given, the lexicographically smaller name takes 0, and giving only one is refused. An empty value counts as not given.
 func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (nodeID, peerNodeID int, err error) {
-	_, haveNode := settings[SettingNodeID]
-	_, havePeer := settings[SettingPeerNodeID]
+	haveNode := settings[SettingNodeID] != ""
+	havePeer := settings[SettingPeerNodeID] != ""
 
 	switch {
 	case haveNode != havePeer:
-		return 0, 0, fmt.Errorf("%w: %s and %s must be set together or not at all: a node id given on one side of a pair and derived on the other is how the two copies of a resource end up disagreeing",
-			common.ErrInvalidArgument, SettingNodeID, SettingPeerNodeID)
+		return 0, 0, &common.ArgumentError{
+			Name:   SettingNodeID,
+			Reason: fmt.Sprintf("%s and %s must be set together or not at all: a node id given on one side of a pair and derived on the other is how the two copies of a resource end up disagreeing", SettingNodeID, SettingPeerNodeID),
+		}
 
 	case !haveNode:
 		// Derived: the smaller name takes 0, on both hosts.
@@ -447,9 +483,8 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 		return 1, 0, nil
 	}
 
-	// Both keys are present in this branch, so the default passed here is never
-	// the value that comes back. There is deliberately no default node id; see
-	// the doc above.
+	// Both settings have a value here, so the default passed to optionalInt is
+	// never the value that comes back. There is deliberately no default node id.
 	if nodeID, err = optionalInt(settings, SettingNodeID, 0, 0, maxNodeID); err != nil {
 		return 0, 0, err
 	}
@@ -457,15 +492,32 @@ func resolveNodeIDs(settings map[string]string, nodeName, peerNode string) (node
 		return 0, 0, err
 	}
 	if nodeID == peerNodeID {
-		return 0, 0, fmt.Errorf("%w: %s and %s are both %d", common.ErrInvalidArgument, SettingNodeID, SettingPeerNodeID, nodeID)
+		return 0, 0, &common.ArgumentError{
+			Name:   SettingNodeID,
+			Reason: fmt.Sprintf("%s and %s are both %d", SettingNodeID, SettingPeerNodeID, nodeID),
+		}
 	}
 	return nodeID, peerNodeID, nil
+}
+
+// validateCleanAbsPath refuses a path setting that is relative or not in cleaned form.
+func validateCleanAbsPath(key, path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("%s %q must be an absolute path in cleaned form", key, path),
+		}
+	}
+	return nil
 }
 
 func requiredValue(settings map[string]string, key string) (string, error) {
 	v := settings[key]
 	if v == "" {
-		return "", fmt.Errorf("%w: setting %q is required", common.ErrInvalidArgument, key)
+		return "", &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q is required", key),
+		}
 	}
 	return v, nil
 }
@@ -488,10 +540,16 @@ func requiredIP(settings map[string]string, key string) (net.IP, error) {
 	}
 	ip := net.ParseIP(v)
 	if ip == nil {
-		return nil, fmt.Errorf("%w: setting %q is not an IP address: %q", common.ErrInvalidArgument, key, v)
+		return nil, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q is not an IP address: %q", key, v),
+		}
 	}
 	if ip.IsUnspecified() || ip.IsMulticast() {
-		return nil, fmt.Errorf("%w: setting %q must be a unicast address, got %q", common.ErrInvalidArgument, key, v)
+		return nil, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q must be a unicast address, got %q", key, v),
+		}
 	}
 	return ip, nil
 }
@@ -508,7 +566,10 @@ func optionalBool(settings map[string]string, key string) (bool, error) {
 	case "false":
 		return false, nil
 	default:
-		return false, fmt.Errorf("%w: setting %q must be \"true\" or \"false\", got %q", common.ErrInvalidArgument, key, raw)
+		return false, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q must be \"true\" or \"false\", got %q", key, raw),
+		}
 	}
 }
 
@@ -519,10 +580,16 @@ func optionalInt(settings map[string]string, key string, def, min, max int) (int
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%w: setting %q is not an integer: %q", common.ErrInvalidArgument, key, raw)
+		return 0, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q is not an integer: %q", key, raw),
+		}
 	}
 	if n < min || n > max {
-		return 0, fmt.Errorf("%w: setting %q must be in [%d,%d], got %d", common.ErrInvalidArgument, key, min, max, n)
+		return 0, &common.ArgumentError{
+			Name:   key,
+			Reason: fmt.Sprintf("setting %q must be in [%d,%d], got %d", key, min, max, n),
+		}
 	}
 	return n, nil
 }

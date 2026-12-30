@@ -146,7 +146,7 @@ Everything fails closed.
 1. No probe leaves anything behind. Some create a temporary file or directory, or a
    throwaway key, and remove it again. The mount probe never creates a mount.
 2. A capability that was not probed is never reported as passed.
-3. A remedy never recommends `--privileged`. The remedy for `mount-not-propagated` names
+3. Never recommend `--privileged` in a remedy. The remedy for `mount-not-propagated` names
    `privileged: true`, because Kubernetes demands it for `Bidirectional`.
 
 ## Persistence

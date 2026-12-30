@@ -17,15 +17,18 @@ package drbd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-enclave"
 
 	"github.com/jeremyhahn/go-blockstore/internal/luks"
 	"github.com/jeremyhahn/go-blockstore/internal/mount"
+	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
 )
 
 // luksBinary is the name the fake records LUKS operations under, in the same recorder as commands, so order across both is assertable.
@@ -217,6 +220,7 @@ func newEncryptedProviderWithMounter(t *testing.T) (*Provider, *fakeRunner, *fak
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	p.deviceNumber = r.deviceNumber
 	return p, r, crypt, m
 }
 
@@ -260,9 +264,300 @@ func assertNotRun(t *testing.T, r *fakeRunner, unwanted string) {
 }
 
 // blkidEmpty scripts the device probe as a device carrying no signature at all,
-// which is blkid's exit status 2.
+// which is blkid's exit status 2 and no output of wipefs.
 func (f *fakeRunner) blkidEmpty(dev string) {
 	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+	f.wipefsLists(dev).returns("")
+}
+
+// wipefsLists scripts the only form of wipefs that may run: without --no-act it erases what it finds.
+func (f *fakeRunner) wipefsLists(dev string) *fakeResponse {
+	return f.on(binWipefs, "--no-act", "--noheadings", dev)
+}
+
+// signedDevice scripts a device blkid is silent about and wipefs does not show to be empty.
+type signedDevice struct {
+	script func(r *fakeRunner, dev string)
+	check  func(t *testing.T, err error, dev string)
+	// owed says that Resize leaves the grow owed; otherwise it fails.
+	owed bool
+}
+
+var signedDevices = map[string]signedDevice{
+	"conflicting signatures": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("drbd0 0x438  ext2 3f1e\ndrbd0 0x8000 jfs\n")
+		},
+		check: assertSignedRefusal,
+		owed:  true,
+	},
+	"wipefs fails": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).fails(1, "wipefs: error: "+dev+": probing initialization failed: Permission denied")
+		},
+		check: assertFailedListing,
+	},
+	"wipefs fails in silence": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).fails(1, "")
+		},
+		check: assertFailedListing,
+	},
+	"blkid calls it ambivalent": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidAmbivalent(dev)
+		},
+		check: assertAmbivalentRefusal,
+		owed:  true,
+	},
+	"blkid calls it ambivalent in silence": {
+		script: func(r *fakeRunner, dev string) {
+			r.on(binBlkid, "-p", "-o", "export", dev).fails(8, "")
+		},
+		check: assertAmbivalentRefusal,
+		owed:  true,
+	},
+	"blkid calls it ambivalent at the second probe": {
+		script: func(r *fakeRunner, dev string) {
+			r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "").then(func() { r.blkidAmbivalent(dev) })
+		},
+		check: assertAmbivalentRefusal,
+		owed:  true,
+	},
+	"blkid fails with another status": {
+		script: func(r *fakeRunner, dev string) {
+			r.on(binBlkid, "-p", "-o", "export", dev).fails(4, "")
+		},
+		check: assertFailedProbe,
+	},
+	"blkid fails with another status at the second probe": {
+		script: func(r *fakeRunner, dev string) {
+			probe := r.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "")
+			probe.then(func() { r.on(binBlkid, "-p", "-o", "export", dev).fails(4, "") })
+		},
+		check: assertFailedProbe,
+	},
+}
+
+// blkidAmbivalent scripts the exit status and the text that the manual page of blkid gives for conflicting signatures.
+func (f *fakeRunner) blkidAmbivalent(dev string) {
+	f.on(binBlkid, "-p", "-o", "export", dev).fails(8, "blkid: error: "+dev+": ambivalent result")
+}
+
+// assertAmbivalentRefusal requires the refusal of a device with signatures, with the exit status of blkid in it.
+func assertAmbivalentRefusal(t *testing.T, err error, dev string) {
+	t.Helper()
+	assertSignedRefusal(t, err, dev)
+	assertFailedTool(t, err, opProbe, binBlkid, dev)
+	var said *CommandError
+	if !errors.As(err, &said) || said.ExitCode != 8 {
+		t.Errorf("err = %v, want the CommandError with exit status 8", err)
+	}
+}
+
+// assertFailedProbe requires the failure of blkid, which is not the finding of a signature.
+func assertFailedProbe(t *testing.T, err error, dev string) {
+	t.Helper()
+	assertFailedTool(t, err, opProbe, binBlkid, dev)
+	if errors.Is(err, ErrDeviceHasSignatures) {
+		t.Errorf("err = %v, want no ErrDeviceHasSignatures: blkid only failed", err)
+	}
+}
+
+// assertSignedRefusal requires the refusal to format a device with signatures, naming it.
+func assertSignedRefusal(t *testing.T, err error, dev string) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Device != dev || !errors.Is(err, ErrDeviceHasSignatures) {
+		t.Fatalf("err = %v, want a DeviceError for %s with ErrDeviceHasSignatures", err, dev)
+	}
+	if !strings.Contains(err.Error(), dev) {
+		t.Errorf("err = %v, want it to name %s", err, dev)
+	}
+}
+
+// assertFailedListing requires the failure of wipefs, which is not the finding of a signature.
+func assertFailedListing(t *testing.T, err error, dev string) {
+	t.Helper()
+	assertFailedTool(t, err, opListSignatures, binWipefs, dev)
+	if errors.Is(err, ErrDeviceHasSignatures) {
+		t.Errorf("err = %v, want no ErrDeviceHasSignatures: nothing was listed", err)
+	}
+}
+
+// assertFailedTool requires a DeviceError of the step that carries the failure of the program.
+func assertFailedTool(t *testing.T, err error, op, program, dev string) {
+	t.Helper()
+	var failed *DeviceError
+	var said *CommandError
+	if !errors.As(err, &failed) || failed.Op != op || failed.Device != dev || !errors.As(err, &said) || said.Cmd != program {
+		t.Fatalf("err = %v, want a DeviceError of %q for %s with the CommandError of %s", err, op, dev, program)
+	}
+}
+
+// blkidCannotOpen scripts the device probe as failing to open the device: the exit status of an empty one, with a reason.
+func (f *fakeRunner) blkidCannotOpen(dev string) {
+	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "blkid: error: "+dev+": Permission denied")
+}
+
+// blkidAppears scripts a device that is missing for the first probe and carries fsType from then on.
+func (f *fakeRunner) blkidAppears(dev, fsType string) {
+	f.on(binBlkid, "-p", "-o", "export", dev).fails(blkidNoSig, "").then(func() { f.blkidReports(dev, fsType) })
+}
+
+// unseenDevice scripts a silent blkid exit that does not show an empty device, and names the cause of the refusal.
+type unseenDevice struct {
+	script func(r *fakeRunner, dev string)
+	cause  error
+}
+
+var unseenDevices = map[string]unseenDevice{
+	"missing before the probe": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.deviceAbsent(dev).onMountTable(func() { r.devicePresent(dev) })
+		},
+		cause: os.ErrNotExist,
+	},
+	"missing after the probe": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.onMountTable(func() { r.deviceAbsent(dev) })
+		},
+		cause: os.ErrNotExist,
+	},
+	"a mount table that cannot be read": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+		},
+		cause: os.ErrPermission,
+	},
+}
+
+// mountedDevices script a device blkid says nothing about, which at least one lookup of the mount table reports as mounted.
+var mountedDevices = map[string]func(r *fakeRunner, dev string){
+	"mounted at both lookups": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.scriptMount(dev, "/mnt/elsewhere")
+	},
+	"mounted, and wipefs would fail": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.wipefsLists(dev).fails(1, "wipefs: error: "+dev+": probing initialization failed: Device or resource busy")
+		r.scriptMount(dev, "/mnt/elsewhere")
+	},
+	"mounted only at the first lookup": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.scriptMount(dev, "/mnt/elsewhere")
+		r.onMountTable(func() { r.scriptMount(dev, "") })
+	},
+	"mounted only at the second lookup": func(r *fakeRunner, dev string) {
+		r.blkidEmpty(dev)
+		r.onMountTable(func() { r.scriptMount(dev, "/mnt/elsewhere") })
+	},
+}
+
+// assertMountedRefusal requires the refusal to format a mounted device, naming it.
+func assertMountedRefusal(t *testing.T, err error, dev string) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Device != dev || !errors.Is(err, ErrDeviceMounted) {
+		t.Fatalf("err = %v, want a DeviceError for %s with ErrDeviceMounted", err, dev)
+	}
+	if !strings.Contains(err.Error(), dev) {
+		t.Errorf("err = %v, want it to name %s", err, dev)
+	}
+}
+
+// changedDevice scripts an empty device whose path does not show the same device number after the checks as before.
+type changedDevice struct {
+	script func(r *fakeRunner, dev string)
+	cause  error
+}
+
+var changedDevices = map[string]changedDevice{
+	"another minor after wipefs": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() { r.replaceDevice(dev, 147, 9) })
+		},
+		cause: ErrDeviceChanged,
+	},
+	"another major after wipefs": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() { r.replaceDevice(dev, 253, 0) })
+		},
+		cause: ErrDeviceChanged,
+	},
+	"another device by the last lookup of the mount table": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() {
+				r.onMountTable(func() { r.replaceDevice(dev, 147, 9) })
+			})
+		},
+		cause: ErrDeviceChanged,
+	},
+	"another device by the first lookup of the mount table": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.onMountTable(func() { r.replaceDevice(dev, 147, 9) })
+		},
+		cause: ErrDeviceChanged,
+	},
+	"no number before the checks": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.failDeviceNumber(dev, os.ErrPermission)
+			r.wipefsLists(dev).returns("").then(func() { r.failDeviceNumber(dev, nil) })
+		},
+		cause: os.ErrPermission,
+	},
+	"no number after the checks": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() { r.failDeviceNumber(dev, mountinfo.ErrNotBlockDevice) })
+		},
+		cause: mountinfo.ErrNotBlockDevice,
+	},
+}
+
+// assertChangedRefusal requires the refusal of a device that was not shown to be the one the checks read.
+func assertChangedRefusal(t *testing.T, err error, dev string, cause error) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Op != opConfirmEmpty || failed.Device != dev || !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want a DeviceError of %q for %s with %v", err, opConfirmEmpty, dev, cause)
+	}
+	if got, want := errors.Is(err, ErrDeviceChanged), errors.Is(cause, ErrDeviceChanged); got != want {
+		t.Errorf("err = %v: matches ErrDeviceChanged: %v, want %v", err, got, want)
+	}
+}
+
+// assertUnseen requires the refusal of a device the mount table did not identify.
+func assertUnseen(t *testing.T, err error, dev string, cause error) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Op != opLookupMounts || failed.Device != dev || !errors.Is(err, cause) {
+		t.Errorf("err = %v, want a DeviceError for the lookup of %s with %v", err, dev, cause)
+	}
+}
+
+// assertFailedOpen requires the failed probe of the first device, with what blkid said about it.
+func assertFailedOpen(t *testing.T, err error) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Op != opProbe || failed.Device != devicePath(0) {
+		t.Fatalf("err = %v, want a DeviceError for the probe of %s", err, devicePath(0))
+	}
+	var said *CommandError
+	if !errors.As(err, &said) || said.ExitCode != blkidNoSig || said.Stderr == "" {
+		t.Errorf("err = %v, want the CommandError with blkid's text", err)
+	}
 }
 
 // blkidReports scripts the device probe as finding a filesystem type.
