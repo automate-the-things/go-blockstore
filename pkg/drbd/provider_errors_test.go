@@ -148,6 +148,8 @@ func TestRoleErrorMessagesAndCauses(t *testing.T) {
 			`volume "v1": drbdsetup reports role "Un\"known"`},
 		{"delete, role unknown", &RoleError{Op: opDelete, Volume: "v1", Role: "", Err: ErrRoleUnknown},
 			`volume "v1": drbdsetup reports role ""`},
+		{"resize, role unknown", &RoleError{Op: opResize, Volume: "v1", Role: "Tertiary", Err: ErrRoleUnknown},
+			`volume "v1": drbdsetup reports role "Tertiary"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkWrapped(t, tc.err, fmt.Errorf("%s: %w", tc.want, tc.err.Err))

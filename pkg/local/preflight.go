@@ -61,7 +61,7 @@ func requiredCapabilities(opts Options, mode PreflightMode) []preflight.Capabili
 	}
 
 	// Encryption needs the kernel keyring and implies device-mapper.
-	if all || (opts.luks == nil && (opts.Encrypted || opts.KeyProvider != nil)) {
+	if all || (opts.luks == nil && (opts.Encrypted || opts.KeyProvider != nil || opts.LUKSKeyFile != "")) {
 		capabilities = append(capabilities, preflight.CapabilityKernelKeyring)
 		usesDeviceMapper = true
 	}

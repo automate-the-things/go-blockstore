@@ -232,9 +232,9 @@ type Options struct {
 	LivenessOracle LivenessOracle
 
 	// Encrypted provisions new volumes as LUKS2 containers. It requires
-	// KeyProvider. Volumes already on disk are detected by probing rather than
-	// by this flag, so a provider with Encrypted false still attaches and
-	// mounts an encrypted volume as long as KeyProvider is set.
+	// LUKSKeyFile or KeyProvider. Volumes already on disk are detected by
+	// probing rather than by this flag, so a provider with Encrypted false still
+	// attaches and mounts an encrypted volume as long as one of the two is set.
 	//
 	// The container is LUKS2 with every cryptographic parameter pinned:
 	// PBKDF2-SHA-512, AES-256-XTS, and a 512-bit key. Nothing is left to the
@@ -266,11 +266,20 @@ type Options struct {
 	// caller's.
 	Encrypted bool
 
-	// luksKeyFile is the path SettingLUKSKeyFile named, when the KeyProvider was built from it; used to keep it out of workload paths.
-	luksKeyFile string
+	// LUKSKeyFile is the absolute, clean path to a file holding the LUKS passphrase, for a
+	// provider without a KeyProvider of its own: New reads it with
+	// FileKeyProvider. New refuses it together with KeyProvider, because it
+	// cannot tell whether the two agree.
+	//
+	// It is the only way to have the path checked: Mount and Attach refuse when
+	// the file is inside a volume. A KeyProvider is a function and names no path.
+	LUKSKeyFile string
 
-	// KeyProvider supplies LUKS passphrases. It is required when Encrypted is
-	// set and when operating on volumes that are already encrypted.
+	// KeyProvider supplies LUKS passphrases. It or LUKSKeyFile is required when
+	// Encrypted is set and when operating on volumes that are already encrypted.
+	//
+	// A path given only to FileKeyProvider is not checked against the volumes;
+	// set LUKSKeyFile instead to have it checked.
 	KeyProvider KeyProvider
 
 	// SnapshotCoWPercent sizes a snapshot's copy-on-write area as a percentage
@@ -351,6 +360,16 @@ type Options struct {
 func New(opts Options) (*Provider, error) {
 	if err := validateName("volume group", opts.VolumeGroup); err != nil {
 		return nil, err
+	}
+	if opts.LUKSKeyFile != "" {
+		if opts.KeyProvider != nil {
+			return nil, &common.ArgumentError{
+				Name: "LUKSKeyFile",
+				Reason: "LUKSKeyFile and KeyProvider are both set, and nothing shows that they give the same key; " +
+					"set LUKSKeyFile alone for a key file, or KeyProvider alone for another source",
+			}
+		}
+		opts.KeyProvider = FileKeyProvider(opts.LUKSKeyFile)
 	}
 	if opts.Encrypted && opts.KeyProvider == nil {
 		return nil, &common.ArgumentError{
@@ -451,7 +470,7 @@ func New(opts Options) (*Provider, error) {
 		runner:             runner,
 		encrypted:          opts.Encrypted,
 		keyProvider:        opts.KeyProvider,
-		keyFile:            opts.luksKeyFile,
+		keyFile:            opts.LUKSKeyFile,
 		snapshotCoWPercent: pct,
 		wipeOnDelete:       opts.WipeOnDelete,
 		lockDir:            lockDir,
