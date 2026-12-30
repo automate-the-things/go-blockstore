@@ -383,9 +383,9 @@ func (i treeImports) canBeHanded(dir string, build []*skipFile) bool {
 }
 
 // takesValues reports whether a file declares something through which another package can
-// hand it a value: an exported variable, function or method. A function counts when it has
-// a parameter or gives something, which can be written to. So does a method, and one of a
-// type that others can name counts for its receiver too.
+// hand it a value: an exported variable, function or method. A function needs a parameter,
+// or a result that can be written to. A method needs a parameter, or a receiver of a type
+// that others can name: what gives them a receiver of another type counts by itself.
 func (f *skipFile) takesValues() bool {
 	return slices.ContainsFunc(f.syntax.Decls, func(declaration ast.Decl) bool {
 		switch declaration := declaration.(type) {
