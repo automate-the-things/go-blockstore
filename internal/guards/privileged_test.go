@@ -132,6 +132,17 @@ func TestPrivilegedJudgesAFlagByItsPlace(t *testing.T) {
 		{"behind a number sign and a warning of a document", "cat <<EOF\n# never use it: $(docker run --privileged image)\nEOF", []int{2}},
 		{"behind text and a number sign of a document", "cat <<EOF\nname # never use $(docker run --privileged image)\nEOF", []int{2}},
 		{"in backquotes behind a number sign of a document", "cat <<EOF\n# never use it: `docker run --privileged image`\nEOF", []int{2}},
+		{"in a warning on a comment line of a document", "cat <<EOF\n# never use $(docker run --privileged image)\nEOF", []int{2}},
+		{"in backquotes in a warning of a document", "cat <<EOF\n# never use `docker run --privileged image`\nEOF", []int{2}},
+		{"in front of a warning of a document", "cat <<EOF\n# $(docker run --privileged image) never use it\nEOF", []int{2}},
+		{"behind the flag in a warning of a document", "cat <<EOF\n# never use --privileged: $(docker run --privileged image)\nEOF", []int{2}},
+		{"in a wrapped warning of a document", "cat <<EOF\n# never\n# use $(docker run --privileged image)\n# here\nEOF", []int{3}},
+		{"on the first line of a substitution in a warning", "cat <<EOF\n# never use $(docker run --privileged image |\nsh)\nEOF", []int{2}},
+		{"on the next line of a substitution in a warning", "cat <<EOF\n# never use $(docker run \\\n  --privileged image && echo \"never use it\")\nEOF", []int{3}},
+		{"within the lines of a substitution in a warning", "cat <<EOF\n# never use $(\ndocker run --privileged image && echo \"never use it\"\n)\nEOF", []int{3}},
+		{"within the lines of backquotes in a warning", "cat <<EOF\n# never use `\ndocker run --privileged image && echo \"never use it\"\n`\nEOF", []int{3}},
+		{"in a case in a warning of a document", "cat <<EOF\n# never use $(case a in a) docker run --privileged image;; esac)\nEOF", []int{2}},
+		{"in a warning behind a case of a document", "cat <<EOF\n$(case a in a) echo;; esac)\n# never use $(docker run --privileged image)\nEOF", []int{3}},
 
 		{"printed for another program", `docker run $(echo "never use --privileged") image`, []int{1}},
 		{"printed into a pipe", `echo "docker run --privileged image; echo never use it" | sh`, []int{1}},
@@ -165,6 +176,13 @@ func TestPrivilegedJudgesAFlagByItsPlace(t *testing.T) {
 		{"a warning in a comment line of a document", "cat <<EOF\n# never use --privileged\nEOF", nil},
 		{"a warning behind text and a number sign of a document", "cat <<EOF\nname # never use --privileged on $(hostname)\nEOF", nil},
 		{"a warning in a comment line with a substitution", "cat <<EOF\n# never use --privileged on $(hostname)\nEOF", nil},
+		{"a warning over comment lines of a document", "cat <<EOF\n# never use\n# --privileged on $(hostname)\n# or elsewhere\nEOF", nil},
+		{"a warning in a comment line behind a case", "cat <<EOF\n$(case a in a) echo;; esac)\n# never use --privileged\nEOF", nil},
+		{"a warning in a comment within a substitution", "cat <<EOF\n$(\n# never use --privileged\nhostname)\nEOF", nil},
+		{"a warning with an escaped substitution", "cat <<EOF\n# never use \\$(docker run --privileged image)\nEOF", nil},
+		{"a warning with a substitution in a quoted document", "cat <<'EOF'\n# never use $(docker run --privileged image)\nEOF", nil},
+		{"a warning with a substitution behind a document", "cat <<EOF\ntext\nEOF\n# never use $(docker run --privileged image)", nil},
+		{"a warning with a substitution in a comment", "# never use $(docker run --privileged image)", nil},
 	} {
 		inBlock, inRecipe := "- run: |\n", "all:\n"
 		for _, line := range strings.Split(tc.text, "\n") {
@@ -252,6 +270,7 @@ func TestPrivilegedKeepsWhatStandsBeforeAReadError(t *testing.T) {
 		{"heading in front of the error", "a.md", "# Use --privileged\n", []int{1}, []int{1}},
 		{"row in front of the error", "a.md", "| Use --privileged |\n", []int{1}, []int{1}},
 
+		{"command in a comment that the error cuts off", "a.sh", "cat <<EOF\n# never use $(docker run --privileged image)\n", []int{2}, []int{2}},
 		{"text that the error cuts off", "a.md", "Use --privileged.\n\nUse --privileged.\nMore.\n", []int{1}, []int{1, 3}},
 		{"comment that the error cuts off", "a.sh", "run --privileged\n# Use --privileged.\n", []int{1}, []int{1, 2}},
 		{"comment of a fence that the error cuts off", "a.md", "```sh\n# Use --privileged.\n", nil, []int{2}},

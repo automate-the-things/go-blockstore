@@ -429,6 +429,12 @@ type pageLine struct {
 // prose, where the answer only keeps it apart from other text.
 func (l pageLine) isComment() bool { return strings.HasPrefix(strings.TrimSpace(l.text), "#") }
 
+// runsFlag reports whether the shell runs the flag on a line that starts with a "#", as it
+// does in a substitution in a here-document. No warning around it excuses that.
+func (l pageLine) runsFlag() bool {
+	return slices.ContainsFunc(l.parts, func(part reading) bool { return part.isRun && part.offers() })
+}
+
 // offers returns whether a line of a script offers the flag. The command and the comment
 // are judged apart, so that "# never use it" does not excuse the command in front of it.
 func (l pageLine) offers() bool { return slices.ContainsFunc(l.parts, reading.offers) }
@@ -840,8 +846,8 @@ func scanTextForPrivileged(root, rel string) ([]Finding, error) {
 }
 
 // privilegedIn judges the lines of a file block by block. A command is a block by itself.
-// err is what ended the reading early, or nil. A block that it can have cut is not judged,
-// because its warning can stand in what is missing.
+// err is what ended the reading early, or nil. The prose of a block that it can have cut is
+// not judged, because its warning can stand in what is missing.
 func privilegedIn(rel string, lines []pageLine, err error) []Finding {
 	if err != nil && !errors.Is(err, bufio.ErrTooLong) && len(lines) > 0 {
 		lines = lines[:len(lines)-1] // the scanner also hands out half a line
@@ -860,11 +866,14 @@ func privilegedIn(rel string, lines []pageLine, err error) []Finding {
 		for ; end < len(lines) && carriesOn(lines[end-1], lines[end]); end++ {
 			block = append(block, lines[end].text)
 		}
-		if err != nil && end == len(lines) && lines[end-1].canGoOn() {
-			break
+		var offers []int
+		if err == nil || end < len(lines) || !lines[end-1].canGoOn() {
+			offers = mentionsWithoutWarning(block)
 		}
-		for _, offer := range mentionsWithoutWarning(block) {
-			findings = append(findings, privilegedFinding(rel, start+offer+1))
+		for i := range block {
+			if slices.Contains(offers, i) || lines[start+i].runsFlag() {
+				findings = append(findings, privilegedFinding(rel, start+i+1))
+			}
 		}
 		start = end
 	}

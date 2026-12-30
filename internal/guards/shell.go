@@ -150,6 +150,9 @@ type reading struct {
 	passages []passage
 	// isGuess: another reading of the line is the likely one.
 	isGuess bool
+	// isRun: the shell runs the command, although it can stand on a line that starts with a
+	// "#", because that line is in a here-document.
+	isRun bool
 }
 
 // behindCommand returns the reading of text whose command is the start of it.
@@ -194,8 +197,8 @@ func (r *shellReader) readEachWay(line string) []reading {
 
 // readText reads a line of shell, or of text that can hold some. Reading what is left
 // without the comment once more with no quote open could only take more away, so it is
-// not done. The first reading is the line. In a here-document another one can have what the
-// shell runs behind a "#", which starts no comment there.
+// not done. The first reading is the line. In a here-document another one has what the
+// shell runs, also behind a "#", which starts no comment there.
 func (r *shellReader) readText(text string, isShell bool) []reading {
 	switch {
 	case !isShell:
@@ -214,9 +217,10 @@ func (r *shellReader) readText(text string, isShell bool) []reading {
 		}
 		line := behindCommand(text, stripLineComment(text))
 		line.passages = document.passages(line.command)
-		parts := []reading{line}
-		if command := document.runsBehind(len(line.command), text, r.shell.isMake); command != "" {
-			parts = append(parts, reading{command: command})
+		isUnsure := document.inner != nil && document.inner.isLost
+		parts := []reading{line, {command: document.runs(text, r.shell.isMake), isRun: !isUnsure}}
+		if isUnsure { // the substitution can have ended, so the line is read as text too
+			parts = append(parts, reading{command: new(openDocument).runs(text, r.shell.isMake), isRun: true})
 		}
 		return parts
 	}
@@ -578,10 +582,10 @@ type openDocument struct {
 // backquoted matches the text in front of the "`" that ends a substitution.
 var backquoted = regexp.MustCompile("(?s)^(?:[^`\\\\]|\\\\.?)*")
 
-// runsBehind returns the text of the substitutions on a line of the body that go on behind
-// from. Outside them the body has no quotes and no comments. A substitution that cannot be
-// followed counts up to its "`", or as "$( )" up to the end of the document.
-func (d *openDocument) runsBehind(from int, line string, isMake bool) string {
+// runs returns the text of the substitutions on a line of the body. Outside them the body
+// has no quotes and no comments. A substitution that cannot be followed counts up to its
+// "`", or as "$( )" up to the end of the document.
+func (d *openDocument) runs(line string, isMake bool) string {
 	if d.isLiteral {
 		return ""
 	}
@@ -601,9 +605,7 @@ func (d *openDocument) runsBehind(from int, line string, isMake bool) string {
 			part = stripShellComment(rest, inner)
 			inner.isLost = inner.isLost || len(inner.documents) > 0
 		}
-		if at+len(part) > from {
-			command.WriteString(part + "\n")
-		}
+		command.WriteString(part + "\n")
 		switch {
 		case !inner.endsWithFirst:
 			at += len(rest) + 1
