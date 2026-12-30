@@ -84,8 +84,8 @@ const drbdReplicas = 2
 // portable consumer is a contract nobody is holding up.
 var ErrPrimary = errors.New("volume is primary on this node")
 
-// ErrRoleUnknown is returned by a destructive operation that cannot establish
-// what role the local node holds for a resource that is up.
+// ErrRoleUnknown is returned by a destructive operation, and by Resize, that
+// cannot establish what role the local node holds for a resource that is up.
 //
 // It exists because "not Primary" and "not known to be Primary" are different
 // answers, and only the first one makes a teardown safe. drbdsetup reports the
@@ -421,6 +421,27 @@ func (p *Provider) requirePrimary(ctx context.Context, name string) error {
 		return &RoleError{Op: opRequirePrimary, Volume: name, Role: string(role), Err: common.ErrNotPrimary}
 	}
 	return nil
+}
+
+// knownRole returns Primary or Secondary. A resource that is down and a role that is neither are errors;
+// consequence says in the first what is not done because of it.
+func (p *Provider) knownRole(ctx context.Context, op, name, consequence string) (common.ReplRole, error) {
+	role, rawRole, up, err := p.localRoleRaw(ctx, name)
+	if err != nil {
+		return common.ReplRoleUnknown, err
+	}
+	if !up {
+		return common.ReplRoleUnknown, &VolumeError{
+			Op:     op,
+			Volume: name,
+			Reason: fmt.Sprintf("volume %q: the resource is not up, so %s", name, consequence),
+			Err:    common.ErrNotAttached,
+		}
+	}
+	if role != common.ReplRolePrimary && role != common.ReplRoleSecondary {
+		return common.ReplRoleUnknown, &RoleError{Op: op, Volume: name, Role: rawRole, Err: ErrRoleUnknown}
+	}
+	return role, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1512,7 +1533,10 @@ func (p *Provider) growPath(ctx context.Context, meta *resourceMeta, dev, at str
 // The resource must be up. Extending the backing device of a resource that is
 // down leaves DRBD's internal metadata stranded away from the end of the device
 // with no drbdadm resize available to follow it, so this refuses with
-// ErrNotAttached before anything is extended.
+// ErrNotAttached before anything is extended. A role that is neither Primary nor
+// Secondary is refused there too, with ErrRoleUnknown: only a Secondary defers
+// the filesystem's grow. Both are errors as well when they show only after the
+// device grew; the record then stays as it was, and the repeat converges.
 //
 // Shrinking is refused. DRBD can shrink online, but the filesystem above it has
 // to be shrunk first and this provider has no way to know whether that has
@@ -1548,15 +1572,9 @@ func (p *Provider) resizeLocked(ctx context.Context, metaPtr *resourceMeta, newS
 	// An equal size is not a no-op: every step is idempotent and the repeat finishes a partial resize.
 
 	// The resource must be up, or extending the LV strands DRBD's metadata; ErrNotAttached otherwise.
-	if _, up, roleErr := p.localRole(ctx, meta.Name); roleErr != nil {
+	// So must its role be known: an unknown one can be a Primary, whose grow is not to be deferred.
+	if _, roleErr := p.knownRole(ctx, opResize, meta.Name, "its backing device cannot be extended safely"); roleErr != nil {
 		return roleErr
-	} else if !up {
-		return &VolumeError{
-			Op:     opResize,
-			Volume: meta.Name,
-			Reason: fmt.Sprintf("volume %q: the resource is not up, so its backing device cannot be extended safely", meta.Name),
-			Err:    common.ErrNotAttached,
-		}
 	}
 
 	// Recompute the backing target and skip steps already done, so a retried resize converges.
@@ -1715,11 +1733,12 @@ func (p *Provider) growFilesystemAt(ctx context.Context, meta *resourceMeta, tar
 // type is no evidence: Mount leaves it as it is over a filesystem this package does not manage.
 func (p *Provider) establishFSType(ctx context.Context, meta *resourceMeta, dev string) (bool, error) {
 	// DRBD will not open a Secondary's device at all, so there is nothing to probe there.
-	role, up, err := p.localRole(ctx, meta.Name)
+	// The role is read again, because it can have changed since the device grew.
+	role, err := p.knownRole(ctx, opGrow, meta.Name, "its filesystem was not looked for")
 	if err != nil {
 		return false, err
 	}
-	if !up || role != common.ReplRolePrimary {
+	if role == common.ReplRoleSecondary {
 		return false, nil
 	}
 	found, silent, err := p.probeDevice(ctx, dev)
