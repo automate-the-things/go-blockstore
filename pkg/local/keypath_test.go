@@ -27,13 +27,12 @@ import (
 	"github.com/jeremyhahn/go-blockstore/pkg/common"
 )
 
-// keyed builds a provider whose key file is at the given path, by the settings
-// route — the only route where this package can see the path at all.
+// keyed builds a provider whose key file is at the given path, named by
+// LUKSKeyFile — the only option where this package can see the path at all.
 func keyed(t *testing.T, runner *fakeRunner, keyFile string) *Provider {
 	t.Helper()
 	return newTestProvider(t, runner, func(o *Options) {
-		o.KeyProvider = FileKeyProvider(keyFile)
-		o.luksKeyFile = keyFile
+		o.LUKSKeyFile = keyFile
 	})
 }
 
@@ -205,7 +204,7 @@ func TestNoKeyFileConfiguredIsNotChecked(t *testing.T) {
 
 // TestTheSettingsRouteCarriesTheKeyPath is what makes any of this reachable in
 // the deployment it protects: the path is knowable only because NewFromSettings
-// kept it.
+// hands it to New as a path.
 func TestTheSettingsRouteCarriesTheKeyPath(t *testing.T) {
 	dir := t.TempDir()
 	keyFile := filepath.Join(dir, "volume.key")
@@ -223,6 +222,29 @@ func TestTheSettingsRouteCarriesTheKeyPath(t *testing.T) {
 	}
 	if p.keyFile != keyFile {
 		t.Errorf("keyFile = %q, want the configured path so containment can be checked", p.keyFile)
+	}
+}
+
+// TestLUKSKeyFileAloneGivesAWorkingEncryptedProvider: New reads the passphrase from the file and keeps the path for the checks.
+func TestLUKSKeyFileAloneGivesAWorkingEncryptedProvider(t *testing.T) {
+	keyFile := filepath.Join(t.TempDir(), "volume.key")
+	if err := os.WriteFile(keyFile, []byte("from-the-key-file"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	runner := newFakeRunner()
+	p := newTestProvider(t, runner, func(o *Options) {
+		o.Encrypted = true
+		o.LUKSKeyFile = keyFile
+	})
+
+	if _, err := p.Provision(context.Background(), common.VolumeSpec{Name: "data", SizeBytes: gib}); err != nil {
+		t.Fatalf("Provision = %v, want nil", err)
+	}
+	if call := runner.mustFind(t, luksBinary); string(call.Stdin) != "from-the-key-file" {
+		t.Errorf("%s was given the key %q, want the content of the key file", call.line(), call.Stdin)
+	}
+	if posture := p.Posture().String(); !strings.Contains(posture, "key-path containment: checked") {
+		t.Errorf("the key path is not reported as checked:\n%s", posture)
 	}
 }
 
@@ -433,8 +455,7 @@ func TestATableFromOutsideReportsAMissingDevice(t *testing.T) {
 					withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true}).
 					withBlkid(map[string]string{"/dev/vg0/data": fsType})
 				p := newTestProvider(t, runner, func(o *Options) {
-					o.KeyProvider = FileKeyProvider(keyFile)
-					o.luksKeyFile = keyFile
+					o.LUKSKeyFile = keyFile
 					o.MountTable = outsideTable{tc.lookup}
 				})
 

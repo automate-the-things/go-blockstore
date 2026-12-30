@@ -380,8 +380,7 @@ func TestAnUnreadableMountIDAloneDoesNotFailAMount(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
 			p, runner := mountable(t, func(o *Options) {
-				o.KeyProvider = FileKeyProvider(keyFile)
-				o.luksKeyFile = keyFile
+				o.LUKSKeyFile = keyFile
 			})
 			p.mountTable = table(runner)
 			runner.OnMount(func() { runner.withMounts(map[string][]string{"/dev/vg0/data": {target}}) })
@@ -403,8 +402,7 @@ func TestAKeyFileNeedsATableWithMountIDs(t *testing.T) {
 		"the key is outside the volume": func(t *testing.T) (*Provider, *fakeRunner, string) {
 			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
 			p, runner := mountable(t, func(o *Options) {
-				o.KeyProvider = FileKeyProvider(keyFile)
-				o.luksKeyFile = keyFile
+				o.LUKSKeyFile = keyFile
 			})
 			runner.OnMount(func() { runner.withMounts(map[string][]string{"/dev/vg0/data": {target}}) })
 			return p, runner, target
@@ -540,8 +538,7 @@ func TestAPropagationRefusalGoesByTheFirstIDRead(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
 			p, runner := mountable(t, requireShared, func(o *Options) {
-				o.KeyProvider = FileKeyProvider(keyFile)
-				o.luksKeyFile = keyFile
+				o.LUKSKeyFile = keyFile
 			})
 			p.mountTable = &scriptedReadsTable{fakeRunner: runner, before: func(read int) error {
 				return tc.before(runner, target, read)
@@ -605,8 +602,7 @@ func TestAMountThatTakesTheTargetBetweenTheIDReadsIsLeftAlone(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
 			p, runner := mountable(t, requireShared, func(o *Options) {
-				o.KeyProvider = FileKeyProvider(keyFile)
-				o.luksKeyFile = keyFile
+				o.LUKSKeyFile = keyFile
 			})
 			p.mountTable = &scriptedReadsTable{fakeRunner: runner, before: func(read int) error {
 				switch read {
@@ -650,8 +646,7 @@ func TestATableWithoutIDsFailsAMountThatRequiresPropagation(t *testing.T) {
 	const device = "/dev/vg0/data"
 	target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
 	p, runner := mountable(t, requireShared, func(o *Options) {
-		o.KeyProvider = FileKeyProvider(keyFile)
-		o.luksKeyFile = keyFile
+		o.LUKSKeyFile = keyFile
 	})
 	p.mountTable = noIDTable{runner}
 	runner.OnMount(func() {
@@ -730,8 +725,7 @@ func TestAPassedCheckWithoutAnIDIsRefusedWhenTheMountHadOne(t *testing.T) {
 					requireShared(o)
 				}
 				if !tc.noKeyFile {
-					o.KeyProvider = FileKeyProvider(keyFile)
-					o.luksKeyFile = keyFile
+					o.LUKSKeyFile = keyFile
 				}
 			})
 			p.mountTable = &lostIDTable{lost: tc.lost, scriptedReadsTable: scriptedReadsTable{
@@ -813,8 +807,7 @@ func TestAMountFoundAbsentRightAfterItWasMadeIsAFailure(t *testing.T) {
 			t.Run(name+"/"+policy, func(t *testing.T) {
 				target, keyFile := t.TempDir(), filepath.Join(t.TempDir(), "vol.key")
 				p, runner := mountable(t, append(opts, func(o *Options) {
-					o.KeyProvider = FileKeyProvider(keyFile)
-					o.luksKeyFile = keyFile
+					o.LUKSKeyFile = keyFile
 				})...)
 				p.mountTable = &scriptedReadsTable{fakeRunner: runner, before: func(read int) error {
 					if read == 1 {
