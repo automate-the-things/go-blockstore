@@ -546,6 +546,76 @@ func TestFailOpenEndsAHereDocumentByItsOperator(t *testing.T) {
 	}
 }
 
+// TestFailOpenReadsASubstitutionBehindANumberSignOfADocument has what a shell does with
+// each case: in the body of a here-document a "#" starts no comment, so a substitution
+// behind it runs, unless the word that ends the document is quoted.
+func TestFailOpenReadsASubstitutionBehindANumberSignOfADocument(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text string
+		want []int
+	}{
+		"a substitution":                    {"cat <<EOF\n# made by $(cmd || true)\nEOF", []int{2}},
+		"backquotes":                        {"cat <<EOF\n# made by `cmd || true`\nEOF", []int{2}},
+		"with tabs":                         {"cat <<-EOF\n# made by $(cmd || true)\nEOF", []int{2}},
+		"a second document":                 {"cat <<'A' <<B\n# $(cmd || true)\nA\n# $(cmd || true)\nB", []int{4}},
+		"a second substitution":             {"cat <<EOF\n# $(cmd) `cmd` $(cmd || true)\nEOF", []int{2}},
+		"an expansion around it":            {"cat <<EOF\n# ${name:-$(cmd || true)}\nEOF", []int{2}},
+		"arithmetic around it":              {"cat <<EOF\n# $((1 + $(cmd || true)))\nEOF", []int{2}},
+		"behind arithmetic":                 {"cat <<EOF\n# $((1 + (2))) $(cmd || true)\nEOF", []int{2}},
+		"quotes are text":                   {"cat <<EOF\n# it's '$(cmd || true)'\nEOF", []int{2}},
+		"an escaped backslash":              {"cat <<EOF\n# \\\\$(cmd || true)\nEOF", []int{2}},
+		"an escaped one in backquotes":      {"cat <<EOF\n# `cmd \\`cmd || true\\``\nEOF", []int{2}},
+		"a number sign in a quote in it":    {"cat <<EOF\n# $(cmd '# )' || true)\nEOF", []int{2}},
+		"a number sign in an expansion":     {"cat <<EOF\n$(cmd ${a%% # *} || true)\nEOF", []int{2}},
+		"what cannot be followed":           {"cat <<EOF\n# $(case a in a) cmd || true ;; esac)\nEOF", []int{2}},
+		"over lines":                        {"cat <<EOF\n# $(\ncmd '# a' || true\n)\nEOF", []int{3}},
+		"over lines, a quote in it":         {"cat <<EOF\n# $(cmd '\n# a' || true)\nEOF", []int{3}},
+		"over lines, another one behind it": {"cat <<EOF\n# $(\ncmd # not cmd || true\n) # $(cmd || true)\nEOF", []int{4}},
+		"backquotes over lines":             {"cat <<EOF\n# `cmd '\n# a' || true`\nEOF", []int{3}},
+
+		"no substitution":                  {"cat <<EOF\n# why || true\nEOF", nil},
+		"behind a substitution":            {"cat <<EOF\n# $(cmd) why || true\nEOF", nil},
+		"behind backquotes":                {"cat <<EOF\n# `cmd` why || true\nEOF", nil},
+		"in front of a substitution":       {"cat <<EOF\n# why || true $(cmd)\nEOF", nil},
+		"a quoted end":                     {"cat <<'EOF'\n# $(cmd || true) `cmd || true`\nEOF", nil},
+		"a double-quoted end":              {"cat <<\"EOF\"\n# $(cmd || true)\nEOF", nil},
+		"an escaped end":                   {"cat <<\\EOF\n# $(cmd || true)\nEOF", nil},
+		"an escaped substitution":          {"cat <<EOF\n# \\$(cmd || true)\nEOF", nil},
+		"escaped backquotes":               {"cat <<EOF\n# \\`cmd || true\\`\nEOF", nil},
+		"a process number":                 {"cat <<EOF\n# $$(cmd || true)\nEOF", nil},
+		"a process substitution":           {"cat <<EOF\n# <(cmd || true)\nEOF", nil},
+		"a comment in it":                  {"cat <<EOF\n# $(cmd # || true\n)\nEOF", nil},
+		"a comment in it hides another":    {"cat <<EOF\n# $(cmd # $(cmd || true)\n)\nEOF", nil},
+		"a comment in backquotes":          {"cat <<EOF\n# `cmd # || true`\nEOF", nil},
+		"over lines, a comment in it":      {"cat <<EOF\n# $(\n# not cmd || true\n)\nEOF", nil},
+		"over lines, text behind it":       {"cat <<EOF\n# $(\ncmd\n) # why || true\n# why || true\nEOF", nil},
+		"backquotes over lines, then text": {"cat <<EOF\n# `cmd\n# a` why || true\n# why || true\nEOF", nil},
+		"a comment behind the document":    {"cat <<EOF\n# $(cmd\nEOF\n# not cmd || true", nil},
+	} {
+		inBlock, inRecipe := "      - run: |\n", "all:\n"
+		for _, line := range strings.Split(tc.text, "\n") {
+			inBlock += "          " + line + "\n"
+			inRecipe += "\t" + strings.ReplaceAll(line, "$", "$$") + "\n"
+		}
+		t.Run(name+" in a script", func(t *testing.T) { requireReportedLines(t, "a.sh", tc.text+"\n", 0, tc.want) })
+		t.Run(name+" in a run block", func(t *testing.T) { requireReportedLines(t, "a.yml", inBlock, 1, tc.want) })
+		t.Run(name+" in a recipe", func(t *testing.T) { requireReportedLines(t, "Makefile", inRecipe, 1, tc.want) })
+	}
+	for name, tc := range map[string]struct {
+		file, text string
+		want       []int
+	}{
+		"a reference of Make":                {"Makefile", "all:\n\tcat <<EOF\n\t# $(call name, || true)\n\tEOF\n", nil},
+		"an escaped reference of Make":       {"Makefile", "all:\n\tcat <<EOF\n\t# \\$(call name, || true)\n\tEOF\n", nil},
+		"a substitution behind a reference":  {"Makefile", "all:\n\tcat <<EOF\n\t# $(name) $$(cmd || true)\n\tEOF\n", []int{3}},
+		"a substitution in a define":         {"Makefile", "define run\ncat <<EOF\n# $$(cmd || true)\nEOF\nendef\n", []int{3}},
+		"a substitution in a quoted scalar":  {"a.yml", `- run: "cat <<EOF\n# $(cmd || true)\nEOF"` + "\n", []int{1}},
+		"text behind one in a quoted scalar": {"a.yml", `- run: "cat <<EOF\n# $(cmd) why || true\nEOF"` + "\n", nil},
+	} {
+		t.Run(name, func(t *testing.T) { requireReportedLines(t, tc.file, tc.text, 0, tc.want) })
+	}
+}
+
 // requireReportedLines scans a tree with one file and compares the lines that are
 // reported, counted from the line behind the first above ones.
 // TestFailOpenCarriesAWordOnBehindASubstitution has what a shell does with each case: a
