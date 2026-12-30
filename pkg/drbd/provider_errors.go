@@ -104,6 +104,11 @@ var ErrDeviceMounted = errors.New("the device is mounted, so it is not empty")
 // nothing.
 var ErrDeviceHasSignatures = errors.New("the device carries signatures, so it is not empty")
 
+// ErrDeviceChanged is returned where a device would be formatted whose path led to another device number after the
+// checks than before them: what they found need not be about the device that is there now. A read-only Mount and
+// Resize return it too, although they format nothing.
+var ErrDeviceChanged = errors.New("the path leads to another device than before the checks")
+
 // VolumeError reports an operation that was refused, or a step that failed, on
 // one volume.
 //
