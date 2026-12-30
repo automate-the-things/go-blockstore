@@ -956,6 +956,8 @@ func newTestProvider(t *testing.T, runner *fakeRunner, mutate ...func(*Options))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	// The volumes of the fake have no node on the host.
+	p.deviceNumber = func(string) (uint32, uint32, error) { return 253, 0, nil }
 	return p
 }
 
