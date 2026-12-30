@@ -764,53 +764,150 @@ func TestSkipGuardsCountsThePackagesThatImport(t *testing.T) {
 		inside   = "import \"testing\"\n\nvar _ testing.TB\n"
 	)
 	for name, tc := range map[string]struct {
-		files     map[string]string
-		isUnknown bool
+		files map[string]string
+		// isUnknownBelow is for the same tree with each package below a directory named
+		// internal, where no other module can call it.
+		isUnknown, isUnknownBelow bool
 	}{
-		"an importing package":                   {map[string]string{"q/q.go": "package q\n\n" + hands}, true},
-		"one that another file of it leads out":  {map[string]string{"q/q.go": "package q\n\n" + passes, "q/suite.go": "package q\n\n" + outside}, true},
-		"one that a package of the tree leads":   {map[string]string{"q/q.go": "package q\n\nimport (\n\t\"example.com/tree/a\"\n\t\"example.com/tree/p\"\n)\n\nfunc init() { p.Use(a.Suite) }\n", "a/a.go": "package a\n\n" + outside}, true},
-		"a package two imports away":             {map[string]string{"q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + handsToQ}, true},
-		"a test of another package":              {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + hands}, true},
-		"a test beside another package":          {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q_test\n\n" + hands}, true},
-		"a test of a package that imports":       {map[string]string{"q/q.go": "package q\n\n" + passes, "q/q_test.go": "package q_test\n\n" + handsToQ}, true},
-		"a test that has it from another test":   {map[string]string{"q/export_test.go": "package q\n\n" + outside, "q/q_test.go": "package q_test\n\nimport (\n\t\"example.com/tree/p\"\n\t\"example.com/tree/q\"\n)\n\nfunc init() { p.Use(q.Suite) }\n"}, true},
-		"a test beside the package itself":       {map[string]string{"p/use_test.go": "package p_test\n\n" + hands}, true},
-		"a package with the name of a test":      {map[string]string{"p/use.go": strings.Replace(called, "package p", "package p_test", 1), "q/q.go": "package q\n\n" + strings.Replace(hands, "p.Use", "p_test.Use", 1)}, true},
-		"a command":                              {map[string]string{"cmd/tool/main.go": "package main\n\n" + hands}, true},
-		"a command beside the package itself":    {map[string]string{"p/gen.go": "//go:build ignore\n\npackage main\n\n" + hands}, true},
-		"a circle of builds, one of which leads": {map[string]string{"q/q.go": "package q\n\n" + passes, "q/r.go": "//go:build x\n\npackage q\n\nimport _ \"example.com/tree/r\"\n", "r/r.go": "//go:build !x\n\npackage r\n\n" + handsToQ}, true},
+		"an importing package":                   {map[string]string{"q/q.go": "package q\n\n" + hands}, true, true},
+		"one that another file of it leads out":  {map[string]string{"q/q.go": "package q\n\n" + passes, "q/suite.go": "package q\n\n" + outside}, true, true},
+		"one that a package of the tree leads":   {map[string]string{"q/q.go": "package q\n\nimport (\n\t\"example.com/tree/a\"\n\t\"example.com/tree/p\"\n)\n\nfunc init() { p.Use(a.Suite) }\n", "a/a.go": "package a\n\n" + outside}, true, true},
+		"a package two imports away":             {map[string]string{"q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + handsToQ}, true, true},
+		"a test of another package":              {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + hands}, true, true},
+		"a test beside another package":          {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q_test\n\n" + hands}, true, true},
+		"a test of a package that imports":       {map[string]string{"q/q.go": "package q\n\n" + passes, "q/q_test.go": "package q_test\n\n" + handsToQ}, true, true},
+		"a test that has it from another test":   {map[string]string{"q/export_test.go": "package q\n\n" + outside, "q/q_test.go": "package q_test\n\nimport (\n\t\"example.com/tree/p\"\n\t\"example.com/tree/q\"\n)\n\nfunc init() { p.Use(q.Suite) }\n"}, true, true},
+		"a test beside the package itself":       {map[string]string{"p/use_test.go": "package p_test\n\n" + hands}, true, true},
+		"a package with the name of a test":      {map[string]string{"p/use.go": strings.Replace(called, "package p", "package p_test", 1), "q/q.go": "package q\n\n" + strings.Replace(hands, "p.Use", "p_test.Use", 1)}, true, true},
+		"a command":                              {map[string]string{"cmd/tool/main.go": "package main\n\n" + hands}, true, true},
+		"a command beside the package itself":    {map[string]string{"p/gen.go": "//go:build ignore\n\npackage main\n\n" + hands}, true, true},
+		"a circle of builds, one of which leads": {map[string]string{"q/q.go": "package q\n\n" + passes, "q/r.go": "//go:build x\n\npackage q\n\nimport _ \"example.com/tree/r\"\n", "r/r.go": "//go:build !x\n\npackage r\n\n" + handsToQ}, true, true},
 
-		"an importer that reaches nothing outside": {map[string]string{"q/q.go": "package q\n\n" + passes, "q/more.go": "package q\n\n" + inside}, false},
+		"an importer that reaches nothing outside": {map[string]string{"q/q.go": "package q\n\n" + passes, "q/more.go": "package q\n\n" + inside}, true, false},
 		"importers that reach nothing outside": {map[string]string{
 			"q/q.go": "package q\n\n" + passes, "q/q_test.go": "package q_test\n\nimport _ \"example.com/tree/q\"\n",
 			"r/main.go": "package main\n\nimport _ \"example.com/tree/q\"\n",
-		}, false},
-		"a package that imports none of them":    {map[string]string{"q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + outside}, false},
-		"a package behind a test":                {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + handsToQ}, false},
-		"a command beside an importer":           {map[string]string{"q/q.go": "package q\n\n" + passes, "q/gen.go": "//go:build ignore\n\npackage main\n\n" + outside}, false},
-		"a command beside the package, no value": {map[string]string{"p/gen.go": "//go:build ignore\n\npackage main\n\n" + outside, "p/use_test.go": "package p_test\n\nimport _ \"example.com/tree/p\"\n"}, false},
-		"a call in a test that none imports":     {map[string]string{"p/use.go": "package p\n", "p/use_test.go": strings.Replace(called, "package p", "package p_test", 1), "q/q.go": "package q\n\n" + hands}, false},
-		"a method that no other module declares": {map[string]string{"p/use.go": strings.ReplaceAll(called, "VolumeID", "volumeID"), "q/q.go": "package q\n\n" + hands}, false},
-		"a method that is no skip":               {map[string]string{"p/use.go": strings.ReplaceAll(called, "SkipNow()\n", "SkipNow() error\n"), "q/q.go": "package q\n\n" + hands}, false},
+		}, true, false},
+		"a package that imports none of them":    {map[string]string{"q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + outside}, true, false},
+		"a package behind a test":                {map[string]string{"q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + passes, "r/r.go": "package r\n\n" + handsToQ}, true, false},
+		"a command beside an importer":           {map[string]string{"q/q.go": "package q\n\n" + passes, "q/gen.go": "//go:build ignore\n\npackage main\n\n" + outside}, true, false},
+		"a command beside the package, no value": {map[string]string{"p/gen.go": "//go:build ignore\n\npackage main\n\n" + outside, "p/use_test.go": "package p_test\n\nimport _ \"example.com/tree/p\"\n"}, true, false},
+		"a call in a test that none imports":     {map[string]string{"p/use.go": "package p\n", "p/use_test.go": strings.Replace(called, "package p", "package p_test", 1), "q/q.go": "package q\n\n" + hands}, false, false},
+		"a method that no other module declares": {map[string]string{"p/use.go": strings.ReplaceAll(called, "VolumeID", "volumeID"), "q/q.go": "package q\n\n" + hands}, false, false},
+		"a method that is no skip":               {map[string]string{"p/use.go": strings.ReplaceAll(called, "SkipNow()\n", "SkipNow() error\n"), "q/q.go": "package q\n\n" + hands}, false, false},
+	} {
+		if tc.files["p/use.go"] == "" {
+			tc.files["p/use.go"] = called
+		}
+		below := map[string]string{}
+		for file, text := range tc.files {
+			below["internal/"+file] = strings.ReplaceAll(text, "example.com/tree/", "example.com/tree/internal/")
+		}
+		for _, run := range []struct {
+			name, reported string
+			files          map[string]string
+			isUnknown      bool
+		}{
+			{name, "p/use.go", tc.files, tc.isUnknown},
+			{name + ", internal", "internal/p/use.go", below, tc.isUnknownBelow},
+		} {
+			t.Run(run.name, func(t *testing.T) {
+				run.files["go.mod"] = "module example.com/tree\n"
+				result, err := SkipGuards().Scan(newTree(t, run.files))
+				if err != nil {
+					t.Fatalf("Scan: %v", err)
+				}
+				if !run.isUnknown {
+					if len(result.Findings) > 0 {
+						t.Errorf("findings = %v, want none", result.Findings)
+					}
+					return
+				}
+				if len(result.Findings) != 1 || result.Findings[0].File != run.reported || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+					t.Errorf("findings = %v, want one in %s that cannot tell", result.Findings, run.reported)
+				}
+			})
+		}
+	}
+}
+
+// TestSkipGuardsCountsTheCallersOfAnotherModule: no package of the tree names another module
+// here. One of those can import a package of the tree, and hand it a value.
+func TestSkipGuardsCountsTheCallersOfAnotherModule(t *testing.T) {
+	const (
+		wanted   = "type elsewhere interface {\n\tSkipNow()\n\tVolumeID() string\n}\n\n"
+		body     = "(handle elsewhere) { handle.SkipNow() }\n"
+		exported = wanted + "func Use" + body
+		private  = wanted + "func use" + body
+		method   = wanted + "type user struct{ Handle elsewhere }\n\nfunc (u user) Use() { u.Handle.SkipNow() }\n"
+		passes   = "import \"example.com/tree/internal/p\"\n\nfunc Pass(handle interface {\n\tSkipNow()\n\tVolumeID() string\n}) {\n\tp.Use(handle)\n}\n"
+		imports  = "import _ \"example.com/tree/internal/p\"\n"
+		keeps    = "var kept any\n\nfunc Keep(value any) { kept = value }\n\nfunc Kept() any { return kept }\n"
+		takes    = "import \"example.com/tree/q\"\n\n" + private + "\nfunc init() { use(q.Kept().(elsewhere)) }\n"
+		volume   = "\ntype Volume struct{}\n\nfunc (Volume) volumeID() string { return \"\" }\n"
+	)
+	unexported := strings.ReplaceAll(exported, "VolumeID", "volumeID")
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  string // the file of the finding, if there is one
+	}{
+		"an exported function":                   {map[string]string{"p/use.go": "package p\n\n" + exported}, "p/use.go"},
+		"one at the root of the module":          {map[string]string{"use.go": "package tree\n\n" + exported}, "use.go"},
+		"a method":                               {map[string]string{"p/use.go": "package p\n\n" + wanted + "type User struct{ Handle elsewhere }\n\nfunc (u User) Use() { u.Handle.SkipNow() }\n"}, "p/use.go"},
+		"a variable":                             {map[string]string{"p/use.go": "package p\n\n" + wanted + "var Handle elsewhere\n\nfunc use() { Handle.SkipNow() }\n"}, "p/use.go"},
+		"a method of a type that is embedded":    {map[string]string{"p/use.go": "package p\n\n" + method + "\ntype User struct{ user }\n"}, "p/use.go"},
+		"a method of a type with an alias":       {map[string]string{"p/use.go": "package p\n\n" + method + "\ntype User = user\n"}, "p/use.go"},
+		"a method of a type that one is made of": {map[string]string{"p/use.go": "package p\n\n" + method + "\ntype outer struct{ user }\n\ntype User outer\n"}, "p/use.go"},
+		"a method with a parameter":              {map[string]string{"p/use.go": "package p\n\n" + wanted + "type user struct{}\n\nfunc (user) Use" + body}, "p/use.go"},
+		"a function that gives a place for it":   {map[string]string{"p/use.go": "package p\n\n" + wanted + "type user struct{ Handle elsewhere }\n\nvar own user\n\nfunc User() *user { return &own }\n\nfunc use() { own.Handle.SkipNow() }\n"}, "p/use.go"},
+		"a function in another file":             {map[string]string{"p/use.go": "package p\n\n" + private, "p/pass.go": "package p\n\nfunc Pass(handle elsewhere) { use(handle) }\n"}, "p/use.go"},
+		"a package that keeps the value":         {map[string]string{"p/use.go": "package p\n\n" + takes, "q/q.go": "package q\n\n" + keeps}, "p/use.go"},
+		"one that another package names": {map[string]string{
+			"p/use.go": "package p\n\n" + strings.Replace(takes, "q.Kept()", "q.Store{}.Kept()", 1),
+			"q/q.go":   "package q\n\nimport \"example.com/tree/a\"\n\ntype Store = a.Store\n",
+			"a/a.go":   "package a\n\nvar kept any\n\ntype Store struct{}\n\nfunc (Store) Keep(value any) { kept = value }\n\nfunc (Store) Kept() any { return kept }\n",
+		}, "p/use.go"},
+		"an internal package behind another":    {map[string]string{"internal/p/use.go": "package p\n\n" + exported, "q/q.go": "package q\n\n" + passes}, "internal/p/use.go"},
+		"an internal package two imports away":  {map[string]string{"internal/p/use.go": "package p\n\n" + exported, "internal/q/q.go": "package q\n\n" + passes, "r/r.go": "package r\n\nimport _ \"example.com/tree/internal/q\"\n"}, "internal/p/use.go"},
+		"a directory with a name like internal": {map[string]string{"internals/use.go": "package internals\n\n" + exported}, "internals/use.go"},
+		"a private method of an exported type":  {map[string]string{"p/use.go": "package p\n\n" + unexported + volume}, "p/use.go"},
+
+		"an internal package":                       {map[string]string{"internal/p/use.go": "package p\n\n" + exported}, ""},
+		"one below an internal directory":           {map[string]string{"q/internal/r/p/use.go": "package p\n\n" + exported}, ""},
+		"one that is internal itself":               {map[string]string{"q/internal/use.go": "package internal\n\n" + exported}, ""},
+		"one that an internal package imports":      {map[string]string{"internal/p/use.go": "package p\n\n" + exported, "internal/q/q.go": "package q\n\n" + passes}, ""},
+		"one that a command imports":                {map[string]string{"internal/p/use.go": "package p\n\n" + exported, "cmd/tool/main.go": "package main\n\n" + imports}, ""},
+		"one that a test imports":                   {map[string]string{"internal/p/use.go": "package p\n\n" + exported, "q/q.go": "package q\n", "q/q_test.go": "package q\n\n" + imports}, ""},
+		"one that imports a package with functions": {map[string]string{"internal/p/use.go": "package p\n\n" + takes, "q/q.go": "package q\n\n" + keeps}, ""},
+		"a command":                               {map[string]string{"cmd/tool/main.go": "package main\n\n" + exported}, ""},
+		"a command beside a package":              {map[string]string{"p/p.go": "package p\n\n" + keeps, "p/gen.go": "//go:build ignore\n\npackage main\n\n" + exported}, ""},
+		"a test":                                  {map[string]string{"p/use_test.go": "package p\n\n" + exported}, ""},
+		"a test of a package":                     {map[string]string{"p/p.go": "package p\n\n" + keeps, "p/use_test.go": "package p\n\n" + exported}, ""},
+		"a test beside a package":                 {map[string]string{"p/p.go": "package p\n\n" + keeps, "p/use_test.go": "package p_test\n\n" + exported}, ""},
+		"a function that is exported in a test":   {map[string]string{"p/use.go": "package p\n\n" + private, "p/export_test.go": "package p\n\nfunc Use(handle elsewhere) { use(handle) }\n"}, ""},
+		"nothing exported":                        {map[string]string{"p/use.go": "package p\n\n" + private}, ""},
+		"a method of a type that is not exported": {map[string]string{"p/use.go": "package p\n\n" + method + "\ntype User struct{ inner user }\n\ntype Name string\n"}, ""},
+		"a function that takes and gives nothing": {map[string]string{"p/use.go": "package p\n\n" + private + "\nfunc Run() {}\n"}, ""},
+		"a method that no other module declares":  {map[string]string{"p/use.go": "package p\n\n" + unexported}, ""},
+		"a method that is no skip":                {map[string]string{"p/use.go": "package p\n\n" + strings.Replace(exported, "SkipNow()\n", "SkipNow() error\n", 1)}, ""},
+		"a tree that is no module":                {map[string]string{"p/use.go": "package p\n\n" + exported, "go.mod": "// no module\n"}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			tc.files["go.mod"] = "module example.com/tree\n"
-			if tc.files["p/use.go"] == "" {
-				tc.files["p/use.go"] = called
+			if tc.files["go.mod"] == "" {
+				tc.files["go.mod"] = "module example.com/tree\n"
 			}
 			result, err := SkipGuards().Scan(newTree(t, tc.files))
 			if err != nil {
 				t.Fatalf("Scan: %v", err)
 			}
-			if !tc.isUnknown {
+			if tc.want == "" {
 				if len(result.Findings) > 0 {
 					t.Errorf("findings = %v, want none", result.Findings)
 				}
 				return
 			}
-			if len(result.Findings) != 1 || result.Findings[0].File != "p/use.go" || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
-				t.Errorf("findings = %v, want one in p/use.go that cannot tell", result.Findings)
+			if len(result.Findings) != 1 || result.Findings[0].File != tc.want || !strings.Contains(result.Findings[0].Message, "cannot tell what the receiver is") {
+				t.Errorf("findings = %v, want one in %s that cannot tell", result.Findings, tc.want)
 			}
 		})
 	}

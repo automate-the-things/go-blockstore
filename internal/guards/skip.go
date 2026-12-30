@@ -22,6 +22,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -104,6 +105,13 @@ var skipMethods = map[string]struct{}{
 // module. Its tests and commands count, in all builds together. Whether it does pass a
 // value is not looked at.
 //
+// Another module can import a package of the tree too, and hand it such a value. So the
+// receiver is as unknown in a package that one can import, or that such a package imports,
+// directly or through others. No other module imports a command, a test or a package below
+// a directory named internal. The package, or one of the tree that it leads to, must also
+// have a way in: an exported variable, or an exported function or method that a value can
+// go through. What the standard library keeps for a package is not looked at.
+//
 // # Why a skip counts where it is not called
 //
 // skip := t.SkipNow; skip() skips as t.SkipNow() does. No assignment is
@@ -139,6 +147,7 @@ type skipReference struct {
 	expression ast.Expr
 	name       *ast.Ident // in a selector the last one
 	isCalled   bool
+	isInTest   bool // in a test file, which is in no program of another module
 	// isTesting: it is the testing package's in at least one build.
 	// isSettled: at least one build tells whose it is.
 	// isOpen: at least one build that can compile does not tell.
@@ -165,6 +174,7 @@ func scanTreeForSkips(root string) (Result, error) {
 		imports  = treeImports{
 			module: modulePath(root), files: map[string][]*skipFile{}, all: map[string][]*skipFile{},
 			importers: map[string][]*skipFile{}, leading: map[string]bool{}, outside: map[string]bool{},
+			offered: map[string]bool{},
 		}
 	)
 	for _, rel := range names {
@@ -193,6 +203,7 @@ func scanTreeForSkips(root string) (Result, error) {
 		for _, build := range builds {
 			build.handles.isRead = imports.isRead
 			build.handles.reachesOutside = isHanded || imports.leaveTree(build.files)
+			build.handles.hasOutsideCallers = imports.canBeHanded(key.dir, build.files)
 		}
 		resolved[key] = builds
 	}
@@ -240,6 +251,8 @@ type treeImports struct {
 	// leading has the directories whose files lead to another module, and outside has for
 	// each import path that is not in the tree whether it is one of another module.
 	leading, outside map[string]bool
+	// offered has the directories that a program of another module can have in it.
+	offered map[string]bool
 }
 
 // add adds a parsed file. An import brings in no test and no command.
@@ -255,7 +268,12 @@ func (i treeImports) add(file *skipFile) {
 
 // isImportable reports whether an import of the directory brings the file in.
 func (f *skipFile) isImportable() bool {
-	return !strings.HasSuffix(f.rel, "_test.go") && f.syntax.Name.Name != "main"
+	return isImportableFile(f.rel, f.syntax.Name.Name)
+}
+
+// isImportableFile reports whether an import brings in a file of that name and package.
+func isImportableFile(name, inPackage string) bool {
+	return !strings.HasSuffix(name, "_test.go") && inPackage != "main"
 }
 
 // directory returns the directory of the tree that an import path names, if there is one.
@@ -300,6 +318,113 @@ func (i treeImports) follow() {
 			}
 		}
 	}
+	i.followOffered()
+}
+
+// followOffered finds the directories that another module can import, and those that they
+// import in turn. No other module can import from a tree that is no module.
+func (i treeImports) followOffered() {
+	if i.module == "" {
+		return
+	}
+	var pending []string
+	for dir, files := range i.files {
+		if len(files) > 0 && !slices.Contains(strings.Split(dir, "/"), "internal") {
+			pending = append(pending, dir)
+		}
+	}
+	maps.Copy(i.offered, i.reached(pending))
+}
+
+// reached returns directories of the tree with all that an import of them brings in.
+func (i treeImports) reached(pending []string) map[string]bool {
+	seen := map[string]bool{}
+	for ; len(pending) > 0; pending = pending[1:] {
+		if dir := pending[0]; !seen[dir] {
+			seen[dir] = true
+			pending = append(pending, i.directories(i.files[dir])...)
+		}
+	}
+	return seen
+}
+
+// directories returns the directories of the tree that files import.
+func (i treeImports) directories(files []*skipFile) []string {
+	var dirs []string
+	for _, file := range files {
+		for _, spec := range file.syntax.Imports {
+			if imported, err := strconv.Unquote(spec.Path.Value); err == nil {
+				if dir, isRead := i.directory(imported); isRead {
+					dirs = append(dirs, dir)
+				}
+			}
+		}
+	}
+	return dirs
+}
+
+// canBeHanded reports whether another module can hand a value to a build of the package in
+// dir: through what the package exports, or through a package of the tree that it leads to and
+// that can keep the value for it.
+func (i treeImports) canBeHanded(dir string, build []*skipFile) bool {
+	if !i.offered[dir] {
+		return false
+	}
+	build = slices.DeleteFunc(slices.Clone(build), func(file *skipFile) bool { return !file.isImportable() })
+	if slices.ContainsFunc(build, (*skipFile).takesValues) {
+		return true
+	}
+	for imported := range i.reached(i.directories(build)) {
+		if slices.ContainsFunc(i.files[imported], (*skipFile).takesValues) {
+			return true
+		}
+	}
+	return false
+}
+
+// takesValues reports whether a file declares something through which another package can
+// hand it a value: an exported variable, function or method. A function counts when it has
+// a parameter or gives something, which can be written to. So does a method, and one of a
+// type that others can name counts for its receiver too.
+func (f *skipFile) takesValues() bool {
+	return slices.ContainsFunc(f.syntax.Decls, func(declaration ast.Decl) bool {
+		switch declaration := declaration.(type) {
+		case *ast.FuncDecl:
+			of := declaration.Type
+			switch {
+			case !declaration.Name.IsExported():
+				return false
+			case declaration.Recv == nil:
+				return of.Params.NumFields()+of.Results.NumFields() > 0
+			}
+			receiver, isName := typeName(declaration.Recv.List[0].Type).(*ast.Ident)
+			return of.Params.NumFields() > 0 || isName && receiver.IsExported()
+		case *ast.GenDecl:
+			return slices.ContainsFunc(declaration.Specs, func(spec ast.Spec) bool {
+				switch spec := spec.(type) {
+				case *ast.ValueSpec:
+					return declaration.Tok == token.VAR && slices.ContainsFunc(spec.Names, (*ast.Ident).IsExported)
+				case *ast.TypeSpec:
+					return spec.Name.IsExported() && canGiveMethods(spec)
+				}
+				return false
+			})
+		}
+		return false
+	})
+}
+
+// canGiveMethods reports whether a type can have the methods of another one of its package,
+// which need not be exported: it is an alias, made of a type with a name, or embeds one.
+func canGiveMethods(spec *ast.TypeSpec) bool {
+	from := []ast.Expr{spec.Type}
+	if structure, ok := typeName(spec.Type).(*ast.StructType); ok {
+		from = embeddedIn(structure.Fields)
+	}
+	return slices.ContainsFunc(from, func(of ast.Expr) bool {
+		name, isName := typeName(of).(*ast.Ident)
+		return isName && types.Universe.Lookup(name.Name) == nil
+	})
 }
 
 // leaveTree reports whether files import a package of another module, by themselves or
@@ -391,6 +516,7 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 	}
 
 	file := &skipFile{rel: rel, syntax: syntax, constraints: constraints}
+	isInTest := strings.HasSuffix(rel, "_test.go")
 	called, selected := map[ast.Expr]bool{}, map[*ast.Ident]bool{}
 	hasDotImport := dotImportsTesting(syntax)
 	hasAnyDotImport := slices.ContainsFunc(syntax.Imports, func(spec *ast.ImportSpec) bool { return spec.Name != nil && spec.Name.Name == "." })
@@ -419,11 +545,11 @@ func parseSkipFile(fset *token.FileSet, root, rel string) (*skipFile, error) {
 		case *ast.SelectorExpr: // visited before its name
 			selected[node.Sel] = true
 			if _, watched := skipMethods[node.Sel.Name]; watched {
-				file.references = append(file.references, &skipReference{expression: node, name: node.Sel, isCalled: called[node]})
+				file.references = append(file.references, &skipReference{expression: node, name: node.Sel, isCalled: called[node], isInTest: isInTest})
 			}
 		case *ast.Ident: // a declaration is one too; it resolves to nothing
 			if hasDotImport && node.Name == "Short" && !selected[node] {
-				file.references = append(file.references, &skipReference{expression: node, name: node, isCalled: called[node]})
+				file.references = append(file.references, &skipReference{expression: node, name: node, isCalled: called[node], isInTest: isInTest})
 			}
 		}
 		return true
@@ -487,7 +613,7 @@ func resolvePackage(fset *token.FileSet, files []*skipFile) ([]*skipBuild, error
 func (b *skipBuild) markReferences() {
 	for _, file := range b.files {
 		for _, reference := range file.references {
-			isTesting, isSettled := isTestingReference(reference, b.info, b.handles)
+			isTesting, isSettled := isTestingReference(reference, b.info, b.handlesFor(reference))
 			reference.isTesting = reference.isTesting || isTesting
 			reference.isSettled = reference.isSettled || isSettled
 			if !isSettled {
@@ -495,6 +621,17 @@ func (b *skipBuild) markReferences() {
 			}
 		}
 	}
+}
+
+// handlesFor returns the testing handles as the file of a reference sees them. No program of
+// another module has a test file in it.
+func (b *skipBuild) handlesFor(reference *skipReference) *skipHandles {
+	if !reference.isInTest || !b.handles.hasOutsideCallers {
+		return b.handles
+	}
+	inTest := *b.handles
+	inTest.hasOutsideCallers = false
+	return &inTest
 }
 
 // settleStandard resolves a build again, with the packages of the standard library that it
@@ -547,7 +684,7 @@ func (b *skipBuild) isAsFound(reference *skipReference, info *types.Info) bool {
 	if info.Selections[selector].Obj().Pos() != b.info.Selections[selector].Obj().Pos() || !isCertain(selector, info) {
 		return false
 	}
-	isTesting, isSettled := isTestingMethod(b.info.Selections[selector], b.handles)
+	isTesting, isSettled := isTestingMethod(b.info.Selections[selector], b.handlesFor(reference))
 	return isSettled && !isTesting
 }
 
@@ -740,7 +877,7 @@ func (h *skipHandles) callThrough(receiver *types.Interface, name string) skipAn
 // every method of an interface and get to this package. It depends on nothing that is found
 // later, so an answer still only rises.
 func (h *skipHandles) canComeFromOutside(of *types.Interface, name string) bool {
-	if !h.reachesOutside {
+	if !h.reachesOutside && !h.hasOutsideCallers {
 		return false
 	}
 	for method := range of.Methods() {
@@ -938,9 +1075,11 @@ type skipHandles struct {
 	embeddable []types.Type
 	// isRead reports whether a package is in the tree, so that its types are judged there.
 	isRead func(imported string) bool
-	// reachesOutside: the files of the build, or a package that imports this one, import a
-	// package of another module, by themselves or through packages of the tree.
-	reachesOutside bool
+	// reachesOutside: the files of the build, or a package of the tree that imports this one,
+	// import a package of another module, by themselves or through packages of the tree.
+	// hasOutsideCallers is the other direction: another module can import this package, or
+	// one that leads to it, and hand it a value.
+	reachesOutside, hasOutsideCallers bool
 }
 
 // heldSkip is a skip method of a type, given as in the wrappers.
@@ -1004,8 +1143,8 @@ func (h *skipHandles) addsNothing(handle types.Type, of *types.Interface) bool {
 // isImportable reports whether another module can name a type: it is exported by a package
 // that is no command, and not in a test file.
 func isImportable(declared *types.TypeName, fset *token.FileSet) bool {
-	return declared.Exported() && declared.Parent() == declared.Pkg().Scope() && declared.Pkg().Name() != "main" &&
-		!strings.HasSuffix(fset.PositionFor(declared.Pos(), false).Filename, "_test.go")
+	return declared.Exported() && declared.Parent() == declared.Pkg().Scope() &&
+		isImportableFile(fset.PositionFor(declared.Pos(), false).Filename, declared.Pkg().Name())
 }
 
 // ownInstance returns a generic type with its own type parameters as the arguments, because
