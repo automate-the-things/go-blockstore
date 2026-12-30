@@ -130,6 +130,7 @@ func TestPrivilegedJudgesAFlagByItsPlace(t *testing.T) {
 		{"in a substitution of a document", "cat <<EOF\n$(docker run --privileged image) never use it\nEOF", []int{2}},
 		{"behind a number sign of a document", "cat <<EOF\n# $(docker run --privileged image)\nEOF", []int{2}},
 		{"behind a number sign and a warning of a document", "cat <<EOF\n# never use it: $(docker run --privileged image)\nEOF", []int{2}},
+		{"behind text and a number sign of a document", "cat <<EOF\nname # never use $(docker run --privileged image)\nEOF", []int{2}},
 		{"in backquotes behind a number sign of a document", "cat <<EOF\n# never use it: `docker run --privileged image`\nEOF", []int{2}},
 
 		{"printed for another program", `docker run $(echo "never use --privileged") image`, []int{1}},
@@ -162,6 +163,7 @@ func TestPrivilegedJudgesAFlagByItsPlace(t *testing.T) {
 		{"a printed warning with a variable", `X=1 echo "$(name) ${y:-z}: never use --privileged"`, nil},
 		{"a printed warning in a document", "cat >&2 <<EOF\nnever use --privileged\nEOF", nil},
 		{"a warning in a comment line of a document", "cat <<EOF\n# never use --privileged\nEOF", nil},
+		{"a warning behind text and a number sign of a document", "cat <<EOF\nname # never use --privileged on $(hostname)\nEOF", nil},
 		{"a warning in a comment line with a substitution", "cat <<EOF\n# never use --privileged on $(hostname)\nEOF", nil},
 	} {
 		inBlock, inRecipe := "- run: |\n", "all:\n"
