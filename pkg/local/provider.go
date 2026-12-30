@@ -54,6 +54,10 @@ type Provider struct {
 	bootID             func() (string, error)
 	liveness           LivenessOracle
 
+	// deviceNumber fails for a path that is no block device. It is a field because the tests use paths that the host
+	// does not have.
+	deviceNumber func(path string) (major, minor uint32, err error)
+
 	// preflightChecked is the capabilities the startup checks covered for this
 	// configuration, kept so Posture can name them rather than reporting that
 	// "preflight ran" — which says nothing about which of them it covered.
@@ -457,6 +461,7 @@ func New(opts Options) (*Provider, error) {
 		preflightChecked:   checked,
 		bootID:             bootID,
 		liveness:           opts.LivenessOracle,
+		deviceNumber:       mountinfo.DeviceNumber,
 		blockDevices:       blockDevices,
 		luks:               backend,
 		crypt: luks.NewManager(backend, opts.KeyProvider,

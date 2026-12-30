@@ -3028,6 +3028,80 @@ func TestMountReadOnlyDoesNotFormat(t *testing.T) {
 	assertNoMount(t, m)
 }
 
+// TestMountReadOnlyCallsNoDeviceEmptyOnSilence: the advice to mount it read-write once would have a device formatted
+// or fail again, so only a device that is confirmed empty gets it.
+func TestMountReadOnlyCallsNoDeviceEmptyOnSilence(t *testing.T) {
+	type refusal struct {
+		script func(r *fakeRunner, dev string)
+		check  func(t *testing.T, err error, dev string)
+	}
+	tests := map[string]refusal{}
+	for name, unseen := range unseenDevices {
+		tests["unseen: "+name] = refusal{unseen.script, func(t *testing.T, err error, dev string) {
+			t.Helper()
+			assertUnseen(t, err, dev, unseen.cause)
+		}}
+	}
+	for name, script := range mountedDevices {
+		tests["mounted: "+name] = refusal{script, assertMountedRefusal}
+	}
+	for name, signed := range signedDevices {
+		tests["signed: "+name] = refusal{signed.script, signed.check}
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			tc.script(r, devicePath(0))
+			r.on("mkfs.ext4", "-q", devicePath(0)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true})
+			tc.check(t, err, devicePath(0))
+			if errors.Is(err, common.ErrInvalidArgument) || strings.Contains(err.Error(), "read-write") {
+				t.Errorf("err = %v, want no advice to mount the volume read-write", err)
+			}
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestMountReadOnlyReadsADeviceThatAppearsAfterTheProbe: the silence was about its absence, so its filesystem is mounted.
+func TestMountReadOnlyReadsADeviceThatAppearsAfterTheProbe(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidAppears(devicePath(0), "xfs")
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("read-only Mount: %v", err)
+	}
+	r.assertNotRan(t, "mkfs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "xfs", mount.ReadOnly, "")
+}
+
+// TestMountReadOnlyOfAFilesystemNeedsNoMountTable: a type that the first probe finds leaves nothing to confirm.
+func TestMountReadOnlyOfAFilesystemNeedsNoMountTable(t *testing.T) {
+	p, r, m := newTestProviderWithMounter(t)
+	provision(t, p, r, defaultSpec())
+	r.reset()
+
+	r.scriptStatus(primaryStatus(testVolume, 0))
+	r.blkidReports(devicePath(0), "ext4")
+	r.failMountTable(&mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission})
+
+	if err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{ReadOnly: true}); err != nil {
+		t.Fatalf("read-only Mount: %v", err)
+	}
+	r.assertNotRan(t, "wipefs")
+	assertMounted(t, m, devicePath(0), testMountPoint, "ext4", mount.ReadOnly, "")
+}
+
 // TestResizeGrowsTheFilesystem covers the half of a resize that a caller
 // actually notices: growing the device leaves the filesystem on it exactly as
 // large as it was, so a volume that was "resized" would still report the old

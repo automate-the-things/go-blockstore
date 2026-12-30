@@ -1768,7 +1768,7 @@ func TestResizeReportsAnUnusableDevice(t *testing.T) {
 }
 
 // TestResizeOfARawVolumeNeedsNoMountTable: a table that cannot be read does not show that the device is there, and the
-// listing of its signatures does.
+// path itself and the listing of its signatures do.
 func TestResizeOfARawVolumeNeedsNoMountTable(t *testing.T) {
 	for name, tableErr := range map[string]error{
 		"missing":      &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrNotExist},
