@@ -66,6 +66,11 @@ type fakeRunner struct {
 	tableLookups  int
 	tableHook     func()
 
+	// numbers and numberErrs are the device numbers of paths that do not have the default one, and the failures to
+	// read one.
+	numbers    map[string][2]uint32
+	numberErrs map[string]error
+
 	// The propagation half of the mount table: what the kernel would report
 	// for a mount, the identity it would give that mount, and a hook that runs
 	// inside the window between the guard's verdict and the rollback.
@@ -327,6 +332,39 @@ func (f *fakeRunner) devicePresent(device string) *fakeRunner {
 	defer f.mu.Unlock()
 	delete(f.absentDevices, device)
 	return f
+}
+
+// deviceNumber stands in for mountinfo.DeviceNumber: the host does not have the paths of these tests.
+func (f *fakeRunner) deviceNumber(device string) (major, minor uint32, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.numberErrs[device]; err != nil {
+		return 0, 0, &mountinfo.DeviceError{Path: device, Err: err}
+	}
+	if number, ok := f.numbers[device]; ok {
+		return number[0], number[1], nil
+	}
+	return 147, 0, nil
+}
+
+// replaceDevice puts another device behind the path.
+func (f *fakeRunner) replaceDevice(device string, major, minor uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.numbers == nil {
+		f.numbers = make(map[string][2]uint32)
+	}
+	f.numbers[device] = [2]uint32{major, minor}
+}
+
+// failDeviceNumber makes the number of the path unreadable; nil makes it readable again.
+func (f *fakeRunner) failDeviceNumber(device string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.numberErrs == nil {
+		f.numberErrs = make(map[string]error)
+	}
+	f.numberErrs[device] = err
 }
 
 // MountPointsFor returns where the device is mounted.
@@ -709,6 +747,7 @@ func newTestProviderWith(t *testing.T, tweak func(map[string]string)) (*Provider
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	p.deviceNumber = r.deviceNumber
 	return p, r, m
 }
 

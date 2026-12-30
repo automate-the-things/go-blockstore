@@ -300,6 +300,27 @@ func TestPromoteFormatsNoContainerOnADeviceWithSignatures(t *testing.T) {
 	}
 }
 
+// TestPromoteFormatsNoContainerOnADeviceThatChanged: another device behind the path is not the one that was found empty.
+func TestPromoteFormatsNoContainerOnADeviceThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, _ := newEncryptedProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+
+			r.scriptStatus(emptyStatus)
+			r.on(binDRBDAdm, "primary", testVolume).returns("")
+			r.on(binDRBDAdm, "secondary", testVolume).returns("")
+			changed.script(r, devicePath(0))
+
+			assertChangedRefusal(t, p.Promote(context.Background(), testVolume), devicePath(0), changed.cause)
+			r.assertNotRan(t, "luks format")
+			r.assertNotRan(t, "luks open")
+			assertOrder(t, r, "drbdadm primary vol1", "drbdadm secondary vol1")
+		})
+	}
+}
+
 // TestPromoteOpensAContainerThatAppearsAfterTheProbe: the silence was about its absence, so it is not formatted over.
 func TestPromoteOpensAContainerThatAppearsAfterTheProbe(t *testing.T) {
 	p, r, _ := newEncryptedProvider(t)
@@ -567,6 +588,28 @@ func TestMountUsesThePlaintextDevice(t *testing.T) {
 	r.assertRan(t, "mkfs.ext4 -q "+cryptPath(testVolume))
 	assertNotRun(t, r, "mkfs.ext4 -q "+devicePath(0))
 	assertNotRun(t, r, "blkid -p -o export "+devicePath(0))
+}
+
+// TestMountFormatsNoMappingThatChanged: the mapping's path is a link, and another mapping behind it is not the one
+// that was found empty.
+func TestMountFormatsNoMappingThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r, crypt, m := newEncryptedProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			crypt.unlocked(cryptName(testVolume), devicePath(0))
+			r.reset()
+
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			changed.script(r, cryptPath(testVolume))
+			r.on("mkfs.ext4", "-q", cryptPath(testVolume)).returns("")
+
+			err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{})
+			assertChangedRefusal(t, err, cryptPath(testVolume), changed.cause)
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
 }
 
 // TestMountRefusesAVolumeWhoseContainerIsNotOpen: unestablished crypt state is an error.
