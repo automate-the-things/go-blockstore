@@ -55,6 +55,10 @@ type KeyProvider = luks.KeyProvider
 // operation on, without restarting the process. Changing the file does not
 // re-key a container that already exists: it still opens only with the
 // passphrase its keyslot holds.
+//
+// A path given here alone is not checked against the volumes, because the
+// provider cannot see it. Options.LUKSKeyFile reads the file the same way, and
+// Mount and Attach then refuse a key file that is inside a volume.
 func FileKeyProvider(path string) KeyProvider { return luks.FileKeyProvider(errScope, path) }
 
 // StaticKeyProvider returns a KeyProvider backed by a fixed passphrase, held in
