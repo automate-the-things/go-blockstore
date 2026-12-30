@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -461,7 +462,8 @@ func TestATypeFoundByTheSecondProbeNeedsTheDeviceToo(t *testing.T) {
 	}
 }
 
-// TestATypeCountsWhenTheMountTableCannotBeRead: such a table says nothing about the device, which blkid has read.
+// TestATypeCountsWhenTheMountTableCannotBeRead: such a table says nothing about the device, and the
+// path is one.
 func TestATypeCountsWhenTheMountTableCannotBeRead(t *testing.T) {
 	ctx := context.Background()
 	for table, cause := range map[string]error{
@@ -493,6 +495,114 @@ func TestATypeCountsWhenTheMountTableCannotBeRead(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestAPathThatIsNoDeviceIsRefusedWhenTheMountTableFails: blkid reads an image in a regular file, and wipefs lists
+// nothing on an empty one, so with a table that never looked at the path only the path itself shows what it is.
+func TestAPathThatIsNoDeviceIsRefusedWhenTheMountTableFails(t *testing.T) {
+	ctx := context.Background()
+	calls := map[string]func(*Provider) (string, error){
+		"Attach": func(p *Provider) (string, error) {
+			info, err := p.Attach(ctx, "data", "node-a")
+			return info.DevicePath, err
+		},
+		"Detach": func(p *Provider) (string, error) { return "", p.Detach(ctx, "data", "node-a") },
+		"Resize": func(p *Provider) (string, error) { return "", p.Resize(ctx, "data", 2*gib) },
+	}
+	tables := map[string]error{
+		"unreadable": &mountinfo.ReadError{Path: mountinfo.ProcPath, Err: os.ErrPermission},
+		"no lookup":  errNoLookup,
+	}
+	paths := map[string]error{"regular file": mountinfo.ErrNotBlockDevice, "missing": fs.ErrNotExist}
+	for answer, fsType := range map[string]string{"ext4": "ext4", fsTypeLUKS: fsTypeLUKS, "empty": ""} {
+		for table, tableErr := range tables {
+			for path, cause := range paths {
+				for method, call := range calls {
+					t.Run(strings.Join([]string{method, answer, table, path}, "/"), func(t *testing.T) {
+						types := map[string]string{dataMapping: "ext4"}
+						if fsType != "" {
+							types[dataDevice] = fsType
+						}
+						runner := luksVolume(true).withOpenMappings("bs-vg0_data").withBlkid(types).failMountTable(tableErr)
+						p := newTestProvider(t, runner, withKey)
+						p.deviceNumber = func(path string) (uint32, uint32, error) {
+							return 0, 0, &mountinfo.DeviceError{Path: path, Err: cause}
+						}
+
+						device, err := call(p)
+						var failed *LVMError
+						if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != dataDevice || !errors.Is(err, cause) {
+							t.Errorf("%s = %v, want an LVMError for %s with %v", method, err, dataDevice, cause)
+						}
+						if device != "" {
+							t.Errorf("%s returned the device %q", method, device)
+						}
+						assertTagKept(t, runner)
+						runner.mustNotRun(t, "lvextend")
+						assertNoLine(t, runner, "luks close bs-vg0_data")
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestNewChecksThePathItself: the check that New sets reads the host, where the other tests replace it.
+func TestNewChecksThePathItself(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(image, []byte("ext4"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, types := range map[string]map[string]string{"ext4": {image: "ext4"}, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner().withBlkid(types).failMountTable(errNoLookup)
+			p, err := New(Options{
+				VolumeGroup: "vg0", NodeID: "node-a", LockDir: t.TempDir(), Preflight: PreflightOff,
+				Runner: runner, Mounter: runner, MountTable: runner, BlockDevices: runner, luks: runner,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			fsType, err := p.settledFSType(context.Background(), image)
+			var failed *LVMError
+			if fsType != "" || !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != image ||
+				!errors.Is(err, mountinfo.ErrNotBlockDevice) {
+				t.Errorf("settledFSType = %q, %v, want an LVMError for %s with ErrNotBlockDevice", fsType, err, image)
+			}
+		})
+	}
+}
+
+// TestThePathIsCheckedOnlyWhenTheTableSaysNothingAboutIt: an answer of the table about the device stands.
+func TestThePathIsCheckedOnlyWhenTheTableSaysNothingAboutIt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tableErr error
+		checks   int
+	}{
+		"found":     {nil, 0},
+		"missing":   {&mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist}, 0},
+		"canceled":  {context.Canceled, 0},
+		"timed out": {context.DeadlineExceeded, 0},
+		"no lookup": {errNoLookup, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProvider(t, luksVolume(true).failMountTable(tc.tableErr))
+			var checked []string
+			p.deviceNumber = func(path string) (uint32, uint32, error) {
+				checked = append(checked, path)
+				return 253, 0, nil
+			}
+
+			_, err := p.settledFSType(context.Background(), dataDevice)
+			if wantErr := tc.tableErr != nil && tc.checks == 0; (err != nil) != wantErr {
+				t.Errorf("settledFSType error = %v, want an error: %t", err, wantErr)
+			}
+			if want := slices.Repeat([]string{dataDevice}, tc.checks); !slices.Equal(checked, want) {
+				t.Errorf("checked %q, want %q", checked, want)
+			}
+		})
 	}
 }
 
