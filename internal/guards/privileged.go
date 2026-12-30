@@ -257,14 +257,27 @@ func mentionsWithoutWarning(block []string) []int {
 	if len(lineOf) == 0 {
 		return nil
 	}
-	parts := strings.Split(text.String(), privilegedFlag)
+	joined := text.String()
+	parts := strings.Split(joined, privilegedFlag)
+	ends := sentenceEnd.FindAllStringIndex(joined, -1)
 
 	var offers, unexplained []int
 	warned := false
+	start, at := 0, 0 // where the sentence and the mention begin in the joined text
 	for i, line := range lineOf {
 		before, behind := parts[i], parts[i+1]
-		// A failure can be stated past the next mention, so this reads the whole sentence.
-		isDemand := isConditionOfFailure(strings.Join(parts[:i+1], privilegedFlag), strings.Join(parts[i+1:], privilegedFlag))
+		at += len(before)
+		for len(ends) > 0 && ends[0][1] <= at {
+			start, ends = ends[0][1], ends[1:]
+		}
+		end := len(joined)
+		if len(ends) > 0 {
+			end = ends[0][1] // with its mark, which isConditionOfFailure looks for
+		}
+		// A failure can be stated past the next mention, so this reads the whole sentence,
+		// and no more, or the time would grow with the square of the mentions.
+		isDemand := isConditionOfFailure(joined[start:at], joined[at+len(privilegedFlag):end])
+		at += len(privilegedFlag)
 		switch {
 		case !isDemand && (warnsBefore(before, behind) || warnsAfter(before, behind)):
 			warned = true
@@ -341,7 +354,7 @@ func needBehind(behind string) bool {
 // isConditionOfFailure reports whether the flag stands in the condition of a failure, as in
 // "if X is not allowed, the mount fails" and "the mount fails if X is not allowed". What
 // reads as a warning there tells the reader that the flag is needed. What is not clear
-// counts as a failure.
+// counts as a failure. The texts need to reach to the ends of the sentence only.
 func isConditionOfFailure(before, behind string) bool {
 	lead := conditionBefore.FindStringSubmatch(lastSentence(before))
 	if lead == nil {

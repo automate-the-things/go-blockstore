@@ -250,6 +250,67 @@ func TestPrivilegedReadsALongLineInOneCopy(t *testing.T) {
 	}
 }
 
+// The memory that a block takes grows as the number of its mentions does.
+func TestPrivilegedJudgesManyMentionsInOneCopy(t *testing.T) {
+	const few, factor = 64, 16
+	allocated := func(mentions int) uint64 {
+		block := slices.Repeat([]string{"Never use --privileged.", "Use --privileged."}, mentions/2)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		offers := mentionsWithoutWarning(block)
+		runtime.ReadMemStats(&after)
+		if len(offers) != mentions/2 {
+			t.Fatalf("%d offers in %d mentions, want half of them", len(offers), mentions)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	short, long := allocated(few), allocated(few*factor)
+	if long > 4*factor*short { // the square would be factor*factor
+		t.Errorf("%d bytes for %d mentions, and %d bytes for %d times as many", short, few, long, factor)
+	}
+}
+
+// A sentence has the same answer in a long text as by itself, whichever one is next to it.
+func TestPrivilegedJudgesASentenceOfALongTextAsByItself(t *testing.T) {
+	parts := []struct {
+		lines []string
+		want  []int
+	}{
+		{[]string{"Never use --privileged."}, nil},
+		{[]string{"Use --privileged."}, []int{0}},
+		{[]string{"Do not", "use --privileged; --privileged is dangerous."}, nil},
+		{[]string{"--privileged is not allowed!"}, nil},
+		{[]string{"If --privileged is not allowed,", "the mount fails."}, []int{0}},
+		{[]string{"The mount fails", "if --privileged is not allowed."}, []int{1}},
+		{[]string{"If --privileged is not allowed, and", "--privileged is not used, the mount fails."}, []int{0, 1}},
+		{[]string{"If --privileged is not allowed, the mount works."}, nil},
+		{[]string{"The mount fails.", "If --privileged is not allowed, use a device."}, nil},
+		{[]string{"If --privileged is not allowed, use a device.", "The mount fails."}, nil},
+		{[]string{"The mount fails if it is unset?--privileged is not allowed."}, nil},
+		{[]string{"The mount fails if --privileged is not allowed..."}, []int{0}},
+	}
+	var text []string
+	var want []int
+	add := func(i int) {
+		for _, line := range parts[i].want {
+			want = append(want, len(text)+line)
+		}
+		text = append(text, parts[i].lines...)
+	}
+	for i, part := range parts {
+		if got := mentionsWithoutWarning(part.lines); !slices.Equal(got, part.want) {
+			t.Errorf("offers in lines %v, want %v for %q", got, part.want, part.lines)
+		}
+		for next := range parts {
+			add(i)
+			add(next)
+		}
+	}
+	if got := mentionsWithoutWarning(text); !slices.Equal(got, want) {
+		t.Errorf("offers in lines %v of the long text, want %v", got, want)
+	}
+}
+
 // A line that cannot be read takes nothing away from the blocks before it. Only the block
 // it can carry on is left out, because a warning can stand in it.
 func TestPrivilegedKeepsWhatStandsBeforeAReadError(t *testing.T) {
