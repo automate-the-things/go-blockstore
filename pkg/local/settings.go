@@ -185,11 +185,8 @@ func NewFromSettings(settings map[string]string) (*Provider, error) {
 	}
 
 	if path := settings[SettingLUKSKeyFile]; path != "" {
-		opts.KeyProvider = FileKeyProvider(path)
-		// Kept so the provider can prove the key file is outside the paths it
-		// hands to a workload. The KeyProvider closes over the path and cannot
-		// be asked for it afterwards.
-		opts.luksKeyFile = path
+		// As a path and not as a KeyProvider, so that New can check where the file is.
+		opts.LUKSKeyFile = path
 	}
 
 	if raw, ok := settings[SettingSnapshotCoWPercent]; ok && raw != "" {
