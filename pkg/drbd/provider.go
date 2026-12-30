@@ -1289,6 +1289,7 @@ func (p *Provider) requireGrowIdentifiable(meta *resourceMeta, target string, re
 }
 
 // ensureFilesystem probes, formats an empty device and records the type in one critical section.
+// A read-only mount formats nothing: a device confirmed empty is an ArgumentError, any other finding is as for a writable one.
 // It returns the type to mount with, and the supported type found or just made; the second is empty
 // when the device carries something else, and the first is then only what the caller asked for.
 // A grow that could not be done at target is refused once the type is known, and before anything is written.
@@ -1296,8 +1297,8 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 	// The caller holds p.mu.
 	dev := p.fsDevice(meta)
 	found, empty, err := p.probeDevice(ctx, dev)
-	// A read-only mount is refused below and writes nothing, so it does not need the mount table.
-	if err == nil && empty && !readOnly {
+	// Also for a read-only mount: it would be told that the device carries no filesystem, and to mount it read-write.
+	if err == nil && empty {
 		found, empty, err = p.confirmEmpty(ctx, dev)
 	}
 	if err != nil {
@@ -1322,7 +1323,8 @@ func (p *Provider) ensureFilesystem(ctx context.Context, meta *resourceMeta, fsT
 
 	// A read-only mount does not get to write, and creating a filesystem is the
 	// largest write there is. Refusing says so plainly; going ahead would
-	// format a volume for a caller who asked not to change it.
+	// format a volume for a caller who asked not to change it. The advice is
+	// safe to give, because the device is confirmed empty here.
 	if readOnly {
 		return "", "", &common.ArgumentError{
 			Name:   "read-only mount",
