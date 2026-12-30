@@ -95,12 +95,8 @@ func runKeyPathSubstitutionChild(t *testing.T) {
 	}
 	keyFile := filepath.Join(link, "vol.key")
 
-	// The provider is given the key PATH but a static key provider, not
-	// FileKeyProvider: this test measures the containment check, which reads
-	// p.keyFile, and never reads the key. Handing a path derived from the
-	// environment to a file reader would also be a taint gosec is right to
-	// object to in a package whose whole subject is untrusted paths.
-	p := newTestProvider(t, newFakeRunner(), withKey, func(o *Options) { o.luksKeyFile = keyFile })
+	// The containment check needs only the path; the provider never reads the key here.
+	p := newTestProvider(t, newFakeRunner(), func(o *Options) { o.LUKSKeyFile = keyFile })
 	const why = "the path this volume is being mounted on"
 
 	// ---- before the mount ----

@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-blockstore/internal/mountinfo"
@@ -624,6 +625,121 @@ func TestATypeDoesNotCountWhenTheContextEnded(t *testing.T) {
 				t.Errorf("settledFSType = %q, %v, want an LVMError for %s with context.Canceled", got, err, dataDevice)
 			}
 		})
+	}
+}
+
+// endableContext ends with the error a test gives it, so running out of time needs no clock.
+type endableContext struct {
+	context.Context
+	done chan struct{}
+	err  atomic.Pointer[error]
+}
+
+func newEndableContext() *endableContext {
+	return &endableContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *endableContext) end(err error) {
+	if c.err.CompareAndSwap(nil, &err) {
+		close(c.done)
+	}
+}
+
+func (c *endableContext) Done() <-chan struct{} { return c.done }
+
+func (c *endableContext) Err() error {
+	if err := c.err.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// lookedUpTable answers each lookup of a probed device with err, and calls during first, as the kernel's table does
+// not look at the context while it reads.
+type lookedUpTable struct {
+	*fakeRunner
+	during func()
+	err    error
+}
+
+func (l lookedUpTable) MountPointsFor(ctx context.Context, device string) ([]string, error) {
+	if l.probesOf(device) == 0 {
+		return l.fakeRunner.MountPointsFor(ctx, device)
+	}
+	l.during()
+	return nil, l.err
+}
+
+// TestAContextThatEndsDuringTheLookupIsReported: neither the table nor the check of the path looks at the context, so
+// their answers would count for a caller that is gone.
+func TestAContextThatEndsDuringTheLookupIsReported(t *testing.T) {
+	calls := map[string]func(context.Context, *Provider) (string, error){
+		"Attach": func(ctx context.Context, p *Provider) (string, error) {
+			info, err := p.Attach(ctx, "data", "node-a")
+			return info.DevicePath, err
+		},
+		"Detach": func(ctx context.Context, p *Provider) (string, error) { return "", p.Detach(ctx, "data", "node-a") },
+		"Resize": func(ctx context.Context, p *Provider) (string, error) { return "", p.Resize(ctx, "data", 2*gib) },
+	}
+	missing := &mountinfo.DeviceError{Path: dataDevice, Err: os.ErrNotExist}
+	noDevice := &mountinfo.DeviceError{Path: dataDevice, Err: mountinfo.ErrNotBlockDevice}
+	for name, tc := range map[string]struct {
+		tableErr, checkErr error
+		duringCheck        bool
+		want               []error
+	}{
+		"the table succeeds":             {},
+		"the table fails":                {tableErr: errNoLookup, want: []error{errNoLookup}},
+		"the table finds no device":      {tableErr: missing, want: []error{fs.ErrNotExist}},
+		"the check of the path succeeds": {tableErr: errNoLookup, duringCheck: true, want: []error{errNoLookup}},
+		"the check of the path refuses it": {
+			tableErr: errNoLookup, checkErr: noDevice, duringCheck: true,
+			want: []error{errNoLookup, mountinfo.ErrNotBlockDevice},
+		},
+	} {
+		for volume, tags := range map[string][]string{"untagged": nil, "tagged": {encryptedTagFor(luksHeaderBytes)}} {
+			for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+				for method, call := range calls {
+					t.Run(strings.Join([]string{method, name, volume, cause.Error()}, "/"), func(t *testing.T) {
+						ctx := newEndableContext()
+						runner := newFakeRunner().
+							withLVs(lvFixture{Name: "data", SizeBytes: gib, Active: true, Tags: tags}).
+							withBlkid(map[string]string{dataDevice: "ext4"})
+						end := func() { ctx.end(cause) }
+						table := lookedUpTable{fakeRunner: runner, during: end, err: tc.tableErr}
+						if tc.duringCheck {
+							table.during = func() {}
+						}
+						p := newTestProvider(t, runner, withKey, func(o *Options) { o.MountTable = table })
+						checks := 0
+						p.deviceNumber = func(string) (uint32, uint32, error) {
+							checks++
+							end()
+							return 253, 0, tc.checkErr
+						}
+
+						device, err := call(ctx, p)
+						var failed *LVMError
+						if !errors.As(err, &failed) || failed.Op != opProbe || failed.Ref != dataDevice {
+							t.Errorf("%s = %v, want an LVMError for %s", method, err, dataDevice)
+						}
+						for _, want := range append([]error{cause}, tc.want...) {
+							if !errors.Is(err, want) {
+								t.Errorf("%s = %v, want it to match %v", method, err, want)
+							}
+						}
+						if device != "" {
+							t.Errorf("%s returned the device %q", method, device)
+						}
+						if (checks > 0) != tc.duringCheck {
+							t.Errorf("the path was checked %d times, want a check: %t", checks, tc.duringCheck)
+						}
+						assertTagKept(t, runner)
+						runner.mustNotRun(t, "lvextend")
+					})
+				}
+			}
+		}
 	}
 }
 

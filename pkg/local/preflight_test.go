@@ -55,6 +55,10 @@ func TestRequiredCapabilitiesFollowsTheConfiguration(t *testing.T) {
 			opts: Options{VolumeGroup: "vg0", KeyProvider: FileKeyProvider("/k")},
 			want: "mount,kernel-keyring,device-mapper",
 		},
+		"a LUKSKeyFile implies the keyring like the KeyProvider built from it": {
+			opts: Options{VolumeGroup: "vg0", LUKSKeyFile: "/k"},
+			want: "mount,kernel-keyring,device-mapper",
+		},
 		"an injected runner removes the device-mapper requirement": {
 			opts: Options{VolumeGroup: "vg0", Runner: runner},
 			want: "mount",
