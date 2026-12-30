@@ -94,12 +94,14 @@ func opMakeFilesystem(fsType string) string {
 }
 
 // ErrDeviceMounted is returned where a device would be formatted that blkid finds nothing on and the mount
-// table reports as mounted: it carries a filesystem that blkid does not know.
+// table reports as mounted: it carries a filesystem that blkid does not know. A read-only Mount returns it too,
+// although it formats nothing.
 var ErrDeviceMounted = errors.New("the device is mounted, so it is not empty")
 
 // ErrDeviceHasSignatures is returned where a device would be formatted that blkid names nothing on and wipefs
 // lists signatures on, or that blkid itself reports conflicting signatures on, such as those of two filesystems:
-// it can hold data, so whoever knows which has to decide.
+// it can hold data, so whoever knows which has to decide. A read-only Mount returns it too, although it formats
+// nothing.
 var ErrDeviceHasSignatures = errors.New("the device carries signatures, so it is not empty")
 
 // VolumeError reports an operation that was refused, or a step that failed, on
