@@ -511,20 +511,28 @@ func (p *Provider) requireNoSignature(ctx context.Context, device string) error 
 }
 
 // requireDevice reports a path that is missing or no usable device, such as a regular file, for settledFSType, and a
-// lookup that was canceled or ran out of time. The mount table answers for the path when it can. A table that fails for
+// context that ended by the end of the lookup. The mount table answers for the path when it can. A table that fails for
 // another reason says nothing about the path, and blkid and wipefs read a regular file as readily as a device, so the
-// path itself then has to be a block device.
+// path itself then has to be a block device. The table looks at the context only before it reads, and the check of the
+// path never does, so the context is asked after each.
 func (p *Provider) requireDevice(ctx context.Context, device string) error {
 	_, err := p.mountpointsFor(ctx, device)
-	if err == nil {
-		return nil
-	}
-	if !isUnidentified(err, device) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		if _, _, err = p.deviceNumber(device); err == nil {
-			return nil
+	ctxErr := ctx.Err()
+	if err != nil && ctxErr == nil && !isUnidentified(err, device) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		tableErr := err
+		_, _, err = p.deviceNumber(device)
+		if ctxErr = ctx.Err(); ctxErr != nil {
+			err = errors.Join(tableErr, err)
 		}
 	}
-	return &LVMError{Op: opProbe, Ref: device, Err: err}
+	if ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = errors.Join(ctxErr, err)
+	}
+	if err != nil {
+		return &LVMError{Op: opProbe, Ref: device, Err: err}
+	}
+	return nil
 }
 
 // settledFSType is probeFSType for a caller that acts on the answer. Each answer counts only when requireDevice passes

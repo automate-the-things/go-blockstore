@@ -220,6 +220,7 @@ func newEncryptedProviderWithMounter(t *testing.T) (*Provider, *fakeRunner, *fak
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	p.deviceNumber = r.deviceNumber
 	return p, r, crypt, m
 }
 
@@ -468,6 +469,72 @@ func assertMountedRefusal(t *testing.T, err error, dev string) {
 	}
 	if !strings.Contains(err.Error(), dev) {
 		t.Errorf("err = %v, want it to name %s", err, dev)
+	}
+}
+
+// changedDevice scripts an empty device whose path does not show the same device number after the checks as before.
+type changedDevice struct {
+	script func(r *fakeRunner, dev string)
+	cause  error
+}
+
+var changedDevices = map[string]changedDevice{
+	"another minor after wipefs": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() { r.replaceDevice(dev, 147, 9) })
+		},
+		cause: ErrDeviceChanged,
+	},
+	"another major after wipefs": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() { r.replaceDevice(dev, 253, 0) })
+		},
+		cause: ErrDeviceChanged,
+	},
+	"another device by the last lookup of the mount table": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() {
+				r.onMountTable(func() { r.replaceDevice(dev, 147, 9) })
+			})
+		},
+		cause: ErrDeviceChanged,
+	},
+	"another device by the first lookup of the mount table": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.onMountTable(func() { r.replaceDevice(dev, 147, 9) })
+		},
+		cause: ErrDeviceChanged,
+	},
+	"no number before the checks": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.failDeviceNumber(dev, os.ErrPermission)
+			r.wipefsLists(dev).returns("").then(func() { r.failDeviceNumber(dev, nil) })
+		},
+		cause: os.ErrPermission,
+	},
+	"no number after the checks": {
+		script: func(r *fakeRunner, dev string) {
+			r.blkidEmpty(dev)
+			r.wipefsLists(dev).returns("").then(func() { r.failDeviceNumber(dev, mountinfo.ErrNotBlockDevice) })
+		},
+		cause: mountinfo.ErrNotBlockDevice,
+	},
+}
+
+// assertChangedRefusal requires the refusal of a device that was not shown to be the one the checks read.
+func assertChangedRefusal(t *testing.T, err error, dev string, cause error) {
+	t.Helper()
+	var failed *DeviceError
+	if !errors.As(err, &failed) || failed.Op != opConfirmEmpty || failed.Device != dev || !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want a DeviceError of %q for %s with %v", err, opConfirmEmpty, dev, cause)
+	}
+	if got, want := errors.Is(err, ErrDeviceChanged), errors.Is(cause, ErrDeviceChanged); got != want {
+		t.Errorf("err = %v: matches ErrDeviceChanged: %v, want %v", err, got, want)
 	}
 }
 

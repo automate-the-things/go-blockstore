@@ -1005,6 +1005,95 @@ func TestMountFormatsNoDeviceWithSignatures(t *testing.T) {
 	}
 }
 
+// TestMountFormatsNoDeviceThatChanged: another device behind the path is not the one that was found empty.
+func TestMountFormatsNoDeviceThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		for _, readOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read-only %v", name, readOnly), func(t *testing.T) {
+				p, r, m := newTestProviderWithMounter(t)
+				provision(t, p, r, defaultSpec())
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				changed.script(r, devicePath(0))
+				r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "xfs", ReadOnly: readOnly})
+				assertChangedRefusal(t, err, devicePath(0), changed.cause)
+				r.assertNotRan(t, "mkfs")
+				assertNoMount(t, m)
+				meta, err := p.loadMeta(testVolume)
+				if err != nil {
+					t.Fatalf("loadMeta: %v", err)
+				}
+				if meta.FSType != "ext4" {
+					t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+				}
+			})
+		}
+	}
+}
+
+// TestAChangedDeviceKeepsTheEarlierAnswers: what the checks found is still said first, so callers that tell those
+// answers apart see no other one.
+func TestAChangedDeviceKeepsTheEarlierAnswers(t *testing.T) {
+	dev := devicePath(0)
+	replaced := func(r *fakeRunner) func() { return func() { r.replaceDevice(dev, 147, 9) } }
+	for name, tc := range map[string]struct {
+		script func(r *fakeRunner)
+		check  func(t *testing.T, err error)
+	}{
+		"gone": {
+			script: func(r *fakeRunner) {
+				r.wipefsLists(dev).returns("").then(func() {
+					r.deviceAbsent(dev)
+					r.failDeviceNumber(dev, os.ErrNotExist)
+				})
+			},
+			check: func(t *testing.T, err error) { assertUnseen(t, err, dev, os.ErrNotExist) },
+		},
+		"mounted": {
+			script: func(r *fakeRunner) {
+				r.wipefsLists(dev).returns("").then(func() {
+					replaced(r)()
+					r.scriptMount(dev, "/mnt/elsewhere")
+				})
+			},
+			check: func(t *testing.T, err error) { assertMountedRefusal(t, err, dev) },
+		},
+		"signed": {
+			script: func(r *fakeRunner) { r.wipefsLists(dev).returns("drbd0 0x8000 jfs\n").then(replaced(r)) },
+			check:  func(t *testing.T, err error) { assertSignedRefusal(t, err, dev) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidEmpty(dev)
+			tc.script(r)
+
+			tc.check(t, p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}))
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestNewReadsTheDeviceNumberOfTheHost: every other test replaces the function that New sets.
+func TestNewReadsTheDeviceNumberOfTheHost(t *testing.T) {
+	p, err := New(testSettings(t), WithRunner(newFakeRunner(t)), WithSecretProvider(testSecretProvider))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	dir := t.TempDir()
+	var failed *mountinfo.DeviceError
+	if _, _, err := p.deviceNumber(dir); !errors.As(err, &failed) || failed.Path != dir {
+		t.Errorf("the device number of a directory = %v, want a mountinfo.DeviceError for %s", err, dir)
+	}
+}
+
 // TestMountListsSignaturesLastBeforeTheFormat: what lands on the device after the listing is formatted over, so only
 // the second lookup of the mount table comes between them.
 func TestMountListsSignaturesLastBeforeTheFormat(t *testing.T) {
@@ -4557,6 +4646,35 @@ func TestResizeOfADeviceWithSignatures(t *testing.T) {
 	}
 }
 
+// TestResizeOfADeviceThatChanged: nothing is known of the filesystem on the device that is there now.
+func TestResizeOfADeviceThatChanged(t *testing.T) {
+	newSize := testSize * 2
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			changed.script(r, devicePath(0))
+
+			assertChangedRefusal(t, p.Resize(context.Background(), testVolume, newSize), devicePath(0), changed.cause)
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.SizeBytes != testSize || meta.FSGrowPending {
+				t.Errorf("record after the failure: size %d, grow owed %v; want it as it was: %d, false",
+					meta.SizeBytes, meta.FSGrowPending, testSize)
+			}
+		})
+	}
+}
+
 // TestResizeRetriesOverAnAmbivalentDevice: the grow is owed until the conflict is gone, and no retry fails for it.
 func TestResizeRetriesOverAnAmbivalentDevice(t *testing.T) {
 	newSize := testSize * 2
@@ -5392,6 +5510,84 @@ func TestResizeRefusesADetachedResource(t *testing.T) {
 	}
 	if meta.SizeBytes != testSize {
 		t.Errorf("recorded size = %d, want the unchanged %d", meta.SizeBytes, testSize)
+	}
+}
+
+// TestResizeRefusesAnUnprovableRole: only a Secondary defers the grow. A role that is not known, or a resource that
+// went down, may be a Primary that owes it, at the read before the extension and at the one after it.
+func TestResizeRefusesAnUnprovableRole(t *testing.T) {
+	newSize := testSize * 2
+	status := func(role string) string {
+		return statusJSON(testVolume, 0, role, "Connected", "Established", "UpToDate")
+	}
+	for name, tc := range map[string]struct {
+		status string
+		role   string // as reported
+		down   bool
+	}{
+		"no role":            {status: strings.Replace(status(""), `"role": "",`, "", 1)},
+		"Unknown":            {status: status("Unknown"), role: "Unknown"},
+		"a role of no DRBD":  {status: status("Tertiary"), role: "Tertiary"},
+		"a resource is down": {status: emptyStatus, down: true},
+	} {
+		for _, second := range []bool{false, true} {
+			for _, owed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/second read %v/owed %v", name, second, owed), func(t *testing.T) {
+					p, r := newTestProvider(t)
+					provision(t, p, r, defaultSpec())
+					before, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					before.FSGrowPending = owed
+					if err = p.writeMeta(&before); err != nil {
+						t.Fatalf("writeMeta: %v", err)
+					}
+					r.reset()
+
+					// Everything the resize would run is scripted, so that only the refusal stops it.
+					r.scriptLVS(lvsJSON(lvEntry{
+						Name: testVolume, VG: testVG,
+						Size: strconv.FormatInt(roundUpTo(backingBytes(testSize, false), testExtentSize), 10),
+					}))
+					r.on(binLVExtend, "--size", strconv.FormatInt(backingBytes(newSize, false), 10)+"b", "vg0/vol1").returns("")
+					resized := r.on(binDRBDAdm, "resize", testVolume).returns("")
+					r.scriptStatus(tc.status)
+					if second {
+						r.scriptStatus(primaryStatus(testVolume, 0))
+						resized.then(func() { r.scriptStatus(tc.status) })
+					}
+
+					err = p.Resize(context.Background(), testVolume, newSize)
+					var refused *RoleError
+					var down *VolumeError
+					switch {
+					case tc.down:
+						if !errors.As(err, &down) || down.Volume != testVolume || !errors.Is(err, common.ErrNotAttached) {
+							t.Errorf("Resize = %v, want a VolumeError for %s with ErrNotAttached", err, testVolume)
+						}
+					case !errors.As(err, &refused) || refused.Volume != testVolume || refused.Role != tc.role || !errors.Is(err, ErrRoleUnknown):
+						t.Errorf("Resize = %v, want a RoleError for %s with the role %q and ErrRoleUnknown", err, testVolume, tc.role)
+					}
+
+					if second {
+						r.assertRan(t, "drbdadm resize vol1")
+					} else {
+						r.assertNotRan(t, "lvextend")
+						r.assertNotRan(t, "drbdadm resize")
+					}
+					r.assertNotRan(t, "blkid")
+					after, err := p.loadMeta(testVolume)
+					if err != nil {
+						t.Fatalf("loadMeta: %v", err)
+					}
+					if after.SizeBytes != testSize || after.FSGrowPending != owed || after.FSType != before.FSType {
+						t.Errorf("record after the refusal: size %d, grow owed %v, type %q; want it as it was: %d, %v, %q",
+							after.SizeBytes, after.FSGrowPending, after.FSType, testSize, owed, before.FSType)
+					}
+				})
+			}
+		}
 	}
 }
 
