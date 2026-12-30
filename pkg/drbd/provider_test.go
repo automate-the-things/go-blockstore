@@ -1005,6 +1005,95 @@ func TestMountFormatsNoDeviceWithSignatures(t *testing.T) {
 	}
 }
 
+// TestMountFormatsNoDeviceThatChanged: another device behind the path is not the one that was found empty.
+func TestMountFormatsNoDeviceThatChanged(t *testing.T) {
+	for name, changed := range changedDevices {
+		for _, readOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read-only %v", name, readOnly), func(t *testing.T) {
+				p, r, m := newTestProviderWithMounter(t)
+				provision(t, p, r, defaultSpec())
+				r.reset()
+
+				r.scriptStatus(primaryStatus(testVolume, 0))
+				changed.script(r, devicePath(0))
+				r.on("mkfs.xfs", "-q", devicePath(0)).returns("")
+
+				err := p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{FSType: "xfs", ReadOnly: readOnly})
+				assertChangedRefusal(t, err, devicePath(0), changed.cause)
+				r.assertNotRan(t, "mkfs")
+				assertNoMount(t, m)
+				meta, err := p.loadMeta(testVolume)
+				if err != nil {
+					t.Fatalf("loadMeta: %v", err)
+				}
+				if meta.FSType != "ext4" {
+					t.Errorf("recorded FSType = %q, want it unchanged", meta.FSType)
+				}
+			})
+		}
+	}
+}
+
+// TestAChangedDeviceKeepsTheEarlierAnswers: what the checks found is still said first, so callers that tell those
+// answers apart see no other one.
+func TestAChangedDeviceKeepsTheEarlierAnswers(t *testing.T) {
+	dev := devicePath(0)
+	replaced := func(r *fakeRunner) func() { return func() { r.replaceDevice(dev, 147, 9) } }
+	for name, tc := range map[string]struct {
+		script func(r *fakeRunner)
+		check  func(t *testing.T, err error)
+	}{
+		"gone": {
+			script: func(r *fakeRunner) {
+				r.wipefsLists(dev).returns("").then(func() {
+					r.deviceAbsent(dev)
+					r.failDeviceNumber(dev, os.ErrNotExist)
+				})
+			},
+			check: func(t *testing.T, err error) { assertUnseen(t, err, dev, os.ErrNotExist) },
+		},
+		"mounted": {
+			script: func(r *fakeRunner) {
+				r.wipefsLists(dev).returns("").then(func() {
+					replaced(r)()
+					r.scriptMount(dev, "/mnt/elsewhere")
+				})
+			},
+			check: func(t *testing.T, err error) { assertMountedRefusal(t, err, dev) },
+		},
+		"signed": {
+			script: func(r *fakeRunner) { r.wipefsLists(dev).returns("drbd0 0x8000 jfs\n").then(replaced(r)) },
+			check:  func(t *testing.T, err error) { assertSignedRefusal(t, err, dev) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, r, m := newTestProviderWithMounter(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.blkidEmpty(dev)
+			tc.script(r)
+
+			tc.check(t, p.Mount(context.Background(), testVolume, testMountPoint, common.MountOptions{}))
+			r.assertNotRan(t, "mkfs")
+			assertNoMount(t, m)
+		})
+	}
+}
+
+// TestNewReadsTheDeviceNumberOfTheHost: every other test replaces the function that New sets.
+func TestNewReadsTheDeviceNumberOfTheHost(t *testing.T) {
+	p, err := New(testSettings(t), WithRunner(newFakeRunner(t)), WithSecretProvider(testSecretProvider))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	dir := t.TempDir()
+	var failed *mountinfo.DeviceError
+	if _, _, err := p.deviceNumber(dir); !errors.As(err, &failed) || failed.Path != dir {
+		t.Errorf("the device number of a directory = %v, want a mountinfo.DeviceError for %s", err, dir)
+	}
+}
+
 // TestMountListsSignaturesLastBeforeTheFormat: what lands on the device after the listing is formatted over, so only
 // the second lookup of the mount table comes between them.
 func TestMountListsSignaturesLastBeforeTheFormat(t *testing.T) {
@@ -4552,6 +4641,35 @@ func TestResizeOfADeviceWithSignatures(t *testing.T) {
 			if meta.SizeBytes != wantSize || meta.FSGrowPending != signed.owed || meta.FSType != "ext4" {
 				t.Errorf("record: size %d, grow owed %v, type %q; want %d, %v, ext4",
 					meta.SizeBytes, meta.FSGrowPending, meta.FSType, wantSize, signed.owed)
+			}
+		})
+	}
+}
+
+// TestResizeOfADeviceThatChanged: nothing is known of the filesystem on the device that is there now.
+func TestResizeOfADeviceThatChanged(t *testing.T) {
+	newSize := testSize * 2
+	for name, changed := range changedDevices {
+		t.Run(name, func(t *testing.T) {
+			p, r := newTestProvider(t)
+			provision(t, p, r, defaultSpec())
+			r.reset()
+			r.scriptStatus(primaryStatus(testVolume, 0))
+			r.scriptLVS(lvsJSON(lvEntry{
+				Name: testVolume, VG: testVG,
+				Size: strconv.FormatInt(roundUpTo(backingBytes(newSize, false), testExtentSize), 10),
+			}))
+			r.on(binDRBDAdm, "resize", testVolume).returns("")
+			changed.script(r, devicePath(0))
+
+			assertChangedRefusal(t, p.Resize(context.Background(), testVolume, newSize), devicePath(0), changed.cause)
+			meta, err := p.loadMeta(testVolume)
+			if err != nil {
+				t.Fatalf("loadMeta: %v", err)
+			}
+			if meta.SizeBytes != testSize || meta.FSGrowPending {
+				t.Errorf("record after the failure: size %d, grow owed %v; want it as it was: %d, false",
+					meta.SizeBytes, meta.FSGrowPending, testSize)
 			}
 		})
 	}

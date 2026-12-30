@@ -144,6 +144,10 @@ type Provider struct {
 	mountTable   MountTable
 	blockDevices BlockDevices
 
+	// deviceNumber fails for a path that is no block device. It is a field because the tests use paths that the host
+	// does not have.
+	deviceNumber func(path string) (major, minor uint32, err error)
+
 	// injected records which seams the caller replaced, so runPreflight skips their checks.
 	injected    injectedSeams
 	secrets     SecretProvider
@@ -252,6 +256,7 @@ func New(settings map[string]string, opts ...Option) (*Provider, error) {
 		mounter:      mount.System(),
 		mountTable:   mountinfo.System{},
 		blockDevices: blkdev.System{},
+		deviceNumber: mountinfo.DeviceNumber,
 		luks:         luks.Native{},
 		mu:           &sync.Mutex{},
 	}
@@ -1256,7 +1261,11 @@ func (p *Provider) probeDevice(ctx context.Context, dev string) (fsType string, 
 // that cannot identify the device is an error, so nothing is formatted or passed over on silence alone. So is a
 // mount in either answer, with ErrDeviceMounted: the device carries a filesystem that blkid does not know. And so
 // is a signature that wipefs lists, with ErrDeviceHasSignatures: blkid is silent about several that conflict.
+// Last, the path has to lead to the same device number after the checks as before them, or it is ErrDeviceChanged.
+// The command that formats opens the path once more, so a device that is replaced after this check is not noticed.
 func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string, empty bool, err error) {
+	// A failure waits until the checks have had their say: a missing device is theirs to report.
+	major, minor, numberErr := p.deviceNumber(dev)
 	before, err := p.isMounted(ctx, dev)
 	if err != nil {
 		return "", false, err
@@ -1281,6 +1290,16 @@ func (p *Provider) confirmEmpty(ctx context.Context, dev string) (fsType string,
 	}
 	if signed {
 		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceHasSignatures}
+	}
+	if numberErr != nil {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: numberErr}
+	}
+	majorNow, minorNow, err := p.deviceNumber(dev)
+	if err != nil {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: err}
+	}
+	if majorNow != major || minorNow != minor {
+		return "", false, &DeviceError{Op: opConfirmEmpty, Device: dev, Err: ErrDeviceChanged}
 	}
 	return "", true, nil
 }
